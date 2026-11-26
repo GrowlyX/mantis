@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+ureq = { version = "2", features = ["json"] }
+mantis-core = { path = "crates/mantis-core" }
+mantis-fab = { path = "crates/mantis-fab" }
+mantis-render = { path = "crates/mantis-render" }
+mantis-agent = { path = "crates/mantis-agent" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+debug = "line-tables-only"
+
+# The software rasteriser is the hot loop; keep it fast in dev builds too.
+[profile.dev.package.mantis-render]
+opt-level = 3

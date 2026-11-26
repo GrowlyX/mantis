@@ -1,0 +1,14 @@
+//! Mantis core: the board IR and everything deterministic that reads or writes it.
+
+pub mod blocks;
+pub mod board;
+pub mod check;
+pub mod footprint;
+pub mod geom;
+pub mod parts;
+pub mod route;
+pub mod sexpr;
+pub mod silk;
+
+pub use board::Board;
+pub use parts::Library;

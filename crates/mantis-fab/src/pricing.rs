@@ -1,0 +1,145 @@
+//! Live part pricing and stock.
+//!
+//! PCBWay publishes no parts catalogue or component-pricing API, so prices
+//! come from distributors. This reads LCSC's public product endpoint, which
+//! returns the full price ladder and stock without a key. It is unofficial:
+//! treat failures as "price unknown", never as zero.
+
+use anyhow::{Context, Result};
+use mantis_core::board::Board;
+use mantis_core::parts::Offer;
+use serde::Serialize;
+use std::time::Duration;
+
+const AGENT: &str = "Mantis/0.1";
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).user_agent(AGENT).build()
+}
+
+/// Today's date as YYYY-MM-DD (UTC), without pulling in a date crate.
+pub fn today() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Read one LCSC product by its `C` number.
+pub fn lcsc_offer(sku: &str) -> Result<(Offer, String)> {
+    let url = format!("https://wmsc.lcsc.com/ftps/wm/product/detail?productCode={sku}");
+    let v: serde_json::Value = agent().get(&url).call().with_context(|| format!("LCSC lookup for {sku}"))?.into_json()?;
+    let r = v.get("result").filter(|r| r.is_object()).with_context(|| format!("LCSC has no product {sku}"))?;
+    let mut breaks: Vec<(u32, f64)> = r["productPriceList"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|p| Some((p["ladder"].as_u64()? as u32, p["usdPrice"].as_f64()?))).collect())
+        .unwrap_or_default();
+    breaks.sort_by_key(|b| b.0);
+    let mpn = r["productModel"].as_str().unwrap_or_default().to_string();
+    Ok((
+        Offer {
+            distributor: "LCSC".into(),
+            sku: sku.to_string(),
+            stock: r["stockNumber"].as_i64().unwrap_or(0),
+            breaks,
+            fetched: today(),
+            url: format!("https://www.lcsc.com/product-detail/{sku}.html"),
+        },
+        mpn,
+    ))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Refresh {
+    pub mpn: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Re-read every LCSC offer on the board. An offer is only replaced when the
+/// distributor still lists the same manufacturer part number under that code.
+pub fn refresh(board: &mut Board) -> Vec<Refresh> {
+    let mut out = Vec::new();
+    for part in board.parts.values_mut() {
+        for offer in part.offers.iter_mut().filter(|o| o.distributor == "LCSC") {
+            match lcsc_offer(&offer.sku) {
+                Ok((fresh, mpn)) if mpn.eq_ignore_ascii_case(&part.mpn) => {
+                    let detail = format!("{} in stock, ${:.4} each at {}", fresh.stock, fresh.unit_price(fresh.moq()).unwrap_or(0.0), fresh.moq());
+                    *offer = fresh;
+                    out.push(Refresh { mpn: part.mpn.clone(), ok: true, detail });
+                }
+                Ok((_, mpn)) => out.push(Refresh { mpn: part.mpn.clone(), ok: false, detail: format!("LCSC {} is now {mpn}, not {}", offer.sku, part.mpn) }),
+                Err(e) => out.push(Refresh { mpn: part.mpn.clone(), ok: false, detail: format!("{e:#}") }),
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Found {
+    pub lcsc: String,
+    pub mpn: String,
+    pub package: String,
+    pub description: String,
+    pub stock: Option<i64>,
+    pub price: Option<f64>,
+}
+
+/// Search the wider LCSC catalogue (about half a million parts) through the
+/// open jlcsearch index. Results have a price and stock but no footprint yet,
+/// so they cannot be placed until a footprint is attached.
+pub fn search_catalog(query: &str, limit: usize) -> Result<Vec<Found>> {
+    let v: serde_json::Value = agent()
+        .get("https://jlcsearch.tscircuit.com/api/search")
+        .query("q", query)
+        .query("limit", &limit.to_string())
+        .query("full", "true")
+        .call()
+        .context("catalogue search")?
+        .into_json()?;
+    Ok(v["components"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|c| Found {
+                    lcsc: format!("C{}", c["lcsc"]),
+                    mpn: c["mfr"].as_str().unwrap_or_default().to_string(),
+                    package: c["package"].as_str().unwrap_or_default().to_string(),
+                    description: c["description"].as_str().unwrap_or_default().to_string(),
+                    stock: c["stock"].as_i64(),
+                    price: c["price"].as_f64(),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Send a Gerber zip to PCBWay's cart, the way their KiCad plugin does.
+/// Returns the URL that opens the pre-filled order page. This uploads the
+/// design to PCBWay, so only call it when the user asks to order.
+pub fn upload_to_pcbway(zip_path: &std::path::Path, width_mm: f64, height_mm: f64, layers: u32) -> Result<String> {
+    let data = std::fs::read(zip_path)?;
+    let boundary = "----MantisBoundary7MA4YWxkTrZu0gW";
+    let mut body = Vec::new();
+    for (k, v) in [("boardWidth", format!("{width_mm}")), ("boardHeight", format!("{height_mm}")), ("boardLayer", layers.to_string())] {
+        body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+    }
+    let fname = zip_path.file_name().and_then(|f| f.to_str()).unwrap_or("gerbers.zip");
+    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"upload[file]\"; filename=\"{fname}\"\r\nContent-Type: application/zip\r\n\r\n").as_bytes());
+    body.extend(&data);
+    body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let v: serde_json::Value = agent()
+        .post("https://www.pcbway.com/Common/KiCadUpFile/")
+        .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .send_bytes(&body)
+        .context("uploading to PCBWay")?
+        .into_json()?;
+    v["redirect"].as_str().map(String::from).with_context(|| format!("PCBWay did not return an order link: {v}"))
+}
