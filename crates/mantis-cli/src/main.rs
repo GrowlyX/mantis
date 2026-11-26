@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli add <board.mantis> <LCSC code> <x> <y> [rot]\n                                          place a part\n  mantis-cli tool <board.mantis> <tool> <json>\n                                          run one agent tool by hand\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
+        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli add <board.mantis> <LCSC code> <x> <y> [rot]\n                                          place a part\n  mantis-cli tool <board.mantis> <tool> <json>\n                                          run one agent tool by hand\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli upgrade <board.mantis>       attach 3D models and datasheets to parts that lack them\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
     );
     std::process::exit(2)
 }
@@ -124,6 +124,17 @@ fn main() -> Result<()> {
             if print_report(&Board::load(path)?) > 0 {
                 std::process::exit(1);
             }
+        }
+        "upgrade" => {
+            let mut b = Board::load(path)?;
+            let parts = pricing::upgrade_parts(&b);
+            for p in &parts {
+                println!("{:<28} model {} height {:.2} mm datasheet {}", p.mpn, p.model.is_some(), to_mm(p.body.size[2]), p.datasheet.is_some());
+            }
+            for p in parts {
+                b.parts.insert(p.mpn.clone(), p);
+            }
+            b.save(path)?;
         }
         "prices" => {
             let mut b = Board::load(path)?;

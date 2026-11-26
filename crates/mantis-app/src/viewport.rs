@@ -110,7 +110,6 @@ impl Viewport {
         // Models already on disk load here; anything else is fetched in the background.
         use std::sync::atomic::Ordering;
         if !mantis_fab::models::missing(&s.board, &self.models).is_empty() {
-            self.fetched.store(false, Ordering::SeqCst);
             mantis_fab::models::load_for_board(&s.board, &mut self.models, false);
             let missing = mantis_fab::models::missing(&s.board, &self.models);
             if !missing.is_empty() && !self.fetching.swap(true, Ordering::SeqCst) {

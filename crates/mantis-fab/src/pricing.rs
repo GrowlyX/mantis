@@ -153,6 +153,40 @@ pub fn import_part(code: &str) -> Result<Imported> {
     Ok(Imported { part, footprint, notes })
 }
 
+/// Give parts imported by an older build what newer imports carry: the CAD
+/// model, true height, parameter table and datasheet link. Pin tables and
+/// roles are left exactly as they are. Returns the updated parts.
+pub fn upgrade_parts(board: &Board) -> Vec<mantis_core::parts::Part> {
+    let mut out = Vec::new();
+    for part in board.parts.values() {
+        let from_library = board.footprints.get(&part.footprint).is_some_and(|f| f.source.starts_with("EasyEDA"));
+        let Some(sku) = part.offers.iter().find(|o| o.distributor == "LCSC").map(|o| o.sku.clone()) else { continue };
+        if !from_library || (part.model.is_some() && part.datasheet.is_some()) {
+            continue;
+        }
+        let Ok(fresh) = import_part(&sku) else { continue };
+        if fresh.part.footprint != part.footprint {
+            continue;
+        }
+        let mut p = part.clone();
+        if p.model.is_none() && fresh.part.model.is_some() {
+            p.model = fresh.part.model;
+            p.body = fresh.part.body;
+            p.sources.extend(fresh.part.sources.into_iter().filter(|s| s.starts_with("EasyEDA 3D model")));
+        }
+        if p.datasheet.is_none() {
+            p.datasheet = fresh.part.datasheet;
+        }
+        if p.specs.is_empty() {
+            p.specs = fresh.part.specs;
+        }
+        if p != *part {
+            out.push(p);
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Refresh {
     pub mpn: String,

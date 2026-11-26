@@ -148,10 +148,31 @@ impl Workspace {
         };
         ws.sync_input(cx);
         let fetched = ws.view.borrow().fetched.clone();
+        // Boards saved by an older build get their parts' models and datasheets attached.
+        {
+            let (session, done) = (ws.session.clone(), fetched.clone());
+            std::thread::spawn(move || {
+                let Ok(board) = session.lock().map(|s| s.board.clone()) else { return };
+                let upgraded = pricing::upgrade_parts(&board);
+                if upgraded.is_empty() {
+                    return;
+                }
+                if let Ok(mut s) = session.lock() {
+                    let _ = s.edit(|b, _| {
+                        for p in upgraded {
+                            b.parts.insert(p.mpn.clone(), p);
+                        }
+                        Ok(())
+                    });
+                    let _ = s.save();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
-                if fetched.load(std::sync::atomic::Ordering::SeqCst) && this.update(cx, |_, cx| cx.notify()).is_err() {
+                if fetched.swap(false, std::sync::atomic::Ordering::SeqCst) && this.update(cx, |_, cx| cx.notify()).is_err() {
                     return;
                 }
             }
