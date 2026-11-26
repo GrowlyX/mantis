@@ -52,6 +52,8 @@ pub enum BodyStyle {
     UsbC,
     Header,
     Switch,
+    /// Plain block, for parts imported without a body model.
+    Box,
 }
 
 /// Simple 3D body: a box of `size`, centred at `offset` from the footprint origin.

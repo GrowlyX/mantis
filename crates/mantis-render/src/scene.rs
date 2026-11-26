@@ -213,6 +213,13 @@ fn body(scene: &mut Scene, board: &Board, ci: usize, c: &Component, part: &Part,
                 l.cuboid(px, py, 0.64, 0.64, -l.thickness - 3.0, sz, GOLD);
             }
         }
+        BodyStyle::Box => {
+            for pad in fp.pads.iter().filter(|p| p.kind == PadKind::Tht) {
+                l.cuboid(mm(pad.pos.x), mm(pad.pos.y), 0.5, 0.5, -l.thickness - 1.5, 0.3, SILVER);
+            }
+            l.cuboid(ox, oy, sx, sy, z, sz, [44, 46, 50]);
+            l.cuboid(ox, oy, sx * 0.9, sy * 0.9, sz, sz + 0.02, [58, 60, 66]);
+        }
         BodyStyle::Switch => {
             l.cuboid(ox, oy, sx, sy, z, sz * 0.7, [176, 178, 182]);
             l.cuboid(ox, oy, sx * 0.86, sy * 0.86, sz * 0.7, sz * 0.74, [54, 56, 60]);

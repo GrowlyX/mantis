@@ -1,0 +1,648 @@
+//! The typed tools Claude edits a board through.
+//!
+//! Claude never writes netlists, coordinates into files, or pin numbers as
+//! free text. Each tool call is validated here and becomes one undoable edit.
+
+use crate::session::Session;
+use anyhow::{Context, Result, anyhow, bail};
+use mantis_core::board::{NetKind, Waiver};
+use mantis_core::check::Severity;
+use mantis_core::geom::{Pt, mm, to_mm};
+use mantis_core::parts::PinKind;
+use mantis_core::{blocks, place, route};
+use mantis_fab::{ExportOptions, bom, export_pcbway, pricing};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "input_schema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false},
+    })
+}
+
+/// Tool definitions, in a fixed order so the request prefix stays cacheable.
+pub fn definitions() -> Vec<Value> {
+    let num = |d: &str| json!({"type": "number", "description": d});
+    let text = |d: &str| json!({"type": "string", "description": d});
+    vec![
+        tool("get_board", "Read the current board: size, blocks, every component with its part, position and nets, and the check summary. Call this before editing and whenever you are unsure of the current state.", json!({}), &[]),
+        tool("list_blocks", "List the circuit blocks you can add, with each block's parameters and placement notes.", json!({}), &[]),
+        tool(
+            "search_parts",
+            "Find real, orderable parts. Returns matches from the built-in library and from the LCSC catalogue (hundreds of thousands of parts), each with its LCSC code, price and stock. Search by part number when you know it (INMP441, RP2040, TP4056); otherwise by a few descriptive words. Any result can be placed with add_part.",
+            json!({"query": text("Part number, or a few words: value, package, function")}),
+            &["query"],
+        ),
+        tool(
+            "get_part",
+            "Read one part before using it: every pin with its pad number and role, the body size, the pad extent, price and stock. Always call this before add_part or connect for a part you have not read, so pin names come from data and not memory.",
+            json!({"part": text("LCSC code such as C25744, or a library part number")}),
+            &["part"],
+        ),
+        tool(
+            "add_part",
+            "Place one part on the board. Use this to build any circuit the blocks do not cover. Coordinates are a first guess; auto_place can tidy them. Routing is cleared.",
+            json!({
+                "part": text("LCSC code such as C25744, or a library part number"),
+                "x_mm": num("X of the part origin"), "y_mm": num("Y of the part origin"),
+                "rotation": {"type": "integer", "description": "Degrees counter-clockwise; multiples of 90"},
+                "connections": {"type": "object", "description": "Optional pin name to net name map, e.g. {\"VDD\": \"+3V3\", \"GND\": \"GND\"}", "additionalProperties": {"type": "string"}},
+                "why": text("One sentence: what this part does in the circuit and where its value comes from"),
+            }),
+            &["part", "x_mm", "y_mm", "why"],
+        ),
+        tool(
+            "connect",
+            "Join pins into a net. Creates the net if needed. Declare supply rails and ground with kind and volts so the checks can test voltages. Routing is cleared.",
+            json!({
+                "net": text("Net name, e.g. +3V3, GND, I2S_SCK"),
+                "pins": {"type": "array", "items": {"type": "string"}, "description": "Pins as REF.PIN, e.g. [\"U1.VDD\", \"C3.1\"]"},
+                "kind": {"type": "string", "enum": ["signal", "power", "ground"]},
+                "volts": num("Nominal voltage of a power net"),
+            }),
+            &["net", "pins"],
+        ),
+        tool("remove_component", "Remove one component. Routing is cleared.", json!({"refdes": text("Reference designator")}), &["refdes"]),
+        tool(
+            "set_pin_role",
+            "Correct a pin's electrical role on an imported part when the inferred role is wrong, e.g. a regulator output that should be a power source. State the datasheet basis in `basis`.",
+            json!({
+                "refdes": text("Any component using the part"), "pin": text("Pin name"),
+                "role": {"type": "string", "enum": ["power_in", "power_source", "input", "output", "io", "passive", "nc"]},
+                "basis": text("Why, e.g. 'datasheet: pin 5 is the regulated output'"),
+            }),
+            &["refdes", "pin", "role", "basis"],
+        ),
+        tool(
+            "auto_place",
+            "Arrange components so they do not overlap and sit close to what they connect to. Pass refs to move only those and keep the rest fixed (place connectors and anything position-critical yourself first, then auto-place the others). Routing is cleared.",
+            json!({"refs": {"type": "array", "items": {"type": "string"}, "description": "Reference designators to move; omit to move everything"}}),
+            &[],
+        ),
+        tool(
+            "add_block",
+            "Add a circuit block at a position. Blocks connect to each other through shared net names (GND, VBUS, +3V3, IO4 and so on). Routing is cleared; run autoroute afterwards.",
+            json!({
+                "kind": text("Block kind from list_blocks"),
+                "params": {"type": "object", "description": "Block parameters; omit a key to use its default"},
+                "x_mm": num("Block origin X, millimetres from the board's left edge"),
+                "y_mm": num("Block origin Y, millimetres from the board's bottom edge"),
+                "why": text("One sentence on why the board needs this block"),
+            }),
+            &["kind", "x_mm", "y_mm", "why"],
+        ),
+        tool("remove_block", "Remove a block and every component it placed. Routing is cleared.", json!({"id": text("Block id from get_board")}), &["id"]),
+        tool(
+            "move_component",
+            "Move or rotate one component. Routing is cleared; run autoroute afterwards.",
+            json!({"refdes": text("Reference designator, e.g. R3"), "x_mm": num("New X"), "y_mm": num("New Y"), "rotation": {"type": "integer", "description": "Degrees counter-clockwise; multiples of 90"}}),
+            &["refdes", "x_mm", "y_mm"],
+        ),
+        tool(
+            "set_board",
+            "Change the board itself: outline size, corner radius, name, solder mask colour or surface finish. Omitted fields stay as they are.",
+            json!({
+                "width_mm": num("Outline width"), "height_mm": num("Outline height"), "corner_radius_mm": num("Corner radius"),
+                "name": text("Board name"),
+                "mask_color": {"type": "string", "enum": ["green", "black", "blue", "red", "white"]},
+                "finish": {"type": "string", "enum": ["HASL lead-free", "HASL with lead", "ENIG"]},
+            }),
+            &[],
+        ),
+        tool(
+            "set_intent",
+            "Record what the board is for and its requirements. Do this once the user has confirmed them.",
+            json!({"purpose": text("One sentence"), "requirements": {"type": "array", "items": {"type": "string"}}}),
+            &["purpose", "requirements"],
+        ),
+        tool(
+            "connect_pin",
+            "Connect one component pin to a net, or disconnect it by passing an empty net. Use for wiring that no block covers. Routing is cleared.",
+            json!({"refdes": text("Reference designator"), "pin": text("Pin name from inspect, e.g. IO4"), "net": text("Net name, or empty to disconnect")}),
+            &["refdes", "pin", "net"],
+        ),
+        tool("inspect", "Explain one component or net in detail: the part, its pins and nets, why it is there, where its data came from, price and stock.", json!({"target": text("A reference designator such as U2, or a net name such as +3V3")}), &["target"]),
+        tool("autoroute", "Route every net on two layers. Returns what routed and what did not. Always run the checks afterwards.", json!({}), &[]),
+        tool("run_checks", "Run every verification tier and return the diagnostics. Export is blocked while any error is unwaived.", json!({}), &[]),
+        tool(
+            "waive_check",
+            "Record a decision to accept a failing check. Only do this when the user has agreed and given a reason.",
+            json!({"check": text("Check id from run_checks"), "subject": text("Subject from run_checks"), "reason": text("Why it is acceptable")}),
+            &["check", "subject", "reason"],
+        ),
+        tool("quote", "Cost the parts for a number of assembled boards from the stored distributor price ladders.", json!({"boards": {"type": "integer", "description": "How many boards"}}), &["boards"]),
+        tool("refresh_prices", "Re-read price and stock for every part from the distributor. Takes a few seconds.", json!({}), &[]),
+        tool(
+            "export_pcbway",
+            "Write the PCBWay order package: Gerber zip, drill files, BOM, centroid file and an order sheet. Fails while checks are failing.",
+            json!({"boards": {"type": "integer", "description": "How many boards to price parts for"}}),
+            &[],
+        ),
+        tool("undo", "Undo the last change to the board.", json!({}), &[]),
+    ]
+}
+
+fn need_str<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v.get(k).and_then(Value::as_str).with_context(|| format!("missing string field `{k}`"))
+}
+
+fn need_num(v: &Value, k: &str) -> Result<f64> {
+    v.get(k).and_then(Value::as_f64).filter(|n| n.is_finite()).with_context(|| format!("missing number field `{k}`"))
+}
+
+fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn check_summary(s: &mut Session) -> Value {
+    let r = s.report();
+    json!({"errors": r.errors(), "warnings": r.warnings(), "export_blocked": r.export_blocked()})
+}
+
+pub fn board_summary(s: &mut Session) -> Value {
+    let b = &s.board;
+    let components: Vec<Value> = b
+        .components
+        .iter()
+        .map(|c| {
+            let part = b.part_of(c);
+            json!({
+                "ref": c.refdes,
+                "part": c.mpn,
+                "value": part.map(|p| p.value.as_str()).unwrap_or(""),
+                "x_mm": r2(to_mm(c.pos.x)),
+                "y_mm": r2(to_mm(c.pos.y)),
+                "rotation": c.rot,
+                "block": c.block,
+            })
+        })
+        .collect();
+    let nets: Vec<Value> = b
+        .nets
+        .iter()
+        .map(|(name, n)| {
+            let pins: Vec<String> = b
+                .components
+                .iter()
+                .flat_map(|c| {
+                    let part = b.part_of(c);
+                    let mut names: Vec<String> = c
+                        .pins
+                        .iter()
+                        .filter(|(_, net)| *net == name)
+                        .map(|(pad, _)| part.and_then(|p| p.pin(pad)).map(|p| p.name.clone()).unwrap_or_else(|| pad.clone()))
+                        .collect();
+                    names.dedup();
+                    names.into_iter().map(move |p| format!("{}.{p}", c.refdes))
+                })
+                .collect();
+            json!({"net": name, "kind": format!("{:?}", n.kind), "volts": n.voltage, "pins": pins})
+        })
+        .collect();
+    let blocks: Vec<Value> = b.blocks.iter().map(|k| json!({"id": k.id, "kind": k.kind, "x_mm": to_mm(k.origin.x), "y_mm": to_mm(k.origin.y), "why": k.why})).collect();
+    let (tracks, vias) = (b.tracks.len(), b.vias.len());
+    let head = json!({
+        "name": b.name,
+        "purpose": b.intent.purpose,
+        "requirements": b.intent.requirements,
+        "size_mm": [to_mm(b.outline.w), to_mm(b.outline.h)],
+        "layers": b.stackup.copper_layers,
+        "mask": b.stackup.mask_color,
+        "finish": b.stackup.finish,
+        "fab": b.fab_profile,
+    });
+    let checks = check_summary(s);
+    json!({"board": head, "blocks": blocks, "components": components, "nets": nets, "routing": {"tracks": tracks, "vias": vias}, "checks": checks})
+}
+
+fn diagnostics(s: &mut Session) -> Value {
+    let r = s.report();
+    let list: Vec<Value> = r
+        .diagnostics
+        .iter()
+        .map(|d| {
+            json!({
+                "tier": d.tier,
+                "check": d.check,
+                "severity": match d.severity { Severity::Error => "error", Severity::Warning => "warning", Severity::Info => "info" },
+                "subject": d.subject,
+                "message": d.message,
+                "waived": d.waived,
+            })
+        })
+        .collect();
+    json!({
+        "errors": r.errors(),
+        "warnings": r.warnings(),
+        "export_blocked": r.export_blocked(),
+        "method": "Tiers 1-2 are exact checks of stored data. Tiers 3-6 are rules and arithmetic against vendor data and the fab's published limits. Nothing here is simulation or a formal proof.",
+        "diagnostics": list,
+    })
+}
+
+pub fn inspect(s: &Session, target: &str) -> Result<Value> {
+    let b = &s.board;
+    if let Some(c) = b.comp(target) {
+        let part = b.part_of(c).context("component has no part data")?;
+        let fp = b.footprint_of(c);
+        let pins: Vec<Value> = part
+            .pins
+            .iter()
+            .map(|p| json!({"pin": p.name, "pad": p.pad, "kind": format!("{:?}", p.kind), "net": c.pins.get(&p.pad), "functions": p.functions}))
+            .collect();
+        let offers: Vec<Value> = part.offers.iter().map(|o| json!({"distributor": o.distributor, "sku": o.sku, "stock": o.stock, "price_breaks_usd": o.breaks, "read": o.fetched, "url": o.url})).collect();
+        return Ok(json!({
+            "ref": c.refdes, "part": part.mpn, "manufacturer": part.manufacturer, "description": part.description,
+            "package": part.package, "x_mm": to_mm(c.pos.x), "y_mm": to_mm(c.pos.y), "rotation": c.rot,
+            "why": c.why, "block": c.block, "pins": pins, "limits": part.attrs,
+            "straps": part.straps.iter().map(|x| json!({"pin": x.pin, "pull": format!("{:?}", x.pull), "reason": x.reason})).collect::<Vec<_>>(),
+            "sources": part.sources, "footprint": fp.map(|f| json!({"name": f.name, "source": f.source})), "offers": offers,
+        }));
+    }
+    if let Some(net) = b.nets.get(target) {
+        let pads: Vec<String> = b.net_pads(target).iter().filter_map(|&(c, p)| b.pad(c, p)).map(|(c, p)| format!("{}.{}", c.refdes, p.name)).collect();
+        let length: f64 = b.tracks.iter().filter(|t| t.net == target).map(|t| t.a.dist(t.b)).sum();
+        return Ok(json!({
+            "net": target, "kind": format!("{:?}", net.kind), "volts": net.voltage, "pads": pads,
+            "tracks": b.tracks.iter().filter(|t| t.net == target).count(),
+            "vias": b.vias.iter().filter(|v| v.net == target).count(),
+            "routed_length_mm": r2(length / 1e6),
+        }));
+    }
+    bail!("nothing called `{target}` on this board")
+}
+
+fn export_dir(s: &Session) -> PathBuf {
+    match &s.path {
+        Some(p) => p.with_extension("").with_file_name(format!("{}-pcbway", p.file_stem().and_then(|f| f.to_str()).unwrap_or("board"))),
+        None => std::env::temp_dir().join("mantis-pcbway"),
+    }
+}
+
+/// A part by library part number or LCSC code, if it is already loaded.
+fn find_part<'a>(s: &'a Session, key: &str) -> Option<&'a mantis_core::parts::Part> {
+    let k = key.trim();
+    s.lib.parts.get(k).or_else(|| s.lib.parts.values().find(|p| p.mpn.eq_ignore_ascii_case(k) || p.offers.iter().any(|o| o.sku.eq_ignore_ascii_case(k))))
+}
+
+/// Load a part into the session's library, fetching it when it is not there
+/// yet. The network call happens without the session lock held, so the view
+/// stays responsive.
+pub fn ensure_part(session: &std::sync::Arc<std::sync::Mutex<Session>>, key: &str) -> Result<Vec<String>> {
+    if session.lock().map_err(|_| anyhow!("session unavailable"))?.lib.parts.values().any(|p| p.mpn.eq_ignore_ascii_case(key.trim()) || p.offers.iter().any(|o| o.sku.eq_ignore_ascii_case(key.trim()))) {
+        return Ok(vec![]);
+    }
+    let got = pricing::import_part(key)?;
+    let mut s = session.lock().map_err(|_| anyhow!("session unavailable"))?;
+    s.lib.footprints.insert(got.footprint.name.clone(), got.footprint);
+    s.lib.parts.insert(got.part.mpn.clone(), got.part);
+    Ok(got.notes)
+}
+
+/// Tools that name a part which may need fetching first.
+pub fn part_argument<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
+    matches!(name, "get_part" | "add_part").then(|| input.get("part").and_then(Value::as_str)).flatten()
+}
+
+/// Run one tool. `Err` becomes an error result Claude can read and react to.
+pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
+    if !input.is_object() {
+        bail!("tool input must be a JSON object");
+    }
+    match name {
+        "get_board" => Ok(board_summary(s)),
+        "list_blocks" => Ok(Value::Array(blocks::catalog().iter().map(|b| json!({"kind": b.kind, "summary": b.summary, "default_params": b.params})).collect())),
+        "search_parts" => {
+            let q = need_str(input, "query")?;
+            let library: Vec<Value> = s
+                .lib
+                .search(q)
+                .iter()
+                .take(8)
+                .map(|p| {
+                    let o = p.best_offer();
+                    json!({"part": p.mpn, "lcsc": o.map(|o| o.sku.clone()), "value": p.value, "description": p.description, "package": p.package, "stock": o.map(|o| o.stock), "unit_usd": o.and_then(|o| o.unit_price(o.moq()))})
+                })
+                .collect();
+            let (catalog, error) = match pricing::search_catalog(q, 10) {
+                Ok(found) => (serde_json::to_value(found)?, None),
+                Err(e) => (json!([]), Some(format!("{e:#}"))),
+            };
+            Ok(json!({"library": library, "catalog": catalog, "catalog_error": error, "note": "Catalogue search is fuzzy; an exact part number works best. Use the lcsc code with get_part and add_part."}))
+        }
+        "get_part" => {
+            let key = need_str(input, "part")?;
+            let part = find_part(s, key).with_context(|| format!("part `{key}` is not loaded"))?;
+            let fp = s.lib.footprints.get(&part.footprint).context("part has no footprint")?;
+            let pins: Vec<Value> = part
+                .pins
+                .iter()
+                .map(|p| {
+                    let pad = fp.pads.iter().find(|x| x.name == p.pad);
+                    json!({"pin": p.name, "pad": p.pad, "role": format!("{:?}", p.kind), "functions": p.functions, "at_mm": pad.map(|x| [r2(to_mm(x.pos.x)), r2(to_mm(x.pos.y))])})
+                })
+                .collect();
+            let o = part.best_offer();
+            Ok(json!({
+                "part": part.mpn, "prefix": part.prefix, "manufacturer": part.manufacturer, "description": part.description, "package": part.package,
+                "mount": format!("{:?}", part.mount),
+                "body_mm": [r2(to_mm(fp.body.w())), r2(to_mm(fp.body.h()))],
+                "courtyard_mm": {"x": [r2(to_mm(fp.courtyard.min.x)), r2(to_mm(fp.courtyard.max.x))], "y": [r2(to_mm(fp.courtyard.min.y)), r2(to_mm(fp.courtyard.max.y))]},
+                "pins": pins, "limits": part.attrs, "sources": part.sources, "footprint_source": fp.source,
+                "lcsc": o.map(|o| o.sku.clone()), "stock": o.map(|o| o.stock), "price_breaks_usd": o.map(|o| o.breaks.clone()),
+            }))
+        }
+        "add_part" => {
+            let key = need_str(input, "part")?.to_string();
+            let why = need_str(input, "why")?.to_string();
+            let at = Pt::mm(need_num(input, "x_mm")?, need_num(input, "y_mm")?);
+            let rot = input.get("rotation").and_then(Value::as_i64).unwrap_or(0);
+            if rot % 90 != 0 {
+                bail!("rotation must be a multiple of 90 degrees");
+            }
+            let mpn = find_part(s, &key).with_context(|| format!("part `{key}` is not loaded"))?.mpn.clone();
+            let conns: Vec<(String, String)> = input.get("connections").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
+            let refdes = s.edit(|b, lib| {
+                let pairs: Vec<(&str, &str)> = conns.iter().map(|(p, n)| (p.as_str(), n.as_str())).collect();
+                let r = b.add_component(lib, &mpn, at, (rot as i32).rem_euclid(360), &pairs, None, &why)?;
+                b.clear_routing();
+                b.record("claude", "add_part", json!({"refdes": r, "part": mpn, "why": why, "connections": conns}));
+                Ok(r)
+            })?;
+            Ok(json!({"placed": refdes, "part": mpn, "routing": "cleared", "checks": check_summary(s)}))
+        }
+        "connect" => {
+            let net = need_str(input, "net")?.trim().to_string();
+            if net.is_empty() {
+                bail!("net name is empty");
+            }
+            let pins: Vec<String> = input.get("pins").and_then(Value::as_array).context("missing array field `pins`")?.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            let kind = match input.get("kind").and_then(Value::as_str) {
+                Some("power") => NetKind::Power,
+                Some("ground") => NetKind::Ground,
+                _ => NetKind::Signal,
+            };
+            let volts = input.get("volts").and_then(Value::as_f64).or((kind == NetKind::Ground).then_some(0.0));
+            let joined = s.edit(|b, _| {
+                let mut joined = Vec::new();
+                for item in &pins {
+                    let (refdes, pin) = item.split_once('.').with_context(|| format!("`{item}` is not REF.PIN"))?;
+                    let i = b.comp_index(refdes).with_context(|| format!("no component {refdes}"))?;
+                    let part = b.part_of(&b.components[i]).context("component has no part data")?;
+                    let pads: Vec<String> = part.pads_of(pin).iter().map(|p| p.to_string()).collect();
+                    if pads.is_empty() {
+                        bail!("{refdes} has no pin `{pin}`; its pins are: {}", part.pins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
+                    }
+                    for pad in pads {
+                        b.components[i].pins.insert(pad, net.clone());
+                    }
+                    joined.push(item.clone());
+                }
+                b.ensure_net(&net, kind, volts);
+                b.clear_routing();
+                b.record("claude", "connect", json!({"net": net, "pins": joined}));
+                Ok(joined)
+            })?;
+            Ok(json!({"net": net, "joined": joined, "routing": "cleared", "checks": check_summary(s)}))
+        }
+        "remove_component" => {
+            let refdes = need_str(input, "refdes")?.to_string();
+            s.edit(|b, _| {
+                let i = b.comp_index(&refdes).with_context(|| format!("no component {refdes}"))?;
+                b.components.remove(i);
+                b.clear_routing();
+                b.record("claude", "remove_component", json!({"refdes": refdes}));
+                Ok(())
+            })?;
+            Ok(json!({"removed": refdes, "routing": "cleared"}))
+        }
+        "set_pin_role" => {
+            let (refdes, pin, basis) = (need_str(input, "refdes")?.to_string(), need_str(input, "pin")?.to_string(), need_str(input, "basis")?.to_string());
+            let role = match need_str(input, "role")? {
+                "power_in" => PinKind::PowerIn,
+                "power_source" => PinKind::PowerSource,
+                "input" => PinKind::Input,
+                "output" => PinKind::Output,
+                "io" => PinKind::Io,
+                "passive" => PinKind::Passive,
+                "nc" => PinKind::Nc,
+                other => bail!("unknown role `{other}`"),
+            };
+            let mpn = s.edit(|b, lib| {
+                let mpn = b.comp(&refdes).with_context(|| format!("no component {refdes}"))?.mpn.clone();
+                let note = format!("Pin {pin} role set to {role:?} by Claude: {basis}");
+                let part = b.parts.get_mut(&mpn).context("component has no part data")?;
+                let mut hit = false;
+                for p in part.pins.iter_mut().filter(|p| p.name == pin || p.pad == pin) {
+                    p.kind = role;
+                    hit = true;
+                }
+                if !hit {
+                    bail!("{mpn} has no pin `{pin}`");
+                }
+                part.sources.push(note.clone());
+                let _ = lib;
+                b.record("claude", "set_pin_role", json!({"part": mpn, "pin": pin, "role": format!("{role:?}"), "basis": basis}));
+                Ok(mpn)
+            })?;
+            // Keep the library copy in step so later placements agree.
+            if let (Some(lp), Some(bp)) = (s.lib.parts.get_mut(&mpn), s.board.parts.get(&mpn)) {
+                *lp = bp.clone();
+            }
+            Ok(json!({"part": mpn, "pin": pin, "checks": check_summary(s)}))
+        }
+        "auto_place" => {
+            let refs: Option<Vec<String>> = input.get("refs").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+            let report = s.edit(|b, _| {
+                let r = place::auto_place(b, refs.as_deref());
+                b.record("claude", "auto_place", serde_json::to_value(&r)?);
+                Ok(r)
+            })?;
+            let at: Vec<Value> = s.board.components.iter().filter(|c| report.placed.contains(&c.refdes)).map(|c| json!({"ref": c.refdes, "x_mm": r2(to_mm(c.pos.x)), "y_mm": r2(to_mm(c.pos.y)), "rotation": c.rot})).collect();
+            Ok(json!({"placed": at, "could_not_fit": report.failed, "routing": "cleared", "checks": check_summary(s)}))
+        }
+        "add_block" => {
+            let kind = need_str(input, "kind")?.to_string();
+            let why = need_str(input, "why")?.to_string();
+            let at = Pt::mm(need_num(input, "x_mm")?, need_num(input, "y_mm")?);
+            let params = input.get("params").cloned().unwrap_or_else(|| json!({}));
+            let id = s.edit(|b, lib| {
+                let before = b.components.len();
+                let id = blocks::add_block(b, lib, &kind, &params, at, &why)?;
+                b.clear_routing();
+                let placed: Vec<String> = b.components[before..].iter().map(|c| c.refdes.clone()).collect();
+                b.record("claude", "add_block", json!({"id": id, "kind": kind, "why": why, "placed": placed}));
+                Ok(json!({"id": id, "placed": placed}))
+            })?;
+            Ok(json!({"added": id, "routing": "cleared", "checks": check_summary(s)}))
+        }
+        "remove_block" => {
+            let id = need_str(input, "id")?.to_string();
+            let n = s.edit(|b, _| {
+                let n = blocks::remove_block(b, &id)?;
+                b.record("claude", "remove_block", json!({"id": id}));
+                Ok(n)
+            })?;
+            Ok(json!({"removed_components": n, "routing": "cleared"}))
+        }
+        "move_component" => {
+            let refdes = need_str(input, "refdes")?.to_string();
+            let at = Pt::mm(need_num(input, "x_mm")?, need_num(input, "y_mm")?);
+            let rot = input.get("rotation").and_then(Value::as_i64);
+            s.edit(|b, _| {
+                let i = b.comp_index(&refdes).with_context(|| format!("no component {refdes}"))?;
+                b.components[i].pos = at;
+                if let Some(r) = rot {
+                    if r % 90 != 0 {
+                        bail!("rotation must be a multiple of 90 degrees");
+                    }
+                    b.components[i].rot = (r as i32).rem_euclid(360);
+                }
+                b.clear_routing();
+                b.record("claude", "move_component", json!({"refdes": refdes, "x_mm": to_mm(at.x), "y_mm": to_mm(at.y), "rotation": rot}));
+                Ok(())
+            })?;
+            Ok(json!({"moved": refdes, "routing": "cleared", "checks": check_summary(s)}))
+        }
+        "set_board" => {
+            let input = input.clone();
+            s.edit(|b, _| {
+                if let Some(w) = input.get("width_mm").and_then(Value::as_f64) {
+                    b.outline.w = mm(w);
+                }
+                if let Some(h) = input.get("height_mm").and_then(Value::as_f64) {
+                    b.outline.h = mm(h);
+                }
+                if let Some(r) = input.get("corner_radius_mm").and_then(Value::as_f64) {
+                    b.outline.r = mm(r);
+                }
+                if b.outline.w <= 0 || b.outline.h <= 0 || b.outline.r < 0 || b.outline.r * 2 > b.outline.w.min(b.outline.h) {
+                    bail!("outline must be positive and the corner radius at most half the shorter side");
+                }
+                if let Some(n) = input.get("name").and_then(Value::as_str) {
+                    b.name = n.to_string();
+                }
+                if let Some(c) = input.get("mask_color").and_then(Value::as_str) {
+                    b.stackup.mask_color = c.to_string();
+                }
+                if let Some(f) = input.get("finish").and_then(Value::as_str) {
+                    b.stackup.finish = f.to_string();
+                }
+                if ["width_mm", "height_mm", "corner_radius_mm"].iter().any(|k| input.get(k).is_some()) {
+                    b.clear_routing();
+                }
+                b.record("claude", "set_board", input.clone());
+                Ok(())
+            })?;
+            Ok(json!({"size_mm": [to_mm(s.board.outline.w), to_mm(s.board.outline.h)], "checks": check_summary(s)}))
+        }
+        "set_intent" => {
+            let purpose = need_str(input, "purpose")?.to_string();
+            let reqs: Vec<String> = input.get("requirements").and_then(Value::as_array).context("missing array field `requirements`")?.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            s.edit(|b, _| {
+                b.intent.purpose = purpose.clone();
+                b.intent.requirements = reqs.clone();
+                b.record("claude", "set_intent", json!({"purpose": purpose, "requirements": reqs}));
+                Ok(())
+            })?;
+            Ok(json!({"ok": true}))
+        }
+        "connect_pin" => {
+            let (refdes, pin, net) = (need_str(input, "refdes")?.to_string(), need_str(input, "pin")?.to_string(), need_str(input, "net")?.to_string());
+            s.edit(|b, _| {
+                let i = b.comp_index(&refdes).with_context(|| format!("no component {refdes}"))?;
+                let part = b.part_of(&b.components[i]).context("component has no part data")?;
+                let pads: Vec<String> = part.pads_of(&pin).iter().map(|p| p.to_string()).collect();
+                if pads.is_empty() {
+                    bail!("{refdes} has no pin `{pin}`; pins are: {}", part.pins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
+                }
+                for pad in pads {
+                    if net.is_empty() {
+                        b.components[i].pins.remove(&pad);
+                    } else {
+                        b.components[i].pins.insert(pad, net.clone());
+                    }
+                }
+                if !net.is_empty() {
+                    b.ensure_net(&net, NetKind::Signal, None);
+                }
+                b.clear_routing();
+                b.record("claude", "connect_pin", json!({"refdes": refdes, "pin": pin, "net": net}));
+                Ok(())
+            })?;
+            Ok(json!({"ok": true, "routing": "cleared", "checks": check_summary(s)}))
+        }
+        "inspect" => inspect(s, need_str(input, "target")?),
+        "autoroute" => {
+            let report = s.edit(|b, _| {
+                let r = route::autoroute(b);
+                b.record("claude", "autoroute", serde_json::to_value(&r)?);
+                Ok(r)
+            })?;
+            Ok(json!({"routing": report, "checks": check_summary(s)}))
+        }
+        "run_checks" => Ok(diagnostics(s)),
+        "waive_check" => {
+            let w = Waiver { check: need_str(input, "check")?.to_string(), subject: need_str(input, "subject")?.to_string(), reason: need_str(input, "reason")?.to_string() };
+            if w.reason.trim().len() < 8 {
+                bail!("a waiver needs a real reason");
+            }
+            s.edit(|b, _| {
+                b.record("claude", "waive_check", json!({"check": w.check, "subject": w.subject, "reason": w.reason}));
+                b.waivers.push(w.clone());
+                Ok(())
+            })?;
+            Ok(json!({"waived": true, "checks": check_summary(s)}))
+        }
+        "quote" => {
+            let n = input.get("boards").and_then(Value::as_u64).filter(|n| (1..=100_000).contains(n)).context("`boards` must be between 1 and 100000")? as u32;
+            let q = bom::quote(&s.board, n);
+            let lines: Vec<Value> = q
+                .lines
+                .iter()
+                .map(|c| json!({"part": c.line.mpn, "refs": c.line.refs, "per_board": c.line.qty, "buy": c.buy_qty, "unit_usd": c.unit_price, "line_usd": c.extended.map(r2), "source": c.line.offer.as_ref().map(|o| format!("{} {} read {}", o.distributor, o.sku, o.fetched))}))
+                .collect();
+            Ok(json!({
+                "boards": n, "parts_total_usd": r2(q.parts_total), "parts_per_board_usd": r2(q.per_board), "unpriced": q.unpriced, "lines": lines,
+                "not_included": "PCB fabrication and assembly labour. PCBWay quotes those when the files are uploaded, and sources parts itself, so its parts figure will differ from distributor list prices.",
+            }))
+        }
+        "refresh_prices" => {
+            let results = {
+                let mut board = s.board.clone();
+                let r = pricing::refresh(&mut board);
+                s.edit(|b, _| {
+                    b.parts = board.parts.clone();
+                    Ok(())
+                })?;
+                r
+            };
+            Ok(json!({"refreshed": results.iter().filter(|r| r.ok).count(), "failed": results.iter().filter(|r| !r.ok).map(|r| format!("{}: {}", r.mpn, r.detail)).collect::<Vec<_>>()}))
+        }
+        "export_pcbway" => {
+            let boards = input.get("boards").and_then(Value::as_u64).unwrap_or(5).clamp(1, 100_000) as u32;
+            let dir = export_dir(s);
+            let r = export_pcbway(&s.board, &dir, &ExportOptions { boards, force: false })?;
+            Ok(json!({
+                "folder": r.dir, "gerber_zip": r.gerber_zip, "bom": r.bom, "centroid": r.centroid, "order_sheet": r.order_sheet,
+                "gerber_files": r.gerber_files, "tightest_track_mm": to_mm(r.measured.min_track), "tightest_gap_mm": r2(to_mm(r.measured.min_space)),
+                "smallest_hole_mm": to_mm(r.measured.min_hole), "parts_total_usd": r2(r.quote.parts_total),
+            }))
+        }
+        "undo" => {
+            if s.undo() {
+                Ok(json!({"undone": true, "checks": check_summary(s)}))
+            } else {
+                Err(anyhow!("nothing to undo"))
+            }
+        }
+        other => bail!("unknown tool `{other}`"),
+    }
+}
+
+/// True for tools that can change the board, so the view knows to redraw.
+pub fn mutates(name: &str) -> bool {
+    !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "inspect" | "run_checks" | "quote" | "export_pcbway")
+}

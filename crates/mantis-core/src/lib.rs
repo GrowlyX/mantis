@@ -3,9 +3,11 @@
 pub mod blocks;
 pub mod board;
 pub mod check;
+pub mod easyeda;
 pub mod footprint;
 pub mod geom;
 pub mod parts;
+pub mod place;
 pub mod route;
 pub mod sexpr;
 pub mod silk;

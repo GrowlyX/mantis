@@ -1,0 +1,73 @@
+//! A design session: the board, the part library and an undo stack.
+//!
+//! The app and the agent share one `Session` behind a mutex. Every change goes
+//! through it, so the view only ever has to watch `version`.
+
+use mantis_core::check::{self, Report};
+use mantis_core::{Board, Library};
+use std::path::PathBuf;
+
+pub struct Session {
+    pub board: Board,
+    pub lib: Library,
+    /// Bumped on every change to the board.
+    pub version: u64,
+    pub path: Option<PathBuf>,
+    undo: Vec<Board>,
+    report: Option<(u64, Report)>,
+}
+
+impl Session {
+    pub fn new(board: Board, path: Option<PathBuf>) -> Session {
+        Session { board, lib: Library::builtin(), version: 1, path, undo: Vec::new(), report: None }
+    }
+
+    /// Run `f` as one undoable change. A failed change leaves the board untouched.
+    pub fn edit<T>(&mut self, f: impl FnOnce(&mut Board, &Library) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let before = self.board.clone();
+        match f(&mut self.board, &self.lib) {
+            Ok(v) => {
+                self.undo.push(before);
+                if self.undo.len() > 64 {
+                    self.undo.remove(0);
+                }
+                self.version += 1;
+                Ok(v)
+            }
+            Err(e) => {
+                self.board = before;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        match self.undo.pop() {
+            Some(b) => {
+                self.board = b;
+                self.version += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Check results for the current board, computed once per version.
+    pub fn report(&mut self) -> &Report {
+        if self.report.as_ref().is_none_or(|(v, _)| *v != self.version) {
+            self.report = Some((self.version, check::run(&self.board)));
+        }
+        &self.report.as_ref().unwrap().1
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        match &self.path {
+            Some(p) => self.board.save(p),
+            None => Ok(()),
+        }
+    }
+}

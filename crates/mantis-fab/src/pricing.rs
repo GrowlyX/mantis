@@ -31,8 +31,18 @@ pub fn today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// What LCSC says about one product.
+#[derive(Clone, Debug)]
+pub struct LcscProduct {
+    pub offer: Offer,
+    pub mpn: String,
+    pub manufacturer: String,
+    pub description: String,
+    pub package: String,
+}
+
 /// Read one LCSC product by its `C` number.
-pub fn lcsc_offer(sku: &str) -> Result<(Offer, String)> {
+pub fn lcsc_product(sku: &str) -> Result<LcscProduct> {
     let url = format!("https://wmsc.lcsc.com/ftps/wm/product/detail?productCode={sku}");
     let v: serde_json::Value = agent().get(&url).call().with_context(|| format!("LCSC lookup for {sku}"))?.into_json()?;
     let r = v.get("result").filter(|r| r.is_object()).with_context(|| format!("LCSC has no product {sku}"))?;
@@ -41,9 +51,9 @@ pub fn lcsc_offer(sku: &str) -> Result<(Offer, String)> {
         .map(|a| a.iter().filter_map(|p| Some((p["ladder"].as_u64()? as u32, p["usdPrice"].as_f64()?))).collect())
         .unwrap_or_default();
     breaks.sort_by_key(|b| b.0);
-    let mpn = r["productModel"].as_str().unwrap_or_default().to_string();
-    Ok((
-        Offer {
+    let text = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+    Ok(LcscProduct {
+        offer: Offer {
             distributor: "LCSC".into(),
             sku: sku.to_string(),
             stock: r["stockNumber"].as_i64().unwrap_or(0),
@@ -51,8 +61,70 @@ pub fn lcsc_offer(sku: &str) -> Result<(Offer, String)> {
             fetched: today(),
             url: format!("https://www.lcsc.com/product-detail/{sku}.html"),
         },
-        mpn,
-    ))
+        mpn: text("productModel"),
+        manufacturer: text("brandNameEn"),
+        description: text("productIntroEn"),
+        package: text("encapStandard"),
+    })
+}
+
+pub fn lcsc_offer(sku: &str) -> Result<(Offer, String)> {
+    let p = lcsc_product(sku)?;
+    Ok((p.offer, p.mpn))
+}
+
+/// What came back from importing a part, including anything approximated.
+pub struct Imported {
+    pub part: mantis_core::parts::Part,
+    pub footprint: mantis_core::footprint::Footprint,
+    pub notes: Vec<String>,
+}
+
+fn normalize_lcsc(code: &str) -> Result<String> {
+    let c = code.trim().to_uppercase();
+    let c = if c.starts_with('C') { c } else { format!("C{c}") };
+    if c.len() < 2 || !c[1..].chars().all(|ch| ch.is_ascii_digit()) {
+        anyhow::bail!("`{code}` is not an LCSC part number (they look like C25744)");
+    }
+    Ok(c)
+}
+
+/// Fetch any LCSC part with its footprint, pin table, price ladder and stock.
+/// The footprint and pins come from the EasyEDA library LCSC maintains for
+/// assembly; price and stock come from LCSC's product page.
+pub fn import_part(code: &str) -> Result<Imported> {
+    let sku = normalize_lcsc(code)?;
+    let url = format!("https://easyeda.com/api/products/{sku}/components?version=6.4.19.5");
+    let v: serde_json::Value = agent().get(&url).call().with_context(|| format!("EasyEDA lookup for {sku}"))?.into_json()?;
+    let result = v.get("result").filter(|r| r.is_object()).with_context(|| format!("{sku} has no symbol or footprint in the EasyEDA library"))?;
+    let (mut part, footprint, notes) = mantis_core::easyeda::parse(result, &sku, &today())?;
+    let mut notes = notes.notes;
+    match lcsc_product(&sku) {
+        Ok(p) => {
+            if !p.mpn.is_empty() {
+                part.mpn = p.mpn.clone();
+            }
+            if !p.manufacturer.is_empty() {
+                part.manufacturer = p.manufacturer;
+            }
+            if !p.description.is_empty() {
+                part.description = p.description;
+            }
+            if !p.package.is_empty() {
+                part.package = p.package;
+            }
+            part.attrs = mantis_core::easyeda::passive_attrs(&part.prefix, &part.description);
+            // Passives read better by value than by part number.
+            part.value = match part.prefix.as_str() {
+                "R" | "C" | "L" => part.description.split_whitespace().next().unwrap_or(&p.mpn).to_string(),
+                _ => p.mpn,
+            };
+            part.sources.push(format!("LCSC product data for {sku}, read {}", today()));
+            part.offers = vec![p.offer];
+        }
+        Err(e) => notes.push(format!("no price or stock: {e:#}")),
+    }
+    Ok(Imported { part, footprint, notes })
 }
 
 #[derive(Clone, Debug, Serialize)]

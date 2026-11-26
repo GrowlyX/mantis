@@ -4,13 +4,15 @@ use anyhow::{Result, bail};
 use mantis_core::check::{self, Severity, TIERS};
 use mantis_core::{Board, Library, blocks, route};
 use mantis_fab::{ExportOptions, export_pcbway, pricing};
+use mantis_agent::{Agent, AgentEvent, ModelChoice, Session};
 use mantis_core::geom::to_mm;
+use std::sync::{Arc, Mutex};
 use mantis_render::{Camera, RenderOptions, ViewMode, build_scene, render};
 use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
+        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
     );
     std::process::exit(2)
 }
@@ -53,6 +55,29 @@ fn main() -> Result<()> {
             b.save(path)?;
             print_report(&b);
         }
+        "new" => {
+            let (w, h) = (args.get(2).and_then(|v| v.parse().ok()).unwrap_or(40.0), args.get(3).and_then(|v| v.parse().ok()).unwrap_or(40.0));
+            Board::new("Untitled board", w, h).save(path)?;
+            println!("created {} ({w} x {h} mm)", path.display());
+        }
+        "part" => {
+            // `path` is the LCSC code here.
+            let got = pricing::import_part(&args[1])?;
+            let (p, f) = (&got.part, &got.footprint);
+            println!("{} {} | {} | {} | {}", p.prefix, p.mpn, p.manufacturer, p.package, p.description);
+            println!("body {:.2} x {:.2} mm, {} pads, mount {:?}", to_mm(f.body.w()), to_mm(f.body.h()), f.pads.len(), p.mount);
+            for pin in &p.pins {
+                let pad = f.pads.iter().find(|x| x.name == pin.pad).unwrap();
+                println!("  {:<6} {:<12} {:?} at {:.3},{:.3} size {:.3}x{:.3} {:?}{}", pin.pad, pin.name, pin.kind, to_mm(pad.pos.x), to_mm(pad.pos.y), to_mm(pad.size[0]), to_mm(pad.size[1]), pad.kind, pad.drill.map(|d| format!(" drill {:.2}x{:.2}", to_mm(d[0]), to_mm(d[1]))).unwrap_or_default());
+            }
+            for o in &p.offers {
+                println!("  {} {} stock {} {:?}", o.distributor, o.sku, o.stock, o.breaks);
+            }
+            println!("  attrs {:?}", p.attrs);
+            for n in &got.notes {
+                println!("  note: {n}");
+            }
+        }
         "route" => {
             let mut b = Board::load(path)?;
             let r = route::autoroute(&mut b);
@@ -90,6 +115,25 @@ fn main() -> Result<()> {
             let frame = render(&scene, &cam, w, h, &RenderOptions::default());
             println!("{} triangles, {:.1} ms", scene.tris.len(), start.elapsed().as_secs_f64() * 1000.0);
             frame.save_png(Path::new(out))?;
+        }
+        "chat" => {
+            let Some(prompt) = args.get(2) else { usage() };
+            let Some(key) = mantis_agent::anthropic_key() else { bail!("set ANTHROPIC_API_KEY to chat") };
+            let session = Arc::new(Mutex::new(Session::new(Board::load(path)?, Some(path.to_path_buf()))));
+            let mut agent = Agent::new(ModelChoice::default(), key);
+            let result = agent.run_turn(
+                prompt,
+                &session,
+                Arc::new(|e| match e {
+                    AgentEvent::Text(t) => println!("{t}"),
+                    AgentEvent::ToolStart { name } => println!("  > {name}"),
+                    AgentEvent::ToolDone { name, ok, summary } => println!("  {} {name} {summary}", if ok { "ok" } else { "FAILED" }),
+                    AgentEvent::Error(e) => println!("error: {e}"),
+                    AgentEvent::BoardChanged | AgentEvent::Done => {}
+                }),
+            );
+            session.lock().unwrap().save()?;
+            result?;
         }
         "export" => {
             let Some(dir) = args.get(2) else { usage() };
