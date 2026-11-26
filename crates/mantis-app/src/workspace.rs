@@ -57,6 +57,8 @@ pub struct Workspace {
     key_error: Option<String>,
     items: Vec<Item>,
     busy: bool,
+    /// Set to end the running turn after its current step.
+    stop: Arc<std::sync::atomic::AtomicBool>,
     input: Entity<TextInput>,
     view: Rc<RefCell<Viewport>>,
     tab: Tab,
@@ -121,9 +123,11 @@ impl Workspace {
                 cx.notify();
             }),
         ];
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ws = Workspace {
             session: Arc::new(Mutex::new(session)),
-            agent: Arc::new(Mutex::new(key.map(|k| Agent::new(ModelChoice::default(), k)))),
+            agent: Arc::new(Mutex::new(key.map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone())))),
+            stop,
             has_key,
             key_error: None,
             items: Vec::new(),
@@ -279,7 +283,7 @@ impl Workspace {
             }
             match mantis_agent::save_anthropic_key(&text) {
                 Ok(()) => {
-                    *self.agent.lock().unwrap() = Some(Agent::new(ModelChoice::default(), text));
+                    *self.agent.lock().unwrap() = Some(Agent::new(ModelChoice::default(), text).with_cancel(self.stop.clone()));
                     self.has_key = true;
                     self.key_error = None;
                     self.input.update(cx, |i, cx| i.clear(cx));
@@ -602,6 +606,7 @@ impl Workspace {
         let t = self.theme;
         let name = self.session.lock().map(|s| s.board.name.clone()).unwrap_or_default();
         let selection = self.describe(self.view.borrow().selected);
+        let stopping = self.busy && self.stop.load(std::sync::atomic::Ordering::SeqCst);
         let items: Vec<gpui::AnyElement> = self.items.iter().enumerate().map(|(i, it)| self.render_item(i, it, cx)).collect();
 
         div()
@@ -626,7 +631,7 @@ impl Workspace {
                     .flex_col()
                     .gap(px(12.))
                     .children(items)
-                    .when(self.busy, |d| d.child(div().text_color(t.muted).text_size(px(12.5)).child("Working…"))),
+                    .when(self.busy, |d| d.child(div().text_color(t.muted).text_size(px(12.5)).child(if stopping { "Stopping…" } else { "Working…" }))),
             )
             .child(
                 div()
@@ -665,10 +670,18 @@ impl Workspace {
                             .items_center()
                             .gap(px(8.))
                             .child(div().flex_1().min_w_0().h(px(36.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.raised).when(self.key_error.is_some(), |d| d.border_1().border_color(t.red)).child(self.input.clone()))
-                            .child(self.button("send", if self.has_key { "Send" } else { "Save" }, t.accent).h(px(36.)).when(self.busy, |d| d.opacity(0.4)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let text = this.input.read(cx).text().to_string();
-                                this.submit(text, cx);
-                            }))),
+                            .when(!self.busy, |d| {
+                                d.child(self.button("send", if self.has_key { "Send" } else { "Save" }, t.accent).h(px(36.)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    let text = this.input.read(cx).text().to_string();
+                                    this.submit(text, cx);
+                                })))
+                            })
+                            .when(self.busy, |d| {
+                                d.child(self.button("stop", "Stop", t.red).h(px(36.)).when(stopping, |b| b.opacity(0.4)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    cx.notify();
+                                })))
+                            }),
                     )
                     .when_some(self.key_error.clone(), |d, e| d.child(div().text_color(t.red).text_size(px(12.)).child(SharedString::from(e)))),
             )

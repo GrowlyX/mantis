@@ -23,8 +23,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Stops a confused loop from running forever on one user message.
-const MAX_STEPS: usize = 40;
 const MAX_TOKENS: u32 = 16_000;
 
 pub const SYSTEM: &str = "You are the design engineer inside Mantis, an app that turns a stated purpose into a circuit board that can be ordered from PCBWay, fabricated and assembled.
@@ -197,9 +195,11 @@ impl Agent {
         self
     }
 
-    /// A handle that stops the current turn after its present step.
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        self.cancel.clone()
+    /// Share a stop switch with the caller. Setting it ends the turn after the
+    /// step in flight; nothing else limits how long a turn may run.
+    pub fn with_cancel(mut self, flag: Arc<AtomicBool>) -> Agent {
+        self.cancel = flag;
+        self
     }
 
     pub fn turns(&self) -> usize {
@@ -233,8 +233,12 @@ impl Agent {
             }
         };
         match result {
-            Ok(history) => {
+            Ok((history, stopped)) => {
+                // Keep what was done even when stopped, so "continue" picks up from here.
                 self.history = history;
+                if stopped {
+                    bail!("Stopped. Say continue to pick up where it left off.");
+                }
                 emit(AgentEvent::Done);
                 Ok(())
             }
@@ -244,14 +248,13 @@ impl Agent {
 }
 
 /// Provider-independent loop: one request per step until the model stops calling tools.
-async fn run<M>(model: M, messages: Vec<Message>, tools: Vec<Tool>, body: Value, headers: HashMap<String, String>, emit: Emit, cancel: Arc<AtomicBool>) -> Result<Vec<Message>>
+async fn run<M>(model: M, messages: Vec<Message>, tools: Vec<Tool>, body: Value, headers: HashMap<String, String>, emit: Emit, cancel: Arc<AtomicBool>) -> Result<(Vec<Message>, bool)>
 where
     M: LanguageModel + ToolCallSupport + TextInputSupport,
 {
     let seen = Arc::new(AtomicUsize::new(messages.len()));
-    let steps = Arc::new(AtomicUsize::new(0));
     let (hook_emit, hook_seen) = (emit.clone(), seen.clone());
-    let (stop_steps, stop_cancel) = (steps.clone(), cancel.clone());
+    let stop_cancel = cancel.clone();
 
     let mut builder = LanguageModelRequest::builder().model(model).system(SYSTEM).messages(messages);
     for t in tools {
@@ -271,19 +274,14 @@ where
                 }
             }
         })
-        .stop_when(move |_| stop_steps.fetch_add(1, Ordering::SeqCst) + 1 >= MAX_STEPS || stop_cancel.load(Ordering::SeqCst))
+        // No step limit: the turn runs until the model is done or the user stops it.
+        .stop_when(move |_| stop_cancel.load(Ordering::SeqCst))
         .headers(headers)
         .body(body)
         .build();
 
     let response = request.generate_text().await.map_err(|e| anyhow!(friendly(&e.to_string())))?;
-    if cancel.load(Ordering::SeqCst) {
-        bail!("Stopped.");
-    }
-    if steps.load(Ordering::SeqCst) >= MAX_STEPS {
-        bail!("Stopped after {MAX_STEPS} steps without finishing.");
-    }
-    Ok(response.options.messages())
+    Ok((response.options.messages(), cancel.load(Ordering::SeqCst)))
 }
 
 fn friendly(raw: &str) -> String {
@@ -406,6 +404,34 @@ mod tests {
         let second = seen[1]["messages"].as_array().unwrap();
         assert_eq!(second.len(), 3);
         assert_eq!(second[2]["content"], "two");
+    }
+
+    #[test]
+    fn stopping_keeps_the_work_so_far() {
+        let (url, seen) = fake_api(vec![
+            reply(json!([tool_use("t1", "set_board", json!({"name": "Renamed"}))]), "tool_use"),
+            reply(json!([{"type": "text", "text": "Carrying on."}]), "end_turn"),
+        ]);
+        let session = Arc::new(Mutex::new(Session::new(Board::new("t", 34.0, 50.0), None)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut agent = Agent::new(ModelChoice::default(), "test-key".into()).with_base_url(&url).with_cancel(stop.clone());
+        let flag = stop.clone();
+        let err = agent
+            .run_turn("rename it", &session, Arc::new(move |e| {
+                if matches!(e, AgentEvent::ToolDone { .. }) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }))
+            .unwrap_err();
+        assert!(err.to_string().starts_with("Stopped"), "{err}");
+        assert_eq!(session.lock().unwrap().board.name, "Renamed");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // The next turn starts from the stopped one, tool call and result included.
+        agent.run_turn("continue", &session, Arc::new(|_| {})).unwrap();
+        let seen = seen.lock().unwrap();
+        let sent = seen[1]["messages"].to_string();
+        assert!(sent.contains("rename it") && sent.contains("set_board") && sent.contains("continue"), "{sent}");
     }
 
     #[test]
