@@ -86,13 +86,22 @@ const HALF_FOV_TAN: f32 = 0.364; // 40 degree vertical field of view
 impl Camera {
     /// Frame a board of the given size.
     pub fn fit(w_mm: f32, h_mm: f32, aspect: f32, top_down: bool) -> Camera {
-        let need_v = h_mm / 2.0 / HALF_FOV_TAN;
-        let need_h = w_mm / 2.0 / (HALF_FOV_TAN * aspect.max(0.1));
+        let aspect = aspect.max(0.1);
+        let dist = if top_down {
+            let need_v = h_mm / 2.0 / HALF_FOV_TAN;
+            let need_h = w_mm / 2.0 / (HALF_FOV_TAN * aspect);
+            need_v.max(need_h) * 1.12
+        } else {
+            // Seen at an angle the board can present its diagonal, so frame the
+            // sphere around it; that holds for any orbit position.
+            let radius = w_mm.hypot(h_mm) / 2.0 + 4.0;
+            (radius / HALF_FOV_TAN).max(radius / (HALF_FOV_TAN * aspect)) * 0.8
+        };
         Camera {
             target: [w_mm / 2.0, h_mm / 2.0, 0.0],
             yaw: if top_down { 0.0 } else { -0.5 },
             pitch: if top_down { std::f32::consts::FRAC_PI_2 } else { 0.85 },
-            dist: need_v.max(need_h) * if top_down { 1.12 } else { 1.25 },
+            dist,
             ortho: top_down,
         }
     }
