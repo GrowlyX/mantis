@@ -164,10 +164,28 @@ pub struct Found {
     pub price: Option<f64>,
 }
 
-/// Search the wider LCSC catalogue (about half a million parts) through the
-/// open jlcsearch index. Results have a price and stock but no footprint yet,
-/// so they cannot be placed until a footprint is attached.
+/// Search the LCSC catalogue. Two public indexes are asked and merged, because
+/// each is good at something different: JLCPCB's own search matches part
+/// numbers, and the open jlcsearch index matches descriptive words.
 pub fn search_catalog(query: &str, limit: usize) -> Result<Vec<Found>> {
+    let by_number = search_jlcpcb(query, limit);
+    let by_words = search_jlcsearch(query, limit);
+    if let (Err(e), Err(_)) = (&by_number, &by_words) {
+        anyhow::bail!("catalogue search failed: {e:#}");
+    }
+    let mut out: Vec<Found> = Vec::new();
+    for f in by_number.unwrap_or_default().into_iter().chain(by_words.unwrap_or_default()) {
+        if !out.iter().any(|o| o.lcsc == f.lcsc) {
+            out.push(f);
+        }
+    }
+    // In-stock parts first; a part nobody stocks cannot be assembled.
+    out.sort_by_key(|f| f.stock.unwrap_or(0) <= 0);
+    out.truncate(limit);
+    Ok(out)
+}
+
+fn search_jlcsearch(query: &str, limit: usize) -> Result<Vec<Found>> {
     let v: serde_json::Value = agent()
         .get("https://jlcsearch.tscircuit.com/api/search")
         .query("q", query)
@@ -187,6 +205,31 @@ pub fn search_catalog(query: &str, limit: usize) -> Result<Vec<Found>> {
                     description: c["description"].as_str().unwrap_or_default().to_string(),
                     stock: c["stock"].as_i64(),
                     price: c["price"].as_f64(),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn search_jlcpcb(query: &str, limit: usize) -> Result<Vec<Found>> {
+    let v: serde_json::Value = agent()
+        .post("https://jlcpcb.com/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList")
+        .send_json(serde_json::json!({"keyword": query, "currentPage": 1, "pageSize": limit * 2, "searchSource": "search", "componentAttributes": []}))
+        .context("catalogue search")?
+        .into_json()?;
+    Ok(v["data"]["componentPageInfo"]["list"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                // Codes starting C99 are placeholders for customer-supplied parts, not stock.
+                .filter(|c| c["componentCode"].as_str().is_some_and(|code| !code.starts_with("C99")))
+                .map(|c| Found {
+                    lcsc: c["componentCode"].as_str().unwrap_or_default().to_string(),
+                    mpn: c["componentModelEn"].as_str().unwrap_or_default().to_string(),
+                    package: c["componentSpecificationEn"].as_str().unwrap_or_default().to_string(),
+                    description: c["describe"].as_str().unwrap_or_default().to_string(),
+                    stock: c["stockCount"].as_i64(),
+                    price: c["componentPrices"][0]["productPrice"].as_f64(),
                 })
                 .collect()
         })
