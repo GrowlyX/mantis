@@ -3,6 +3,7 @@
 pub mod bom;
 pub mod drill;
 pub mod gerber;
+pub mod models;
 pub mod package;
 pub mod pricing;
 

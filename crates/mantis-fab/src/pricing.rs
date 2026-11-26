@@ -39,6 +39,9 @@ pub struct LcscProduct {
     pub manufacturer: String,
     pub description: String,
     pub package: String,
+    pub datasheet: Option<String>,
+    /// The parameter table on the product page.
+    pub specs: std::collections::BTreeMap<String, String>,
 }
 
 /// Read one LCSC product by its `C` number.
@@ -65,6 +68,11 @@ pub fn lcsc_product(sku: &str) -> Result<LcscProduct> {
         manufacturer: text("brandNameEn"),
         description: text("productIntroEn"),
         package: text("encapStandard"),
+        datasheet: r["pdfUrl"].as_str().filter(|u| u.starts_with("http")).map(String::from),
+        specs: r["paramVOList"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|p| Some((p["paramNameEn"].as_str()?.to_string(), p["paramValueEn"].as_str().filter(|v| !v.is_empty() && *v != "-")?.to_string()))).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -97,8 +105,24 @@ pub fn import_part(code: &str) -> Result<Imported> {
     let url = format!("https://easyeda.com/api/products/{sku}/components?version=6.4.19.5");
     let v: serde_json::Value = agent().get(&url).call().with_context(|| format!("EasyEDA lookup for {sku}"))?.into_json()?;
     let result = v.get("result").filter(|r| r.is_object()).with_context(|| format!("{sku} has no symbol or footprint in the EasyEDA library"))?;
-    let (mut part, footprint, notes) = mantis_core::easyeda::parse(result, &sku, &today())?;
+    let (mut part, footprint, notes, pose) = mantis_core::easyeda::parse(result, &sku, &today())?;
     let mut notes = notes.notes;
+    // Seat the real CAD model, which also gives the part's true height.
+    match pose {
+        Some(pose) => match crate::models::load_mesh(&pose.id, true) {
+            Ok(mesh) => {
+                let fit = mantis_core::model3d::fit(&mesh, &pose, &footprint);
+                part.body.size[2] = mantis_core::geom::mm(fit.height as f64);
+                if fit.pads_matched * 2 < fit.pads_total {
+                    notes.push(format!("3D model lines up with only {} of {} pads; its position may be off", fit.pads_matched, fit.pads_total));
+                }
+                part.sources.push(format!("EasyEDA 3D model {} (height {:.2} mm)", pose.id, fit.height));
+                part.model = Some(fit.model);
+            }
+            Err(e) => notes.push(format!("no 3D model: {e:#}")),
+        },
+        None => notes.push("the library has no 3D model for this part; drawn as a block of assumed height".into()),
+    }
     match lcsc_product(&sku) {
         Ok(p) => {
             if !p.mpn.is_empty() {
@@ -119,6 +143,8 @@ pub fn import_part(code: &str) -> Result<Imported> {
                 "R" | "C" | "L" => part.description.split_whitespace().next().unwrap_or(&p.mpn).to_string(),
                 _ => p.mpn,
             };
+            part.datasheet = p.datasheet;
+            part.specs = p.specs;
             part.sources.push(format!("LCSC product data for {sku}, read {}", today()));
             part.offers = vec![p.offer];
         }

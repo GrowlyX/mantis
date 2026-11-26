@@ -35,6 +35,9 @@ You can design any board. You are not limited to a fixed menu:
 - When the user asks for a product (a microphone, a game console, a sensor node), work out what it needs: the main chip or module, power input and regulation, the interface parts, connectors, and every supporting passive the datasheets call for (decoupling, pull-ups, straps, crystal loads, feedback dividers). Then build all of it.
 
 How to work:
+- Use real, specific things. For every item in the product, including displays, batteries, speakers, sensors and switches, pick an exact orderable part rather than a generic placeholder, so its pins, size and 3D model are known. Parts are imported with their real CAD model and true height, and the user sees them on the board. If the catalogue has a module with a footprint (many displays do), place it with add_part. If the item only connects through a header, socket or cable (a display that plugs in, a battery on a lead), place its connector with add_part and add the item itself with add_mechanical, using dimensions from its datasheet or product data.
+- Do not guess what a datasheet can tell you. When pin order, pin function, a rating, a required external part or a dimension matters, call read_datasheet and use what it says. Only fall back to an assumption when the datasheet does not answer it, and then say exactly which assumption you made.
+- Give a product a way to be mounted when it needs one. add_mount_hole drills a hole for a metric screw (M1.6 to M6) and draws the screw with a pan, countersunk or socket head. Keep holes at least a head radius plus 1 mm from the board edge and from parts.
 - Design like a careful engineer. Choose parts that are in stock. Read each part with get_part before wiring it; take pin names, pad numbers and roles from that result and never from memory.
 - Circuit values and topology are your engineering judgment. In each part's `why`, say what it does and where the value comes from (a datasheet recommendation, a formula, a standard). If you are unsure of a datasheet detail that matters, say so in your reply instead of guessing silently.
 - Declare every supply rail and ground with connect's kind and volts. If an imported part's pin role is wrong for the checks (for example a regulator output inferred as a plain I/O), fix it with set_pin_role and give the basis.
@@ -126,6 +129,9 @@ fn summarize(name: &str, result: &Value) -> String {
         "add_part" => format!("{} {}", result["placed"].as_str().unwrap_or(""), result["part"].as_str().unwrap_or("")),
         "connect" => format!("{} ({})", result["net"].as_str().unwrap_or(""), result["joined"].as_array().map_or(0, |a| a.len())),
         "remove_component" => result["removed"].as_str().unwrap_or("").to_string(),
+        "read_datasheet" => format!("{} · {} pages matched", result["part"].as_str().unwrap_or(""), result["matches"].as_array().map_or(0, |a| a.len())),
+        "add_mechanical" => result["added"].as_str().unwrap_or("").to_string(),
+        "add_mount_hole" => format!("{} · {} mm hole", result["added"].as_str().unwrap_or(""), result["hole_mm"]),
         "auto_place" => format!("{} placed", result["placed"].as_array().map_or(0, |a| a.len())),
         "inspect" => result["ref"].as_str().or(result["net"].as_str()).unwrap_or("").to_string(),
         "move_component" => result["moved"].as_str().unwrap_or("").to_string(),
@@ -152,6 +158,9 @@ fn board_tools(session: &Arc<Mutex<Session>>, emit: &Emit) -> Result<Vec<Tool>> 
                         None => Ok(vec![]),
                     };
                     let outcome = fetched.and_then(|notes| {
+                        if tool_name == "read_datasheet" {
+                            return tools::read_datasheet(&session, &input);
+                        }
                         let mut s = session.lock().map_err(|_| anyhow!("the design session is unavailable"))?;
                         let mut v = tools::call(&mut s, &tool_name, &input)?;
                         if !notes.is_empty() {

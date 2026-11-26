@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
+        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli add <board.mantis> <LCSC code> <x> <y> [rot]\n                                          place a part\n  mantis-cli tool <board.mantis> <tool> <json>\n                                          run one agent tool by hand\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
     );
     std::process::exit(2)
 }
@@ -74,9 +74,44 @@ fn main() -> Result<()> {
                 println!("  {} {} stock {} {:?}", o.distributor, o.sku, o.stock, o.breaks);
             }
             println!("  attrs {:?}", p.attrs);
+            println!("  height {:.2} mm, model {:?}", to_mm(p.body.size[2]), p.model);
+            println!("  datasheet {:?}", p.datasheet);
+            println!("  specs {:?}", p.specs);
             for n in &got.notes {
                 println!("  note: {n}");
             }
+        }
+        "add" => {
+            let (Some(code), Some(x), Some(y)) = (args.get(2), args.get(3).and_then(|v| v.parse::<f64>().ok()), args.get(4).and_then(|v| v.parse::<f64>().ok())) else { usage() };
+            let rot = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let got = pricing::import_part(code)?;
+            let mut b = Board::load(path)?;
+            let mut lib = Library::builtin();
+            let mpn = got.part.mpn.clone();
+            lib.footprints.insert(got.footprint.name.clone(), got.footprint);
+            lib.parts.insert(mpn.clone(), got.part);
+            let r = b.add_component(&lib, &mpn, mantis_core::geom::Pt::mm(x, y), rot, &[], None, "added from the command line")?;
+            b.save(path)?;
+            println!("{r} {mpn} {:?}", got.notes);
+        }
+        "tool" => {
+            // Run one agent tool by hand: mantis-cli tool <board> <name> '<json input>'
+            let (Some(name), Some(input)) = (args.get(2), args.get(3)) else { usage() };
+            let input: serde_json::Value = serde_json::from_str(input)?;
+            let session = Arc::new(Mutex::new(Session::new(Board::load(path)?, Some(path.to_path_buf()))));
+            // Parts already on the board are known without a fetch.
+            {
+                let mut s = session.lock().unwrap();
+                let (parts, fps) = (s.board.parts.clone(), s.board.footprints.clone());
+                s.lib.parts.extend(parts);
+                s.lib.footprints.extend(fps);
+            }
+            if let Some(key) = mantis_agent::tools::part_argument(name, &input) {
+                mantis_agent::tools::ensure_part(&session, key)?;
+            }
+            let out = if name == "read_datasheet" { mantis_agent::tools::read_datasheet(&session, &input)? } else { mantis_agent::tools::call(&mut session.lock().unwrap(), name, &input)? };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            session.lock().unwrap().save()?;
         }
         "route" => {
             let mut b = Board::load(path)?;
@@ -103,7 +138,9 @@ fn main() -> Result<()> {
             let b = Board::load(path)?;
             let (w, h) = (1400usize, 1000usize);
             let mode = if flat { ViewMode::Layout } else { ViewMode::Realistic };
-            let scene = build_scene(&b, mode);
+            let mut models = mantis_fab::models::ModelStore::new();
+            mantis_fab::models::load_for_board(&b, &mut models, true);
+            let scene = build_scene(&b, mode, &models);
             let mut cam = Camera::fit(to_mm(b.outline.w) as f32, to_mm(b.outline.h) as f32, w as f32 / h as f32, flat);
             if let Some(i) = args.iter().position(|a| a == "--yaw") {
                 cam.yaw = args[i + 1].parse()?;

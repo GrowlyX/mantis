@@ -5,7 +5,7 @@
 
 use crate::session::Session;
 use anyhow::{Context, Result, anyhow, bail};
-use mantis_core::board::{NetKind, Waiver};
+use mantis_core::board::{Layer, MechKind, Mechanical, MountHole, NetKind, ScrewHead, Waiver};
 use mantis_core::check::Severity;
 use mantis_core::geom::{Pt, mm, to_mm};
 use mantis_core::parts::PinKind;
@@ -64,6 +64,44 @@ pub fn definitions() -> Vec<Value> {
             }),
             &["net", "pins"],
         ),
+        tool(
+            "read_datasheet",
+            "Read the manufacturer's datasheet for a part and get back the pages that match what you are looking for. Use it whenever a fact matters and the pin table alone does not settle it: pin functions and order, absolute maximum ratings, the recommended application circuit, required external parts, timing, mechanical dimensions. Quote the page you relied on in the part's `why`.",
+            json!({"part": text("LCSC code or part number of a part already loaded with get_part"), "find": text("Words to look for, e.g. 'pin description', 'absolute maximum', 'typical application', 'recommended land pattern'")}),
+            &["part", "find"],
+        ),
+        tool(
+            "add_mechanical",
+            "Add something that is part of the product but not soldered to this board, so it is drawn and checked for clearance: a display module that plugs into a header, a battery on a lead, a speaker, a standoff-mounted panel. Prefer a real soldered part with add_part when one exists; use this for items that connect through a header, socket or cable.",
+            json!({
+                "name": text("Short unique name, e.g. Display, Battery"),
+                "kind": {"type": "string", "enum": ["display", "battery", "generic"]},
+                "x_mm": num("Centre X on the board"), "y_mm": num("Centre Y on the board"),
+                "width_mm": num("Size along X before rotation"), "length_mm": num("Size along Y before rotation"), "thickness_mm": num("Thickness"),
+                "gap_mm": num("Air gap between the board surface and the item's near face, e.g. the height of the socket or standoff it sits on"),
+                "side": {"type": "string", "enum": ["top", "bottom"]},
+                "rotation": {"type": "integer", "description": "Degrees; multiples of 90"},
+                "attached_to": text("Reference designator of the header or connector it plugs into, if any"),
+                "part": text("What to buy: part number, LCSC code, or a precise description with its dimensions source"),
+                "why": text("One sentence on its role and where the dimensions come from"),
+            }),
+            &["name", "kind", "x_mm", "y_mm", "width_mm", "length_mm", "thickness_mm", "gap_mm", "part", "why"],
+        ),
+        tool(
+            "add_mount_hole",
+            "Add a mounting hole sized for a metric screw, and optionally the screw itself. The hole is drilled in the fab files and the head area is kept clear of parts and copper. Countersunk heads sit flush and need a countersink requested from the fab.",
+            json!({
+                "name": text("Short unique name, e.g. H1"),
+                "x_mm": num("Hole centre X"), "y_mm": num("Hole centre Y"),
+                "screw": {"type": "string", "enum": ["M1.6", "M2", "M2.5", "M3", "M4", "M5", "M6"]},
+                "head": {"type": "string", "enum": ["pan", "countersunk", "socket", "none"], "description": "Head style; none for a bare hole"},
+                "length_mm": num("Screw length under the head; defaults to 6"),
+                "side": {"type": "string", "enum": ["top", "bottom"], "description": "Side the head is on"},
+            }),
+            &["name", "x_mm", "y_mm", "screw", "head"],
+        ),
+        tool("remove_mount_hole", "Remove a mounting hole by name.", json!({"name": text("Hole name")}), &["name"]),
+        tool("remove_mechanical", "Remove an off-board item by name.", json!({"name": text("Name given in add_mechanical")}), &["name"]),
         tool("remove_component", "Remove one component. Routing is cleared.", json!({"refdes": text("Reference designator")}), &["refdes"]),
         tool(
             "set_pin_role",
@@ -175,10 +213,17 @@ pub fn board_summary(s: &mut Session) -> Value {
                 "x_mm": r2(to_mm(c.pos.x)),
                 "y_mm": r2(to_mm(c.pos.y)),
                 "rotation": c.rot,
+                "height_mm": part.map(|p| r2(to_mm(p.body.size[2]))),
                 "block": c.block,
             })
         })
         .collect();
+    let mechanicals: Vec<Value> = b
+        .mechanicals
+        .iter()
+        .map(|m| json!({"name": m.name, "kind": format!("{:?}", m.kind), "x_mm": to_mm(m.pos.x), "y_mm": to_mm(m.pos.y), "size_mm": m.size.map(to_mm), "gap_mm": to_mm(m.gap), "side": format!("{:?}", m.side), "attached_to": m.attached_to, "part": m.part}))
+        .collect();
+    let holes: Vec<Value> = b.mount_holes.iter().map(|m| json!({"name": m.name, "screw": m.thread, "head": format!("{:?}", m.head), "x_mm": to_mm(m.pos.x), "y_mm": to_mm(m.pos.y), "length_mm": to_mm(m.length), "side": format!("{:?}", m.side)})).collect();
     let nets: Vec<Value> = b
         .nets
         .iter()
@@ -214,7 +259,7 @@ pub fn board_summary(s: &mut Session) -> Value {
         "fab": b.fab_profile,
     });
     let checks = check_summary(s);
-    json!({"board": head, "blocks": blocks, "components": components, "nets": nets, "routing": {"tracks": tracks, "vias": vias}, "checks": checks})
+    json!({"board": head, "blocks": blocks, "components": components, "off_board_items": mechanicals, "mount_holes": holes, "nets": nets, "routing": {"tracks": tracks, "vias": vias}, "checks": checks})
 }
 
 fn diagnostics(s: &mut Session) -> Value {
@@ -256,7 +301,7 @@ pub fn inspect(s: &Session, target: &str) -> Result<Value> {
         return Ok(json!({
             "ref": c.refdes, "part": part.mpn, "manufacturer": part.manufacturer, "description": part.description,
             "package": part.package, "x_mm": to_mm(c.pos.x), "y_mm": to_mm(c.pos.y), "rotation": c.rot,
-            "why": c.why, "block": c.block, "pins": pins, "limits": part.attrs,
+            "why": c.why, "block": c.block, "pins": pins, "limits": part.attrs, "specs": part.specs, "height_mm": to_mm(part.body.size[2]),
             "straps": part.straps.iter().map(|x| json!({"pin": x.pin, "pull": format!("{:?}", x.pull), "reason": x.reason})).collect::<Vec<_>>(),
             "sources": part.sources, "footprint": fp.map(|f| json!({"name": f.name, "source": f.source})), "offers": offers,
         }));
@@ -301,9 +346,31 @@ pub fn ensure_part(session: &std::sync::Arc<std::sync::Mutex<Session>>, key: &st
     Ok(got.notes)
 }
 
+/// Read a part's datasheet. Downloads and text extraction run without the session lock.
+pub fn read_datasheet(session: &std::sync::Arc<std::sync::Mutex<Session>>, input: &Value) -> Result<Value> {
+    let key = need_str(input, "part")?;
+    let find = need_str(input, "find")?;
+    let (mpn, sku, url) = {
+        let s = session.lock().map_err(|_| anyhow!("session unavailable"))?;
+        let part = find_part(&s, key).or_else(|| s.board.parts.get(key)).with_context(|| format!("part `{key}` is not loaded; call get_part first"))?;
+        let url = part.datasheet.clone().with_context(|| format!("{} has no datasheet link on its product page", part.mpn))?;
+        (part.mpn.clone(), part.offers.first().map(|o| o.sku.clone()).unwrap_or_else(|| part.mpn.chars().filter(|c| c.is_ascii_alphanumeric()).collect()), url)
+    };
+    let pages = mantis_fab::models::datasheet_pages(&sku, &url)?;
+    let hits = mantis_fab::models::search_pages(&pages, find, 4, 4500);
+    if hits.is_empty() {
+        return Ok(json!({"part": mpn, "pages_total": pages.len(), "matches": [], "note": "No page mentions those words. Try other terms, or fewer of them."}));
+    }
+    Ok(json!({
+        "part": mpn, "source": url, "pages_total": pages.len(),
+        "matches": hits.iter().map(|(n, text)| json!({"page": n, "text": text})).collect::<Vec<_>>(),
+        "note": "Text only: tables may read out of order and drawings are not included. If a detail is still unclear, say so.",
+    }))
+}
+
 /// Tools that name a part which may need fetching first.
 pub fn part_argument<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
-    matches!(name, "get_part" | "add_part").then(|| input.get("part").and_then(Value::as_str)).flatten()
+    matches!(name, "get_part" | "add_part" | "read_datasheet").then(|| input.get("part").and_then(Value::as_str)).flatten()
 }
 
 /// Run one tool. `Err` becomes an error result Claude can read and react to.
@@ -348,6 +415,10 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
             Ok(json!({
                 "part": part.mpn, "prefix": part.prefix, "manufacturer": part.manufacturer, "description": part.description, "package": part.package,
                 "mount": format!("{:?}", part.mount),
+                "height_mm": r2(to_mm(part.body.size[2])),
+                "has_3d_model": part.model.is_some(),
+                "datasheet_available": part.datasheet.is_some(),
+                "specs": part.specs,
                 "body_mm": [r2(to_mm(fp.body.w())), r2(to_mm(fp.body.h()))],
                 "courtyard_mm": {"x": [r2(to_mm(fp.courtyard.min.x)), r2(to_mm(fp.courtyard.max.x))], "y": [r2(to_mm(fp.courtyard.min.y)), r2(to_mm(fp.courtyard.max.y))]},
                 "pins": pins, "limits": part.attrs, "sources": part.sources, "footprint_source": fp.source,
@@ -406,6 +477,105 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
                 Ok(joined)
             })?;
             Ok(json!({"net": net, "joined": joined, "routing": "cleared", "checks": check_summary(s)}))
+        }
+        "add_mechanical" => {
+            let name = need_str(input, "name")?.trim().to_string();
+            let kind = match need_str(input, "kind")? {
+                "display" => MechKind::Display,
+                "battery" => MechKind::Battery,
+                _ => MechKind::Generic,
+            };
+            let size = [mm(need_num(input, "width_mm")?), mm(need_num(input, "length_mm")?), mm(need_num(input, "thickness_mm")?)];
+            let gap = mm(need_num(input, "gap_mm")?);
+            if name.is_empty() || size.iter().any(|v| *v <= 0) || gap < 0 {
+                bail!("a mechanical item needs a name, positive sizes and a gap of zero or more");
+            }
+            let rot = input.get("rotation").and_then(Value::as_i64).unwrap_or(0);
+            if rot % 90 != 0 {
+                bail!("rotation must be a multiple of 90 degrees");
+            }
+            let item = Mechanical {
+                name: name.clone(),
+                kind,
+                pos: Pt::mm(need_num(input, "x_mm")?, need_num(input, "y_mm")?),
+                rot: (rot as i32).rem_euclid(360),
+                size,
+                side: if input.get("side").and_then(Value::as_str) == Some("bottom") { Layer::Bottom } else { Layer::Top },
+                gap,
+                attached_to: input.get("attached_to").and_then(Value::as_str).filter(|v| !v.is_empty()).map(String::from),
+                part: need_str(input, "part")?.to_string(),
+                why: need_str(input, "why")?.to_string(),
+            };
+            s.edit(|b, _| {
+                if let Some(r) = &item.attached_to
+                    && b.comp(r).is_none()
+                {
+                    bail!("no component {r} to attach to");
+                }
+                b.mechanicals.retain(|m| m.name != item.name);
+                b.record("claude", "add_mechanical", json!({"name": item.name, "part": item.part, "why": item.why}));
+                b.mechanicals.push(item.clone());
+                Ok(())
+            })?;
+            Ok(json!({"added": name, "checks": check_summary(s)}))
+        }
+        "add_mount_hole" => {
+            let name = need_str(input, "name")?.trim().to_string();
+            let thread = need_str(input, "screw")?.trim().to_uppercase();
+            let head = match need_str(input, "head")? {
+                "pan" => ScrewHead::Pan,
+                "countersunk" => ScrewHead::Countersunk,
+                "socket" => ScrewHead::Socket,
+                "none" => ScrewHead::None,
+                other => bail!("unknown head `{other}`"),
+            };
+            let spec = mantis_core::board::screw_spec(&thread, head).with_context(|| format!("unknown screw size `{thread}`; use M1.6, M2, M2.5, M3, M4, M5 or M6"))?;
+            let hole = MountHole {
+                name: name.clone(),
+                pos: Pt::mm(need_num(input, "x_mm")?, need_num(input, "y_mm")?),
+                thread: thread.clone(),
+                head,
+                length: mm(input.get("length_mm").and_then(Value::as_f64).filter(|v| *v > 0.0).unwrap_or(6.0)),
+                side: if input.get("side").and_then(Value::as_str) == Some("bottom") { Layer::Bottom } else { Layer::Top },
+            };
+            if name.is_empty() {
+                bail!("a mounting hole needs a name");
+            }
+            s.edit(|b, _| {
+                b.mount_holes.retain(|m| m.name != hole.name);
+                b.mount_holes.push(hole.clone());
+                b.clear_routing();
+                b.record("claude", "add_mount_hole", json!({"name": hole.name, "screw": hole.thread, "head": format!("{:?}", hole.head)}));
+                Ok(())
+            })?;
+            Ok(json!({"added": name, "hole_mm": to_mm(spec.hole), "head_diameter_mm": to_mm(spec.head_dia), "head_height_mm": to_mm(spec.head_height), "routing": "cleared", "checks": check_summary(s)}))
+        }
+        "remove_mount_hole" => {
+            let name = need_str(input, "name")?.to_string();
+            s.edit(|b, _| {
+                let before = b.mount_holes.len();
+                b.mount_holes.retain(|m| m.name != name);
+                if b.mount_holes.len() == before {
+                    bail!("no mounting hole named {name}");
+                }
+                b.clear_routing();
+                b.record("claude", "remove_mount_hole", json!({"name": name}));
+                Ok(())
+            })?;
+            Ok(json!({"removed": name, "routing": "cleared"}))
+        }
+        "remove_mechanical" => {
+            let name = need_str(input, "name")?.to_string();
+            s.edit(|b, _| {
+                let before = b.mechanicals.len();
+                b.mechanicals.retain(|m| m.name != name);
+                if b.mechanicals.len() == before {
+                    bail!("no item named {name}");
+                }
+                b.record("claude", "remove_mechanical", json!({"name": name}));
+                Ok(())
+            })?;
+            Ok(json!({"removed": name}))
         }
         "remove_component" => {
             let refdes = need_str(input, "refdes")?.to_string();
@@ -644,5 +814,5 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
 
 /// True for tools that can change the board, so the view knows to redraw.
 pub fn mutates(name: &str) -> bool {
-    !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "inspect" | "run_checks" | "quote" | "export_pcbway")
+    !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "read_datasheet" | "inspect" | "run_checks" | "quote" | "export_pcbway")
 }

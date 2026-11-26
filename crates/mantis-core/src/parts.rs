@@ -123,6 +123,14 @@ pub struct Part {
     pub straps: Vec<Strap>,
     /// Where the pin table and limits came from.
     pub sources: Vec<String>,
+    /// CAD model and how it sits on the footprint, when one is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<crate::model3d::ModelRef>,
+    /// The distributor's parameter table (ratings, sizes), as text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub specs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datasheet: Option<String>,
 }
 
 impl Part {
@@ -218,6 +226,9 @@ fn passive(mpn: &str, mfr: &str, desc: &str, value: &str, prefix: &str, package:
         body: b,
         offers,
         attrs: attrs(a),
+        model: None,
+        specs: BTreeMap::new(),
+        datasheet: None,
         straps: vec![],
         sources: vec![format!("LCSC product data for {mpn}, read 2026-11-26")],
     }
@@ -266,6 +277,9 @@ fn seed() -> Vec<Part> {
         body: body(Switch, 5.1, 5.1, 1.5),
         offers: lcsc("C318884", 333_420, &[(20, 0.0198), (200, 0.0151), (600, 0.013), (4000, 0.0112)]),
         attrs: attrs(&[]),
+        model: None,
+        specs: BTreeMap::new(),
+        datasheet: None,
         straps: vec![],
         sources: vec!["LCSC product data for TS-1187A-B-A-B, read 2026-11-26".into()],
     });
@@ -284,6 +298,9 @@ fn seed() -> Vec<Part> {
         body: Body { style: Header, size: [mm(2.54), mm(15.24), mm(8.5)], offset: [0, mm(-6.35)] },
         offers: lcsc("C7501264", 6_800, &[(10, 0.0314), (100, 0.0291), (300, 0.028), (2000, 0.0272)]),
         attrs: attrs(&[]),
+        model: None,
+        specs: BTreeMap::new(),
+        datasheet: None,
         straps: vec![],
         sources: vec!["LCSC product data for ZX-PZ2.54-1-6PZZ, read 2026-11-26".into()],
     });
@@ -308,6 +325,9 @@ fn seed() -> Vec<Part> {
         body: Body { style: UsbC, size: [mm(8.94), mm(7.3), mm(3.16)], offset: [0, 0] },
         offers: lcsc("C165948", 388_210, &[(5, 0.1888), (50, 0.149), (150, 0.1296), (1000, 0.1051)]),
         attrs: attrs(&[("v_max", 20.0), ("i_max", 3.0)]),
+        model: None,
+        specs: BTreeMap::new(),
+        datasheet: None,
         straps: vec![],
         sources: vec![
             "KiCad symbol Connector:USB_C_Receptacle_USB2.0_16P (pin names by contact)".into(),
@@ -329,6 +349,9 @@ fn seed() -> Vec<Part> {
         offers: lcsc("C51118", 8_700, &[(5, 0.1683), (50, 0.13), (150, 0.1113), (500, 0.0946)]),
         // Diodes AP2112 datasheet: VIN 2.5-6.0 V, IOUT 600 mA, dropout 250 mV at 600 mA.
         attrs: attrs(&[("vin_max", 6.0), ("vin_min", 2.5), ("vout", 3.3), ("iout_max", 0.6), ("dropout", 0.25)]),
+        model: None,
+        specs: BTreeMap::new(),
+        datasheet: None,
         straps: vec![],
         sources: vec![
             "KiCad symbol Regulator_Linear:AP2112K-3.3 (pinout)".into(),
@@ -370,6 +393,9 @@ fn seed() -> Vec<Part> {
         offers: lcsc("C2934560", 6_757, &[(1, 3.0731), (10, 2.6778), (30, 2.476), (100, 2.2064)]),
         // Espressif module datasheet: supply 3.0-3.6 V, and the supply should deliver 500 mA.
         attrs: attrs(&[("vin_max", 3.6), ("vin_min", 3.0), ("i_load", 0.5)]),
+        model: None,
+        specs: BTreeMap::new(),
+        datasheet: None,
         straps: vec![
             Strap { pin: "IO2".into(), pull: Pull::Up, reason: "Strapping pin: must be high at reset to boot from flash".into() },
             Strap { pin: "IO8".into(), pull: Pull::Up, reason: "Strapping pin: must be high for download boot to work".into() },

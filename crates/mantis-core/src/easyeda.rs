@@ -9,6 +9,7 @@
 
 use crate::footprint::{Footprint, Line, Pad, PadKind, PadShape, grow, union};
 use crate::geom::{Nm, Pt, Rect, mm};
+use crate::model3d::RawPose;
 use crate::parts::{Body, BodyStyle, Mount, Part, PinDef, PinKind};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -89,7 +90,7 @@ pub struct ImportNotes {
 
 /// Build a part and its footprint from EasyEDA's `result` object for one LCSC code.
 /// Supply offers are filled in by the caller.
-pub fn parse(result: &Value, lcsc: &str, fetched: &str) -> Result<(Part, Footprint, ImportNotes)> {
+pub fn parse(result: &Value, lcsc: &str, fetched: &str) -> Result<(Part, Footprint, ImportNotes, Option<RawPose>)> {
     let mut notes = ImportNotes::default();
     let sym = &result["dataStr"];
     let pkg = &result["packageDetail"]["dataStr"];
@@ -102,6 +103,7 @@ pub fn parse(result: &Value, lcsc: &str, fetched: &str) -> Result<(Part, Footpri
     let mut pads: Vec<Pad> = Vec::new();
     let mut silk = Vec::new();
     let mut body: Option<Rect> = None;
+    let mut pose: Option<RawPose> = None;
     let mut approximated = 0;
     for shape in shapes.iter().filter_map(Value::as_str) {
         let f: Vec<&str> = shape.split('~').collect();
@@ -186,6 +188,11 @@ pub fn parse(result: &Value, lcsc: &str, fetched: &str) -> Result<(Part, Footpri
                         let turned = a["c_rotation"].as_str().and_then(|r| r.split(',').nth(2).map(num)).is_some_and(|z| (z.round() as i32).rem_euclid(180) == 90);
                         let (w, h) = if turned { (h, w) } else { (w, h) };
                         body = Some(Rect::new(Pt::new(c.x - len(w) / 2, c.y - len(h) / 2), Pt::new(c.x + len(w) / 2, c.y + len(h) / 2)));
+                        if let Some(id) = a["uuid"].as_str().filter(|u| !u.is_empty()) {
+                            let r: Vec<f32> = a["c_rotation"].as_str().unwrap_or("0,0,0").split(',').map(|v| num(v) as f32).collect();
+                            let rot = [r.first().copied().unwrap_or(0.0), r.get(1).copied().unwrap_or(0.0), r.get(2).copied().unwrap_or(0.0)];
+                            pose = Some(RawPose { id: id.to_string(), rot, centre: [c.x as f32 / 1e6, c.y as f32 / 1e6] });
+                        }
                     }
                 }
             }
@@ -305,8 +312,11 @@ pub fn parse(result: &Value, lcsc: &str, fetched: &str) -> Result<(Part, Footpri
         attrs: BTreeMap::new(),
         straps: vec![],
         sources,
+        model: None,
+        specs: BTreeMap::new(),
+        datasheet: None,
     };
-    Ok((part, footprint, notes))
+    Ok((part, footprint, notes, pose))
 }
 
 #[cfg(test)]
@@ -334,7 +344,8 @@ mod tests {
 
     #[test]
     fn imports_pads_pins_and_roles() {
-        let (part, fp, _) = parse(&regulator(), "C51118", "2026-11-26").unwrap();
+        let (part, fp, _, pose) = parse(&regulator(), "C51118", "2026-11-26").unwrap();
+        assert!(pose.is_none());
         assert_eq!(part.mpn, "AP2112K-3.3TRG1");
         assert_eq!(part.prefix, "U");
         assert_eq!(fp.pads.len(), 5);

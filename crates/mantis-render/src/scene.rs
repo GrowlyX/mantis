@@ -1,7 +1,8 @@
 //! Turns a board into triangles.
 
 use crate::{Pick, V3};
-use mantis_core::board::{Board, Component, Layer, Owner};
+use mantis_core::board::{Board, Component, Layer, MechKind, Owner, ScrewHead};
+use mantis_core::model3d::ModelStore;
 use mantis_core::footprint::{Footprint, PadKind};
 use mantis_core::geom::{Pt, Shape};
 use mantis_core::parts::{BodyStyle, Part};
@@ -92,6 +93,23 @@ impl Scene {
         }
     }
 
+    /// A round solid that tapers from radius `r0` at `z0` to `r1` at `z1`, capped at both ends.
+    #[allow(clippy::too_many_arguments)]
+    fn frustum(&mut self, x: f32, y: f32, r0: f32, z0: f32, r1: f32, z1: f32, color: Rgb, id: u32) {
+        const N: usize = 28;
+        let at = |i: usize, r: f32, z: f32| {
+            let a = i as f32 / N as f32 * std::f32::consts::TAU;
+            [x + r * a.cos(), y + r * a.sin(), z]
+        };
+        for i in 0..N {
+            let (a0, b0, a1, b1) = (at(i, r0, z0), at(i + 1, r0, z0), at(i, r1, z1), at(i + 1, r1, z1));
+            self.tri(a0, b0, b1, color, id, true);
+            self.tri(a0, b1, a1, color, id, true);
+            self.tri([x, y, z0], a0, b0, color, id, true);
+            self.tri([x, y, z1], a1, b1, color, id, true);
+        }
+    }
+
     fn shape(&mut self, s: &Shape, z: f32, color: Rgb, id: u32) {
         self.poly(&s.outline(4), z, color, id, false);
     }
@@ -147,12 +165,23 @@ const SILVER: Rgb = [192, 195, 199];
 const GOLD: Rgb = [212, 172, 78];
 const BLACK: Rgb = [34, 35, 38];
 
-fn body(scene: &mut Scene, board: &Board, ci: usize, c: &Component, part: &Part, fp: &Footprint) {
+fn body(scene: &mut Scene, board: &Board, ci: usize, c: &Component, part: &Part, fp: &Footprint, models: &ModelStore) {
     let mm = |v: i64| (v as f64 * NM) as f32;
     let (sx, sy, sz) = (mm(part.body.size[0]), mm(part.body.size[1]), mm(part.body.size[2]));
     let (ox, oy) = (mm(part.body.offset[0]), mm(part.body.offset[1]));
     let mut l = Local { scene, comp: c, thickness: mm(board.stackup.thickness), id: Pick::Component(ci).encode() };
     let z = 0.04;
+    // The real CAD model, when it is loaded, replaces the stand-in shapes.
+    if let Some((pose, mesh)) = part.model.as_ref().and_then(|m| Some((m, models.get(&m.id)?))) {
+        for (tri, color) in mesh.tris.iter().zip(&mesh.colors) {
+            let p = tri.map(|v| {
+                let q = pose.apply(v);
+                l.world(q[0], q[1], q[2] + 0.02)
+            });
+            l.scene.tri(p[0], p[1], p[2], *color, l.id, true);
+        }
+        return;
+    }
     match part.body.style {
         BodyStyle::Resistor | BodyStyle::Capacitor | BodyStyle::Led => {
             let cap = sx * 0.22;
@@ -228,7 +257,16 @@ fn body(scene: &mut Scene, board: &Board, ci: usize, c: &Component, part: &Part,
     }
 }
 
-pub fn build_scene(board: &Board, mode: ViewMode) -> Scene {
+/// A cross-head drive: two thin slots.
+fn cross(s: &mut Scene, x: f32, y: f32, half: f32, z: f32, color: Rgb, id: u32) {
+    let w = half * 0.2;
+    for (hx, hy) in [(half, w), (w, half)] {
+        s.tri([x - hx, y - hy, z], [x + hx, y - hy, z], [x + hx, y + hy, z], color, id, false);
+        s.tri([x - hx, y - hy, z], [x + hx, y + hy, z], [x - hx, y + hy, z], color, id, false);
+    }
+}
+
+pub fn build_scene(board: &Board, mode: ViewMode, models: &ModelStore) -> Scene {
     let pal = palette(board, mode);
     let real = mode == ViewMode::Realistic;
     let mut s = Scene::default();
@@ -254,6 +292,7 @@ pub fn build_scene(board: &Board, mode: ViewMode) -> Scene {
             Owner::Track(i) => (if c.layer == Layer::Top { pal.top_copper } else { pal.bottom_copper }, 0.012, Pick::Track(i).encode()),
             Owner::Via(i) => (if real { pal.mask_over_copper } else { [168, 170, 174] }, 0.02, Pick::Via(i).encode()),
             Owner::Pad { comp, pad } => (pal.pad, 0.024, Pick::Pad { comp, pad }.encode()),
+            Owner::Mount(_) => continue,
         };
         s.shape(&c.shape, z_of(c.layer, lift), color, id);
     }
@@ -262,7 +301,11 @@ pub fn build_scene(board: &Board, mode: ViewMode) -> Scene {
             if layer == Layer::Bottom && !real {
                 continue;
             }
-            s.shape(&h.shape, z_of(layer, 0.036), pal.hole, board_id);
+            let id = match h.owner {
+                Owner::Mount(i) => Pick::Mount(i).encode(),
+                _ => board_id,
+            };
+            s.shape(&h.shape, z_of(layer, 0.036), pal.hole, id);
         }
     }
 
@@ -280,7 +323,7 @@ pub fn build_scene(board: &Board, mode: ViewMode) -> Scene {
         let (Some(part), Some(fp)) = (board.part_of(c), board.footprint_of(c)) else { continue };
         if real {
             if !c.dnp {
-                body(&mut s, board, ci, c, part, fp);
+                body(&mut s, board, ci, c, part, fp, models);
             }
         } else {
             // Body outline, so parts can still be seen and picked in the copper view.
@@ -288,6 +331,88 @@ pub fn build_scene(board: &Board, mode: ViewMode) -> Scene {
             for i in 0..4 {
                 s.shape(&Shape::capsule(r[i], r[(i + 1) % 4], 40_000), 0.034, [112, 118, 128], Pick::Component(ci).encode());
             }
+        }
+    }
+    // Screws in mounting holes.
+    for (mi, m) in board.mount_holes.iter().enumerate() {
+        let Some(spec) = m.spec() else { continue };
+        let id = Pick::Mount(mi).encode();
+        let f = |v: i64| (v as f64 * NM) as f32;
+        let (x, y) = (f(m.pos.x), f(m.pos.y));
+        let (thread, head_r, head_h, len) = (f(spec.thread) / 2.0, f(spec.head_dia) / 2.0, f(spec.head_height), f(m.length));
+        if !real {
+            // Show the head's footprint, which is what parts and copper must clear.
+            if m.head != ScrewHead::None {
+                let ring = Shape::circle(m.pos, spec.head_dia / 2).outline(8);
+                for i in 0..ring.len() {
+                    let p = |v: [f64; 2]| Pt::new(v[0] as i64, v[1] as i64);
+                    s.shape(&Shape::capsule(p(ring[i]), p(ring[(i + 1) % ring.len()]), 50_000), 0.035, [150, 154, 162], id);
+                }
+            }
+            continue;
+        }
+        if m.head == ScrewHead::None {
+            continue;
+        }
+        // Heights are measured outward from the surface the head sits on.
+        let z = |d: f32| if m.side == Layer::Top { d } else { -t - d };
+        let steel = if m.head == ScrewHead::Socket { [52, 54, 58] } else { [196, 198, 203] };
+        let dark = [40, 41, 45];
+        s.frustum(x, y, thread, z(0.0), thread, z(-len), [170, 172, 178], id);
+        match m.head {
+            ScrewHead::Pan => {
+                s.frustum(x, y, head_r, z(0.04), head_r, z(head_h * 0.55), steel, id);
+                s.frustum(x, y, head_r, z(head_h * 0.55), head_r * 0.72, z(head_h), steel, id);
+                cross(&mut s, x, y, head_r * 0.62, z(head_h + 0.015), dark, id);
+            }
+            ScrewHead::Socket => {
+                s.frustum(x, y, head_r, z(0.04), head_r, z(head_h), steel, id);
+                s.frustum(x, y, head_r * 0.5, z(head_h), head_r * 0.5, z(head_h + 0.02), [16, 16, 18], id);
+            }
+            ScrewHead::Countersunk => {
+                // Flush with the surface: the cone is inside the board, only its face shows.
+                s.frustum(x, y, head_r, z(0.05), thread, z(-head_h), steel, id);
+                s.frustum(x, y, head_r, z(0.04), head_r, z(0.06), steel, id);
+                cross(&mut s, x, y, head_r * 0.62, z(0.075), dark, id);
+            }
+            ScrewHead::None => {}
+        }
+    }
+    // Off-board items: display modules, batteries and the like.
+    for (mi, m) in board.mechanicals.iter().enumerate() {
+        let id = Pick::Mechanical(mi).encode();
+        let r = m.rect();
+        let (x0, y0, x1, y1) = ((r.min.x as f64 * NM) as f32, (r.min.y as f64 * NM) as f32, (r.max.x as f64 * NM) as f32, (r.max.y as f64 * NM) as f32);
+        if !real {
+            for (a, b) in [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))] {
+                let p = |v: (f32, f32)| Pt::new((v.0 as f64 / NM) as i64, (v.1 as f64 / NM) as i64);
+                s.shape(&Shape::capsule(p(a), p(b), 60_000), 0.035, [214, 160, 60], id);
+            }
+            continue;
+        }
+        let (gap, thick) = ((m.gap as f64 * NM) as f32, (m.size[2] as f64 * NM) as f32);
+        // Near and far faces, measured away from the board on the item's side.
+        let z_of = |d: f32| if m.side == Layer::Top { d } else { -t - d };
+        let mut slab = |x0: f32, y0: f32, x1: f32, y1: f32, d0: f32, d1: f32, color: [u8; 3]| {
+            let (a, b) = (z_of(d0), z_of(d1));
+            let v = [[x0, y0, a], [x1, y0, a], [x1, y1, a], [x0, y1, a], [x0, y0, b], [x1, y0, b], [x1, y1, b], [x0, y1, b]];
+            for q in [[4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7], [0, 3, 2, 1]] {
+                s.tri(v[q[0]], v[q[1]], v[q[2]], color, id, true);
+                s.tri(v[q[0]], v[q[2]], v[q[3]], color, id, true);
+            }
+        };
+        match m.kind {
+            MechKind::Display => {
+                slab(x0, y0, x1, y1, gap, gap + thick * 0.45, [26, 60, 110]);
+                slab(x0 + 0.6, y0 + 0.6, x1 - 0.6, y1 - 0.6, gap + thick * 0.45, gap + thick, [22, 22, 26]);
+                let (bx, by) = (((x1 - x0) * 0.06).max(1.2), ((y1 - y0) * 0.06).max(1.2));
+                slab(x0 + bx, y0 + by, x1 - bx, y1 - by, gap + thick, gap + thick + 0.03, [48, 62, 92]);
+            }
+            MechKind::Battery => {
+                slab(x0, y0, x1, y1, gap, gap + thick, [176, 182, 190]);
+                slab(x0, y1 - (y1 - y0) * 0.14, x1, y1, gap + thick, gap + thick + 0.03, [214, 168, 48]);
+            }
+            MechKind::Generic => slab(x0, y0, x1, y1, gap, gap + thick, [120, 124, 132]),
         }
     }
     s

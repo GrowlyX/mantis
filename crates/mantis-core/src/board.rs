@@ -158,6 +158,107 @@ pub struct Block {
     pub why: String,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrewHead {
+    /// A bare hole: no screw drawn.
+    None,
+    Pan,
+    Countersunk,
+    Socket,
+}
+
+/// Standard dimensions for one metric screw, in nanometres.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ScrewSpec {
+    pub thread: Nm,
+    /// Clearance hole, ISO 273 medium fit.
+    pub hole: Nm,
+    pub head_dia: Nm,
+    pub head_height: Nm,
+}
+
+/// Dimensions for a thread size such as `M2.5` and a head style.
+/// Pan heads follow ISO 7045, countersunk ISO 7046, socket caps ISO 4762.
+pub fn screw_spec(thread: &str, head: ScrewHead) -> Option<ScrewSpec> {
+    // thread, clearance hole, then (head diameter, head height) for pan, countersunk, socket
+    const TABLE: [(&str, f64, f64, [(f64, f64); 3]); 7] = [
+        ("M1.6", 1.6, 1.8, [(3.2, 1.3), (3.0, 0.96), (3.0, 1.6)]),
+        ("M2", 2.0, 2.4, [(4.0, 1.6), (3.8, 1.2), (3.8, 2.0)]),
+        ("M2.5", 2.5, 2.9, [(5.0, 2.1), (4.7, 1.5), (4.5, 2.5)]),
+        ("M3", 3.0, 3.4, [(5.6, 2.4), (5.5, 1.65), (5.5, 3.0)]),
+        ("M4", 4.0, 4.5, [(8.0, 3.1), (8.4, 2.7), (7.0, 4.0)]),
+        ("M5", 5.0, 5.5, [(9.5, 3.7), (9.3, 2.7), (8.5, 5.0)]),
+        ("M6", 6.0, 6.6, [(12.0, 4.6), (11.3, 3.3), (10.0, 6.0)]),
+    ];
+    let key = thread.trim().to_uppercase();
+    let row = TABLE.iter().find(|r| r.0 == key)?;
+    let (d, h) = match head {
+        ScrewHead::Pan => row.3[0],
+        ScrewHead::Countersunk => row.3[1],
+        ScrewHead::Socket => row.3[2],
+        ScrewHead::None => (row.2, 0.0),
+    };
+    Some(ScrewSpec { thread: mm(row.1), hole: mm(row.2), head_dia: mm(d), head_height: mm(h) })
+}
+
+/// A mounting hole, optionally with the screw that goes through it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MountHole {
+    pub name: String,
+    pub pos: Pt,
+    /// Thread size, e.g. `M2`, `M2.5`, `M3`.
+    pub thread: String,
+    pub head: ScrewHead,
+    /// Screw length under the head.
+    pub length: Nm,
+    /// The side the head is on.
+    pub side: Layer,
+}
+
+impl MountHole {
+    pub fn spec(&self) -> Option<ScrewSpec> {
+        screw_spec(&self.thread, self.head)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MechKind {
+    Display,
+    Battery,
+    Generic,
+}
+
+/// Something that belongs to the product but is not soldered to this board:
+/// a display module on a header, a battery on a lead, a speaker. It is drawn
+/// and checked for clearance, and listed separately when ordering.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mechanical {
+    pub name: String,
+    pub kind: MechKind,
+    /// Centre on the board.
+    pub pos: Pt,
+    pub rot: i32,
+    /// Width, length and thickness.
+    pub size: [Nm; 3],
+    pub side: Layer,
+    /// Air gap between the board surface and the item's near face.
+    pub gap: Nm,
+    /// The component it plugs into, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_to: Option<String>,
+    /// What to buy: a part number, an LCSC code or a description.
+    #[serde(default)]
+    pub part: String,
+    pub why: String,
+}
+
+impl Mechanical {
+    pub fn rect(&self) -> Rect {
+        let (w, h) = if self.rot.rem_euclid(180) == 90 { (self.size[1], self.size[0]) } else { (self.size[0], self.size[1]) };
+        Rect::new(Pt::new(self.pos.x - w / 2, self.pos.y - h / 2), Pt::new(self.pos.x + w / 2, self.pos.y + h / 2))
+    }
+}
+
 /// A recorded decision to accept a failing check.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Waiver {
@@ -191,6 +292,10 @@ pub struct Board {
     pub nets: BTreeMap<String, Net>,
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
+    #[serde(default)]
+    pub mechanicals: Vec<Mechanical>,
+    #[serde(default)]
+    pub mount_holes: Vec<MountHole>,
     pub waivers: Vec<Waiver>,
     pub log: Vec<LogEntry>,
 }
@@ -210,6 +315,7 @@ pub enum Owner {
     Pad { comp: usize, pad: usize },
     Track(usize),
     Via(usize),
+    Mount(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +350,8 @@ impl Board {
             nets: BTreeMap::new(),
             tracks: vec![],
             vias: vec![],
+            mechanicals: vec![],
+            mount_holes: vec![],
             waivers: vec![],
             log: vec![],
         }
@@ -389,6 +497,11 @@ impl Board {
         }
         for (i, v) in self.vias.iter().enumerate() {
             out.push(Hole { shape: Shape::circle(v.pos, v.drill / 2), size: [v.drill, v.drill], plated: true, owner: Owner::Via(i) });
+        }
+        for (i, m) in self.mount_holes.iter().enumerate() {
+            if let Some(spec) = m.spec() {
+                out.push(Hole { shape: Shape::circle(m.pos, spec.hole / 2), size: [spec.hole, spec.hole], plated: false, owner: Owner::Mount(i) });
+            }
         }
         out
     }

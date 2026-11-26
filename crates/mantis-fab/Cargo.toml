@@ -12,3 +12,4 @@ serde_json.workspace = true
 zip.workspace = true
 ureq.workspace = true
 mantis-core.workspace = true
+pdf-extract = "0.9"

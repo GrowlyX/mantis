@@ -18,6 +18,10 @@ pub enum Pick {
     Pad { comp: usize, pad: usize },
     Track(usize),
     Via(usize),
+    /// An off-board item such as a display module or battery.
+    Mechanical(usize),
+    /// A mounting hole and its screw.
+    Mount(usize),
 }
 
 impl Pick {
@@ -29,6 +33,8 @@ impl Pick {
             Pick::Pad { comp, pad } => 3 << 28 | (comp as u32 & 0x3fff) << 14 | (pad as u32 & 0x3fff),
             Pick::Track(i) => 4 << 28 | i as u32,
             Pick::Via(i) => 5 << 28 | i as u32,
+            Pick::Mechanical(i) => 6 << 28 | i as u32,
+            Pick::Mount(i) => 7 << 28 | i as u32,
         }
     }
 
@@ -40,6 +46,8 @@ impl Pick {
             3 => Pick::Pad { comp: (body >> 14) as usize, pad: (body & 0x3fff) as usize },
             4 => Pick::Track(body as usize),
             5 => Pick::Via(body as usize),
+            6 => Pick::Mechanical(body as usize),
+            7 => Pick::Mount(body as usize),
             _ => Pick::None,
         }
     }
@@ -208,27 +216,37 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOpti
     let (sw, sh) = (w.max(1) * ss, h.max(1) * ss);
     let light = norm([0.35, -0.45, 0.82]);
 
-    let mut tris: Vec<ScreenTri> = Vec::with_capacity(scene.tris.len());
-    for t in &scene.tris {
-        let (Some(a), Some(b), Some(c)) = (cam.project(t.p[0], sw as f32, sh as f32), cam.project(t.p[1], sw as f32, sh as f32), cam.project(t.p[2], sw as f32, sh as f32)) else {
-            continue;
-        };
-        let min_y = a[1].min(b[1]).min(c[1]).floor() as i32;
-        let max_y = a[1].max(b[1]).max(c[1]).ceil() as i32;
-        let (min_x, max_x) = (a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]));
-        if max_y < 0 || min_y >= sh as i32 || max_x < 0.0 || min_x >= sw as f32 {
-            continue;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12);
+    let project = |part: &[scene::Tri]| -> Vec<ScreenTri> {
+        let mut out = Vec::with_capacity(part.len());
+        for t in part {
+            let (Some(a), Some(b), Some(c)) = (cam.project(t.p[0], sw as f32, sh as f32), cam.project(t.p[1], sw as f32, sh as f32), cam.project(t.p[2], sw as f32, sh as f32)) else {
+                continue;
+            };
+            let min_y = a[1].min(b[1]).min(c[1]).floor() as i32;
+            let max_y = a[1].max(b[1]).max(c[1]).ceil() as i32;
+            let (min_x, max_x) = (a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]));
+            if max_y < 0 || min_y >= sh as i32 || max_x < 0.0 || min_x >= sw as f32 {
+                continue;
+            }
+            let color = if t.lit {
+                let n = norm(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
+                // Two-sided: a face is lit by whichever side faces the light.
+                let k = 0.42 + 0.58 * dot(n, light).abs();
+                [(t.color[0] as f32 * k) as u8, (t.color[1] as f32 * k) as u8, (t.color[2] as f32 * k) as u8]
+            } else {
+                t.color
+            };
+            out.push(ScreenTri { p: [a, b, c], color, id: t.id, min_y, max_y });
         }
-        let color = if t.lit {
-            let n = norm(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
-            // Two-sided: a face is lit by whichever side faces the light.
-            let k = 0.42 + 0.58 * dot(n, light).abs();
-            [(t.color[0] as f32 * k) as u8, (t.color[1] as f32 * k) as u8, (t.color[2] as f32 * k) as u8]
-        } else {
-            t.color
-        };
-        tris.push(ScreenTri { p: [a, b, c], color, id: t.id, min_y, max_y });
-    }
+        out
+    };
+    // Real part models can add hundreds of thousands of triangles, so project in parallel.
+    let chunk = scene.tris.len().div_ceil(threads).max(1);
+    let tris: Vec<ScreenTri> = std::thread::scope(|s| {
+        let handles: Vec<_> = scene.tris.chunks(chunk).map(|part| s.spawn(|| project(part))).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
 
     let mut color = vec![0u8; sw * sh * 3];
     for px in color.chunks_exact_mut(3) {
@@ -237,7 +255,6 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOpti
     let mut ids = vec![0u32; sw * sh];
     let mut depth = vec![f32::NEG_INFINITY; sw * sh];
 
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12);
     let band = sh.div_ceil(threads);
     std::thread::scope(|s| {
         let tris = &tris;
@@ -373,7 +390,7 @@ mod tests {
     #[test]
     fn centre_of_a_top_down_frame_hits_the_module() {
         let board = blocks::demo_board(&Library::builtin()).unwrap();
-        let scene = build_scene(&board, ViewMode::Realistic);
+        let scene = build_scene(&board, ViewMode::Realistic, &Default::default());
         let cam = Camera::fit(34.0, 50.0, 1.0, true);
         let frame = render(&scene, &cam, 300, 300, &RenderOptions { ssaa: 1, ..Default::default() });
         // The module body sits over (17, 40) mm.

@@ -17,6 +17,7 @@ struct Key {
     selected: Pick,
     hovered: Pick,
     stage: [u8; 3],
+    models: usize,
 }
 
 /// Everything the view remembers between frames.
@@ -29,7 +30,12 @@ pub struct Viewport {
     pub bounds: Bounds<Pixels>,
     pub scale: f32,
     key: Option<Key>,
-    scene: Option<(u64, ViewMode, Scene)>,
+    /// Real part models, loaded from the on-disk cache as boards need them.
+    models: mantis_fab::models::ModelStore,
+    /// Set by a background download so the next frame picks up new models.
+    pub fetched: Arc<std::sync::atomic::AtomicBool>,
+    fetching: Arc<std::sync::atomic::AtomicBool>,
+    scene: Option<(u64, ViewMode, usize, Scene)>,
     frame: Option<Frame>,
     image: Option<Arc<RenderImage>>,
     /// Images replaced since the last paint; their atlas tiles are freed then.
@@ -46,6 +52,9 @@ impl Viewport {
             bounds: Bounds::default(),
             scale: 2.0,
             key: None,
+            models: Default::default(),
+            fetched: Default::default(),
+            fetching: Default::default(),
             scene: None,
             frame: None,
             image: None,
@@ -98,15 +107,32 @@ impl Viewport {
         let Ok(s) = session.lock() else { return };
         let (bw, bh) = (to_mm(s.board.outline.w) as f32, to_mm(s.board.outline.h) as f32);
         let camera = *self.camera.get_or_insert_with(|| Camera::fit(bw, bh, w as f32 / h as f32, self.mode == ViewMode::Layout));
-        let key = Key { version: s.version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage };
+        // Models already on disk load here; anything else is fetched in the background.
+        use std::sync::atomic::Ordering;
+        if !mantis_fab::models::missing(&s.board, &self.models).is_empty() {
+            self.fetched.store(false, Ordering::SeqCst);
+            mantis_fab::models::load_for_board(&s.board, &mut self.models, false);
+            let missing = mantis_fab::models::missing(&s.board, &self.models);
+            if !missing.is_empty() && !self.fetching.swap(true, Ordering::SeqCst) {
+                let (fetched, fetching) = (self.fetched.clone(), self.fetching.clone());
+                std::thread::spawn(move || {
+                    let got = missing.iter().filter(|id| mantis_fab::models::model_text(id, true).is_ok()).count();
+                    fetching.store(false, Ordering::SeqCst);
+                    if got > 0 {
+                        fetched.store(true, Ordering::SeqCst);
+                    }
+                });
+            }
+        }
+        let key = Key { version: s.version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage, models: self.models.len() };
         if self.key == Some(key) {
             return;
         }
-        if self.scene.as_ref().is_none_or(|(v, m, _)| *v != s.version || *m != self.mode) {
-            self.scene = Some((s.version, self.mode, build_scene(&s.board, self.mode)));
+        if self.scene.as_ref().is_none_or(|(v, m, n, _)| *v != s.version || *m != self.mode || *n != self.models.len()) {
+            self.scene = Some((s.version, self.mode, self.models.len(), build_scene(&s.board, self.mode, &self.models)));
         }
         drop(s);
-        let scene = &self.scene.as_ref().unwrap().2;
+        let scene = &self.scene.as_ref().unwrap().3;
         // Retina frames are already dense; supersample only on 1x displays.
         let opts = RenderOptions { background: stage, ssaa: if scale >= 1.5 { 1 } else { 2 }, selected: self.selected, hovered: self.hovered, accent };
         let frame = render(scene, &camera, w, h, &opts);

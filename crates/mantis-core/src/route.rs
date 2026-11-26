@@ -190,6 +190,14 @@ fn route_all(board: &Board, order: &[String]) -> (Vec<Track>, Vec<Via>, Vec<Stri
             g.mark(&h.shape, layer, 0, HOLE_CLEARANCE - r.clearance);
         }
     }
+    // Keep copper out from under screw heads on both sides.
+    for m in &board.mount_holes {
+        if let Some(spec) = m.spec() {
+            for layer in [Layer::Top, Layer::Bottom] {
+                g.mark(&Shape::circle(m.pos, spec.head_dia.max(spec.hole) / 2), layer, 0, mm(0.1));
+            }
+        }
+    }
     // No vias in surface-mount pads: solder wicks down the hole during assembly.
     for comp in &board.components {
         let Some(fp) = board.footprint_of(comp) else { continue };

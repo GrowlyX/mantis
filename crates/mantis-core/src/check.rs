@@ -4,7 +4,7 @@
 //! proof yet: tiers 1-2 are exact checks against stored data, the rest are
 //! rules and arithmetic. The UI repeats that wording instead of "verified".
 
-use crate::board::{Board, Component, Copper, NetKind, Owner};
+use crate::board::{Board, Component, Copper, NetKind, Owner, ScrewHead};
 use crate::geom::{Nm, Pt, Shape, mm, to_mm};
 use crate::parts::{PinKind, Pull};
 use crate::route::edge_depth;
@@ -409,6 +409,7 @@ fn owner_name(b: &Board, o: Owner) -> String {
         Owner::Pad { comp, pad } => b.pad(comp, pad).map(|(c, p)| format!("{} pad {}", c.refdes, p.name)).unwrap_or_default(),
         Owner::Track(i) => format!("track on {}", b.tracks[i].net),
         Owner::Via(i) => format!("via on {}", b.vias[i].net),
+        Owner::Mount(i) => format!("mounting hole {}", b.mount_holes[i].name),
     }
 }
 
@@ -544,7 +545,7 @@ fn manufacturing(o: &mut Out, fab: &FabProfile) {
             let ring = match hole.owner {
                 Owner::Via(i) => (b.vias[i].dia - b.vias[i].drill) / 2,
                 Owner::Pad { comp, pad } => b.pad(comp, pad).map_or(0, |(_, p)| ((p.size[0] - hole.size[0]).min(p.size[1] - hole.size[1])) / 2),
-                Owner::Track(_) => 0,
+                Owner::Track(_) | Owner::Mount(_) => 0,
             };
             if ring < fab.min_annular {
                 o.push(6, "annular-ring", Severity::Error, &name, at, format!("{name}: annular ring is {} mm, minimum is {} mm", to_mm(ring), to_mm(fab.min_annular)));
@@ -620,6 +621,56 @@ fn manufacturing(o: &mut Out, fab: &FabProfile) {
                 o.push(6, "body-overlap", Severity::Error, &a.0.refdes, comp_at(a.0), format!("{} and {} physically overlap", a.0.refdes, c.0.refdes));
             } else if a.2.intersects(&c.2) {
                 o.push(6, "courtyard-overlap", Severity::Warning, &a.0.refdes, comp_at(a.0), format!("{} and {} are closer than their assembly courtyards allow", a.0.refdes, c.0.refdes));
+            }
+        }
+    }
+    // Screws: nothing may sit under the head, and no copper may touch it.
+    for m in &b.mount_holes {
+        let Some(spec) = m.spec() else {
+            o.push(6, "screw-size", Severity::Error, &m.name, Some(m.pos), format!("{}: {} is not a screw size Mantis knows (M1.6 to M6)", m.name, m.thread));
+            continue;
+        };
+        if m.head == ScrewHead::None {
+            continue;
+        }
+        let head = Shape::circle(m.pos, spec.head_dia / 2);
+        for (c, body, _) in &bodies {
+            let near = Shape::rect(body.center(), body.w(), body.h(), 0, 0);
+            if head.dist(&near) < 0.0 {
+                o.push(6, "screw-clearance", Severity::Error, &c.refdes, comp_at(c), format!("{} sits under the head of the {} screw at {}", c.refdes, m.thread, m.name));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for c in copper.iter().filter(|c| head.dist(&c.shape) < 0.0) {
+            let name = owner_name(b, c.owner);
+            if seen.insert(name.clone()) {
+                o.push(6, "screw-copper", Severity::Error, &m.name, Some(m.pos), format!("{name} runs under the head of the {} screw at {}, where it could short to the screw", m.thread, m.name));
+            }
+        }
+        if m.head == ScrewHead::Countersunk {
+            if spec.head_height > b.stackup.thickness {
+                o.push(6, "countersink-depth", Severity::Error, &m.name, Some(m.pos), format!("{}: an {} countersunk head is {} mm deep, more than the {} mm board", m.name, m.thread, to_mm(spec.head_height), to_mm(b.stackup.thickness)));
+            } else {
+                o.push(6, "countersink", Severity::Warning, &m.name, Some(m.pos), format!("{} needs a countersink cut into the board. That is not in the drill file; ask the fab for it when ordering.", m.name));
+            }
+        }
+    }
+    // Off-board items (a display over the board, a battery under it) must clear what sits beneath them.
+    for m in &b.mechanicals {
+        let area = m.rect();
+        for (c, body, _) in &bodies {
+            if c.side != m.side || m.attached_to.as_deref() == Some(c.refdes.as_str()) || !body.intersects(&area) {
+                continue;
+            }
+            let height = b.part_of(c).map_or(0, |p| p.body.size[2]);
+            if height > m.gap {
+                o.push(6, "mechanical-clearance", Severity::Error, &c.refdes, comp_at(c), format!("{} is {} mm tall but {} sits only {} mm above the board over it", c.refdes, to_mm(height), m.name, to_mm(m.gap)));
+            }
+        }
+        for other in b.mechanicals.iter().filter(|x| x.name > m.name && x.side == m.side) {
+            let (a0, a1, b0, b1) = (m.gap, m.gap + m.size[2], other.gap, other.gap + other.size[2]);
+            if area.intersects(&other.rect()) && a0 < b1 && b0 < a1 {
+                o.push(6, "mechanical-overlap", Severity::Error, &m.name, Some(m.pos), format!("{} and {} occupy the same space", m.name, other.name));
             }
         }
     }

@@ -78,6 +78,11 @@ fn tool_label(name: &str) -> &'static str {
         "add_part" => "Add part",
         "connect" => "Connect",
         "remove_component" => "Remove",
+        "read_datasheet" => "Datasheet",
+        "add_mechanical" => "Add item",
+        "add_mount_hole" => "Add hole",
+        "remove_mount_hole" => "Remove hole",
+        "remove_mechanical" => "Remove item",
         "set_pin_role" => "Pin role",
         "auto_place" => "Place",
         "add_block" => "Add block",
@@ -142,6 +147,16 @@ impl Workspace {
             _subs: subs,
         };
         ws.sync_input(cx);
+        let fetched = ws.view.borrow().fetched.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
+                if fetched.load(std::sync::atomic::Ordering::SeqCst) && this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
         let mut ws = ws;
         ws.apply_scripted_state(window, cx);
         ws
@@ -241,6 +256,21 @@ impl Workspace {
                 let v = b.vias.get(i)?;
                 Some((v.net.clone(), format!("Via · {} mm drill", to_mm(v.drill)), String::new()))
             }
+            Pick::Mount(i) => {
+                let m = b.mount_holes.get(i)?;
+                let spec = m.spec()?;
+                let head = match m.head {
+                    mantis_core::board::ScrewHead::None => "hole only".to_string(),
+                    mantis_core::board::ScrewHead::Pan => format!("pan head · {} mm long", to_mm(m.length)),
+                    mantis_core::board::ScrewHead::Countersunk => format!("countersunk · {} mm long", to_mm(m.length)),
+                    mantis_core::board::ScrewHead::Socket => format!("socket cap · {} mm long", to_mm(m.length)),
+                };
+                Some((format!("{} · {}", m.name, m.thread), head, format!("{} mm hole, {} mm head", to_mm(spec.hole), to_mm(spec.head_dia))))
+            }
+            Pick::Mechanical(i) => {
+                let m = b.mechanicals.get(i)?;
+                Some((m.name.clone(), format!("{} · {} x {} x {} mm", m.part, to_mm(m.size[0]), to_mm(m.size[1]), to_mm(m.size[2])), m.why.clone()))
+            }
             _ => None,
         }
     }
@@ -258,6 +288,8 @@ impl Workspace {
             }
             Pick::Track(i) => format!("[Selected track on net {}]", b.tracks.get(i)?.net),
             Pick::Via(i) => format!("[Selected via on net {}]", b.vias.get(i)?.net),
+            Pick::Mechanical(i) => format!("[Selected off-board item {}]", b.mechanicals.get(i)?.name),
+            Pick::Mount(i) => format!("[Selected mounting hole {}]", b.mount_holes.get(i)?.name),
             _ => return None,
         })
     }

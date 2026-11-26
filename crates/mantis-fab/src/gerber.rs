@@ -200,6 +200,9 @@ pub fn write_layer(board: &Board, layer: GerberLayer, fab: &FabProfile) -> Strin
                     }
                 }
             }
+            for hole in board.holes().iter().filter(|h| matches!(h.owner, mantis_core::board::Owner::Mount(_))) {
+                w.shape(&hole.shape.inflate(grow));
+            }
             // Vias stay tented: no opening.
         }
         GerberLayer::Paste(side) => {

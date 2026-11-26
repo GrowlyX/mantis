@@ -143,6 +143,26 @@ fn order_sheet_text(board: &Board, m: &Measured, q: &Quote, report: &check::Repo
         t += &format!("  {:<22} x{:<4} {:>9}   {}\n", c.line.mpn, c.buy_qty, price, src);
     }
     t += &format!("  Total ${:.2}, or ${:.2} per board. PCBWay sources parts itself and quotes the final\n  figure after reviewing the BOM; fabrication and assembly labour are quoted at upload.\n\n", q.parts_total, q.per_board);
+    if !board.mount_holes.is_empty() {
+        t += "Mounting holes:\n";
+        for m in &board.mount_holes {
+            let head = match m.head {
+                mantis_core::board::ScrewHead::None => "hole only".to_string(),
+                mantis_core::board::ScrewHead::Countersunk => format!("countersunk screw, {} mm long. COUNTERSINK REQUIRED: request it from the fab", to_mm(m.length)),
+                mantis_core::board::ScrewHead::Pan => format!("pan head screw, {} mm long", to_mm(m.length)),
+                mantis_core::board::ScrewHead::Socket => format!("socket cap screw, {} mm long", to_mm(m.length)),
+            };
+            t += &format!("  {:<6} {:<5} at {}, {} mm   {}\n", m.name, m.thread, to_mm(m.pos.x), to_mm(m.pos.y), head);
+        }
+        t += "\n";
+    }
+    if !board.mechanicals.is_empty() {
+        t += "Not on this board (order separately):\n";
+        for m in &board.mechanicals {
+            t += &format!("  {:<14} {} x {} x {} mm   {}\n", m.name, to_mm(m.size[0]), to_mm(m.size[1]), to_mm(m.size[2]), m.part);
+        }
+        t += "\n";
+    }
     t += &format!("Checks against {} ({}):\n", fab.name, fab.source);
     t += &format!("  {} errors, {} warnings\n", report.errors(), report.warnings());
     for d in report.diagnostics.iter().filter(|d| d.severity != check::Severity::Info) {

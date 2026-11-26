@@ -52,7 +52,14 @@ pub fn auto_place(board: &mut Board, refs: Option<&[String]>) -> PlaceReport {
             anchors.insert(net, (pts, weight));
         }
         let taken: Vec<Rect> = settled.iter().filter(|&&i| board.components[i].side == side).filter_map(|&i| Some(board.components[i].xf().rect(&board.footprint_of(&board.components[i])?.courtyard))).map(|r| grow(&r, GAP)).collect();
-        let keepouts = board.keepouts();
+        let mut keepouts = board.keepouts();
+        // Screw heads are no-go areas for parts, on either side.
+        for m in &board.mount_holes {
+            if let Some(spec) = m.spec() {
+                let r = spec.head_dia.max(spec.hole) / 2 + mm(0.3);
+                keepouts.push((usize::MAX, Rect::new(Pt::new(m.pos.x - r, m.pos.y - r), Pt::new(m.pos.x + r, m.pos.y + r))));
+            }
+        }
         let through_hole = fp.pads.iter().any(|p| p.kind == PadKind::Tht);
 
         let mut best: Option<(f64, Pt, i32)> = None;

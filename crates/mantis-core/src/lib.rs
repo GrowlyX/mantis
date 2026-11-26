@@ -6,6 +6,7 @@ pub mod check;
 pub mod easyeda;
 pub mod footprint;
 pub mod geom;
+pub mod model3d;
 pub mod parts;
 pub mod place;
 pub mod route;
