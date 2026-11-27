@@ -24,10 +24,6 @@ mod edit;
 
 actions!(mantis, [Undo, Quit, DeleteSelection, RotateSelection, Deselect, NudgeLeft, NudgeRight, NudgeUp, NudgeDown]);
 
-fn mantis_core_dist(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum ToolState {
     Running,
@@ -50,25 +46,12 @@ enum Tab {
     Parts,
 }
 
-/// A wire being reshaped: which one, which held point, the height it is moved
-/// at, and the space it must stay in.
-#[derive(Clone, Copy)]
-struct WireDrag {
-    wire: usize,
-    slot: usize,
-    z: f32,
-    cavity: Option<[f64; 6]>,
-    radius: f64,
-    /// True when grabbing the wire added this point, so a plain click can take it back.
-    added: bool,
-}
-
 struct Drag {
     last: Point<Pixels>,
     moved: bool,
     pan: bool,
-    /// Set while a wire is being pulled.
-    wire: Option<WireDrag>,
+    /// Set while a wire is being pulled: the height its held point is moved at.
+    wire: Option<f32>,
     /// Set while a part, item or hole is being moved.
     grab: Option<edit::Grab>,
 }
@@ -228,6 +211,27 @@ impl Workspace {
                     }
                 }
                 Some(("tab", "parts")) => self.tab = Tab::Parts,
+                // Take hold of a wire and pull it toward a point, as a drag would,
+                // once the first frame has been drawn.
+                Some(("pull", spec)) => {
+                    let mut it = spec.split(':');
+                    let name = it.next().unwrap_or_default().to_string();
+                    let v: Vec<f64> = it.filter_map(|x| x.parse().ok()).collect();
+                    if v.len() == 3 {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if let Ok(s) = this.session.lock()
+                                    && let Some(wi) = s.board.wires.iter().position(|w| w.name == name)
+                                {
+                                    this.view.borrow_mut().hold_wire_near(&s.board, wi, [v[0], v[1], v[2]]);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                }
                 // Open the right-click menu for a component, as if it had been clicked.
                 Some(("menu", refdes)) => {
                     let found = self.session.lock().ok().and_then(|s| s.board.comp_index(refdes));
@@ -563,43 +567,19 @@ impl Workspace {
         self.drag = Some(Drag { last: ev.position, moved: false, pan: flat || ev.modifiers.shift || !left, wire, grab });
     }
 
-    /// If the pointer is on a wire, take hold of it: reuse the waypoint under
-    /// the pointer or add one there. Wires are shaped by dragging these points.
-    fn grab_wire(&mut self, pos: Point<Pixels>) -> Option<WireDrag> {
+    /// If the pointer is on a wire, take hold of it. Returns the height the
+    /// held point starts at, which is the plane it is dragged in.
+    fn grab_wire(&mut self, pos: Point<Pixels>) -> Option<f32> {
         let Pick::Wire(wi) = self.view.borrow().pick_at(pos) else { return None };
-        let (fx, fy) = self.view.borrow().to_frame(pos)?;
-        let mut s = self.session.lock().ok()?;
-        let name = s.board.wires.get(wi)?.name.clone();
-        let asm = mantis_core::mech::build(&s.board);
-        let path = mantis_core::wires::solve(&s.board, asm.as_ref()).0.into_iter().find(|p| p.name == name)?;
-        // The point of the wire nearest the pointer on screen.
-        let on_screen = |p: &[f64; 3]| self.view.borrow().project([p[0] as f32, p[1] as f32, p[2] as f32]).map(|q| (q[0] - fx).hypot(q[1] - fy));
-        let (index, _) = path.pts.iter().enumerate().filter_map(|(i, p)| Some((i, on_screen(p)?))).min_by(|a, b| a.1.total_cmp(&b.1))?;
-        let grabbed = path.pts[index];
-        let nearest_index = |q: &[f64; 3]| path.pts.iter().enumerate().min_by(|a, b| mantis_core_dist(a.1, q).total_cmp(&mantis_core_dist(b.1, q))).map_or(0, |x| x.0);
-        let cavity = asm.as_ref().and_then(|a| a.cavity);
-        let radius = path.radius;
-        let held: Vec<[f64; 3]> = s.board.wires[wi].waypoints.iter().map(|p| mantis_core::wires::reachable(&s.board, cavity, *p, radius)).collect();
-        let existing: Vec<usize> = held.iter().map(nearest_index).collect();
-        // Grabbing near a point that is already held moves that point, so a wire
-        // does not collect a new one every time it is touched.
-        let near = held.iter().position(|p| mantis_core_dist(p, &grabbed) < 4.0).or_else(|| existing.iter().position(|i| i.abs_diff(index) <= 3));
-        let added = near.is_none();
-        let slot = match near {
-            Some(k) => k,
-            None if held.len() >= 8 => return None,
-            None => {
-                let k = existing.iter().filter(|i| **i < index).count();
-                let _ = s.edit(|b, _| {
-                    b.wires[wi].waypoints.insert(k, grabbed);
-                    b.record("user", "shape_wire", serde_json::json!({"wire": name}));
-                    Ok(())
-                });
-                k
-            }
-        };
-        s.live = true;
-        Some(WireDrag { wire: wi, slot, z: grabbed[2] as f32, cavity, radius, added })
+        if self.busy {
+            return None;
+        }
+        let s = self.session.lock().ok()?;
+        let mut view = self.view.borrow_mut();
+        if !view.hold_wire(&s.board, wi, pos) {
+            return None;
+        }
+        view.live.as_ref().map(|l| l.target[2] as f32)
     }
 
     fn stage_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -629,23 +609,18 @@ impl Workspace {
             }
             d.moved = true;
             d.last = ev.position;
-            if let Some(w) = d.wire.as_mut() {
+            if let Some(z) = d.wire.as_mut() {
                 // Option-drag lifts the point; a plain drag slides it at its height.
                 if ev.modifiers.alt {
                     let per_px = view.camera.as_ref().map_or(0.05, |c| c.dist / 1100.0);
-                    w.z -= dy * per_px;
+                    *z -= dy * per_px;
                 }
-                let at = view.plane_point(ev.position, w.z);
-                let w = *w;
-                drop(view);
-                if let (Some(at), Ok(mut s)) = (at, self.session.lock()) {
-                    // Keep the held point where a wire can be: inside the case, outside parts.
-                    let p = mantis_core::wires::reachable(&s.board, w.cavity, [at[0] as f64, at[1] as f64, w.z as f64], w.radius);
-                    s.touch_wires(|b| {
-                        if let Some(q) = b.wires.get_mut(w.wire).and_then(|x| x.waypoints.get_mut(w.slot)) {
-                            *q = p;
-                        }
-                    });
+                let (at, cavity, z) = (view.plane_point(ev.position, *z), view.cavity(), *z);
+                if let (Some(at), Ok(s), Some(live)) = (at, self.session.lock(), view.live.as_mut()) {
+                    // Aim for where the pointer is, kept to places a wire can be. The
+                    // wire itself decides how far it can follow: it has a fixed length.
+                    live.target = mantis_core::wires::reachable(&s.board, cavity, [at[0] as f64, at[1] as f64, z as f64], live.rope.radius);
+                    live.moved = true;
                 }
                 cx.notify();
                 return;
@@ -683,41 +658,32 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if let Some(w) = d.as_ref().and_then(|d| d.wire) {
-            // Recompute the checks now that the wire has stopped moving.
-            if let Ok(mut s) = self.session.lock() {
-                s.live = false;
-                let moved = d.as_ref().is_some_and(|d| d.moved);
-                if !moved && ev.modifiers.alt {
-                    // Option-click lets the whole wire go back to its natural shape.
-                    s.touch_wires(|b| b.wires[w.wire].waypoints.clear());
-                } else if !moved && w.added {
-                    // A click that never moved should not leave a point behind.
-                    s.touch_wires(|b| {
-                        b.wires[w.wire].waypoints.remove(w.slot);
-                    });
-                }
-                // A point let go close to the line between its neighbours is not
-                // holding anything, so drop it: dragging a wire back straightens it.
-                let asm = mantis_core::mech::build(&s.board);
-                let ends = mantis_core::wires::solve(&s.board, asm.as_ref()).0.into_iter().nth(w.wire).map(|p| (p.pts[0], *p.pts.last().unwrap()));
-                if let (Some((first, last)), Some(wire)) = (ends, s.board.wires.get(w.wire)) {
-                    let pts = &wire.waypoints;
-                    if let Some(p) = pts.get(w.slot).copied().filter(|_| moved) {
-                        let before = if w.slot == 0 { first } else { pts[w.slot - 1] };
-                        let after = pts.get(w.slot + 1).copied().unwrap_or(last);
-                        let span = mantis_core_dist(&before, &after).max(1e-9);
-                        let t = (0..3).map(|k| (p[k] - before[k]) * (after[k] - before[k])).sum::<f64>() / (span * span);
-                        let foot: [f64; 3] = std::array::from_fn(|k| before[k] + (after[k] - before[k]) * t.clamp(0.0, 1.0));
-                        if mantis_core_dist(&p, &foot) < 2.5 {
-                            s.touch_wires(|b| {
-                                b.wires[w.wire].waypoints.remove(w.slot);
-                            });
+        if d.as_ref().is_some_and(|d| d.wire.is_some()) {
+            // Let go: the wire keeps the length it had, the grip it was given and the shape it reached.
+            let live = self.view.borrow_mut().live.take();
+            if let (Some(live), Ok(mut s)) = (live, self.session.lock()) {
+                let release = !live.moved && ev.modifiers.alt;
+                if live.moved || release {
+                    let _ = s.edit(|b, _| {
+                        let Some(w) = b.wires.get_mut(live.wire) else { return Ok(()) };
+                        if release {
+                            // Option-click lets the whole wire go back to its natural shape.
+                            w.waypoints.clear();
+                            w.hold_at.clear();
+                            w.shape.clear();
+                        } else {
+                            let holds = live.rope.holds();
+                            w.length_mm = Some(live.rope.length());
+                            w.hold_at = holds.iter().map(|h| h.0).collect();
+                            w.waypoints = holds.iter().map(|h| h.1).collect();
+                            w.shape = live.rope.pts.clone();
                         }
-                    }
+                        let name = w.name.clone();
+                        b.record("user", "shape_wire", serde_json::json!({"wire": name}));
+                        Ok(())
+                    });
+                    let _ = s.save();
                 }
-                s.touch(|_| {});
-                let _ = s.save();
             }
             cx.notify();
         }
@@ -1182,7 +1148,11 @@ impl Focusable for Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A held wire is a running simulation: keep drawing frames until it is let go.
+        if self.view.borrow_mut().animating() {
+            window.request_animation_frame();
+        }
         let t = self.theme;
         div()
             .size_full()

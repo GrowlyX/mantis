@@ -9,7 +9,7 @@
 pub mod gpu;
 mod scene;
 
-pub use scene::{CaseView, Scene, SceneOptions, Tri, ViewMode, build_object, build_scene, build_wires};
+pub use scene::{CaseView, Scene, SceneOptions, Tri, ViewMode, build_object, build_scene, build_wires, build_wires_except, wire_tube};
 
 /// What a pixel belongs to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

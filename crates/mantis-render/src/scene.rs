@@ -15,6 +15,7 @@ pub enum ViewMode {
     Layout,
 }
 
+#[derive(Clone, Copy)]
 pub struct Tri {
     pub p: [V3; 3],
     pub color: [u8; 3],
@@ -317,16 +318,27 @@ fn screw(s: &mut Scene, x: f32, y: f32, thread: f32, head_r: f32, head_h: f32, l
     }
 }
 
-/// Just the loose wires, solved inside `cavity`. Cheap enough to redo on every
-/// frame of a drag, which is what makes wires feel pliable.
+/// Just the loose wires, solved inside `cavity`.
 pub fn build_wires(board: &Board, cavity: Option<[f64; 6]>) -> Scene {
+    build_wires_except(board, cavity, None)
+}
+
+/// The loose wires, leaving one out because it is being drawn live.
+pub fn build_wires_except(board: &Board, cavity: Option<[f64; 6]>, skip: Option<usize>) -> Scene {
     let mut s = Scene { cavity, ..Default::default() };
     let (paths, _) = mantis_core::wires::solve_in(board, cavity);
     for path in &paths {
         let Some(wi) = board.wires.iter().position(|w| w.name == path.name) else { continue };
-        tube(&mut s, &path.pts, path.radius as f32, path.color, Pick::Wire(wi).encode());
+        if Some(wi) != skip {
+            tube(&mut s, &path.pts, path.radius as f32, path.color, Pick::Wire(wi).encode());
+        }
     }
     s
+}
+
+/// Add one wire's tube to a scene, from its points as they are right now.
+pub fn wire_tube(scene: &mut Scene, pts: &[[f64; 3]], radius: f64, color: [u8; 3], wire: usize) {
+    tube(scene, pts, radius as f32, color, Pick::Wire(wire).encode());
 }
 
 /// A round tube through `pts`.

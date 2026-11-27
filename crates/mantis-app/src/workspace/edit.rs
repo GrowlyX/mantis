@@ -32,6 +32,7 @@ pub(super) enum Command {
     Flip,
     Reroute,
     Release,
+    Refit,
     Delete,
     Fit,
     RouteAll,
@@ -311,7 +312,12 @@ impl Workspace {
             ],
             Pick::Mechanical(_) => vec![ask, suggest, (Command::Rotate, "Rotate", "Turn it a quarter turn", false), (Command::Flip, "Flip", "Move it to the other face of the board", false), delete],
             Pick::Mount(_) => vec![ask, (Command::Flip, "Flip", "Put the screw head on the other face", false), delete],
-            Pick::Wire(_) => vec![ask, (Command::Release, "Release", "Let it fall back to its natural shape", false), delete],
+            Pick::Wire(_) => vec![
+                ask,
+                (Command::Release, "Release", "Let go of every point it is held at", false),
+                (Command::Refit, "Refit", "Recut it to the length its route needs", false),
+                delete,
+            ],
             Pick::Track(_) | Pick::Via(_) => vec![ask, (Command::Reroute, "Reroute", "Route this net again", false), delete],
             Pick::Piece(_) => vec![ask, suggest],
             _ => vec![(Command::Fit, "Fit", "Frame the whole board", false), (Command::RouteAll, "Route", "Route every net", false)],
@@ -332,11 +338,17 @@ impl Workspace {
             Command::Rotate => self.rotate(target, cx),
             Command::Flip => self.flip(target, cx),
             Command::Reroute => self.reroute(target, cx),
-            Command::Release => self.change(cx, |b| {
+            Command::Release | Command::Refit => self.change(cx, |b| {
                 if let Pick::Wire(i) = target
                     && let Some(w) = b.wires.get_mut(i)
                 {
-                    w.waypoints.clear();
+                    w.shape.clear();
+                    if cmd == Command::Release {
+                        w.waypoints.clear();
+                        w.hold_at.clear();
+                    } else {
+                        w.length_mm = None;
+                    }
                 }
                 Ok(())
             }),

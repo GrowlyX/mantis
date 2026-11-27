@@ -4,7 +4,7 @@ use gpui::{Bounds, Corners, Pixels, RenderImage, Window, point, px, size};
 use mantis_agent::Session;
 use mantis_core::geom::to_mm;
 use mantis_render::gpu::GpuRenderer;
-use mantis_render::{Camera, CaseView, Frame, Pick, RenderOptions, Scene, SceneOptions, ViewMode, build_object, build_scene, build_wires, render};
+use mantis_render::{Camera, CaseView, Frame, Pick, RenderOptions, Scene, SceneOptions, ViewMode, build_object, build_scene, build_wires, build_wires_except, render, wire_tube};
 use smallvec::SmallVec;
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +23,22 @@ struct Key {
     case: CaseView,
     exploded: bool,
     dragging: Pick,
+    tick: u64,
+}
+
+/// A wire in the user's hand. It is a running simulation, stepped on every
+/// frame, so what is drawn is the wire moving and not a string of fresh answers.
+pub struct LiveWire {
+    pub wire: usize,
+    /// The point of the rope being held.
+    pub point: usize,
+    pub rope: mantis_core::wires::Rope,
+    /// Where the pointer wants that point to be.
+    pub target: [f64; 3],
+    pub color: [u8; 3],
+    /// The other wires, drawn once when this one was picked up.
+    others: Scene,
+    pub moved: bool,
 }
 
 /// Everything the view remembers between frames.
@@ -36,6 +52,9 @@ pub struct Viewport {
     pub hovered: Pick,
     /// The object being dragged. It is drawn in the overlay so the scene stays put.
     pub dragging: Pick,
+    pub live: Option<LiveWire>,
+    /// Counts simulated frames, so each one is drawn.
+    tick: u64,
     /// Where the view sits in the window, in logical pixels.
     pub bounds: Bounds<Pixels>,
     pub scale: f32,
@@ -66,6 +85,8 @@ impl Viewport {
             selected: Pick::None,
             hovered: Pick::None,
             dragging: Pick::None,
+            live: None,
+            tick: 0,
             bounds: Bounds::default(),
             scale: 2.0,
             key: None,
@@ -155,7 +176,7 @@ impl Viewport {
                 });
             }
         }
-        let key = Key { version: s.version, wires: s.wire_version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage, models: self.models.len(), case: self.case, exploded: self.exploded, dragging: self.dragging };
+        let key = Key { version: s.version, wires: s.wire_version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage, models: self.models.len(), case: self.case, exploded: self.exploded, dragging: self.dragging, tick: self.tick };
         if self.key == Some(key) {
             return;
         }
@@ -170,8 +191,26 @@ impl Viewport {
             self.wires = None;
         }
         let started = std::time::Instant::now();
+        // A wire in hand: advance it, in small steps so it is led round things
+        // rather than through them, and draw it as it now is.
+        if let Some(live) = self.live.as_mut() {
+            for k in 0..10 {
+                live.rope.pull(live.point, live.target);
+                live.rope.step();
+                if k >= 1 && !live.rope.trailing(live.point, live.target) {
+                    break;
+                }
+            }
+            let mut overlay = Scene::default();
+            overlay.tris.extend(live.others.tris.iter().copied());
+            wire_tube(&mut overlay, &live.rope.pts, live.rope.radius, live.color, live.wire);
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.set_overlay(&overlay);
+            }
+            self.wires = Some((u64::MAX, u64::MAX, Pick::None, overlay));
+        }
         // Wires are re-solved whenever one moves; that is all a drag has to redo.
-        if self.wires.as_ref().is_none_or(|(v, wv, d, _)| *v != s.version || *wv != s.wire_version || *d != self.dragging) {
+        if self.live.is_none() && self.wires.as_ref().is_none_or(|(v, wv, d, _)| *v != s.version || *wv != s.wire_version || *d != self.dragging) {
             let cavity = self.scene.as_ref().and_then(|x| x.3.cavity);
             let mut wires = if self.mode == ViewMode::Realistic { build_wires(&s.board, cavity) } else { Scene::default() };
             // Whatever is being dragged is drawn here too, at its current position.
@@ -215,6 +254,49 @@ impl Viewport {
         self.key = Some(key);
         if std::env::var_os("MANTIS_TRACE").is_some() {
             eprintln!("frame {}x{} in {:.1} ms ({})", w, h, started.elapsed().as_secs_f64() * 1000.0, self.renderer());
+        }
+    }
+
+    /// Pick a wire up at the rope point nearest the pointer.
+    pub fn hold_wire(&mut self, board: &mantis_core::Board, wire: usize, pos: gpui::Point<Pixels>) -> bool {
+        let Some((fx, fy)) = self.to_frame(pos) else { return false };
+        let cavity = self.scene.as_ref().and_then(|x| x.3.cavity);
+        let Some(w) = board.wires.get(wire) else { return false };
+        let Some(rope) = mantis_core::wires::rope(board, cavity, w) else { return false };
+        let on_screen = |p: &[f64; 3]| self.project([p[0] as f32, p[1] as f32, p[2] as f32]).map(|q| (q[0] - fx).hypot(q[1] - fy));
+        let n = rope.pts.len();
+        let Some((mut point, _)) = (1..n - 1).filter_map(|i| Some((i, on_screen(&rope.pts[i])?))).min_by(|a, b| a.1.total_cmp(&b.1)) else { return false };
+        // Taking hold next to a point that is already held moves that one.
+        if let Some(held) = (1..n - 1).filter(|i| rope.pinned[*i].is_some()).min_by_key(|i| i.abs_diff(point)).filter(|i| i.abs_diff(point) <= 3) {
+            point = held;
+        }
+        let target = rope.pts[point];
+        self.live = Some(LiveWire { wire, point, target, color: mantis_core::wires::color_rgb(&w.color), others: build_wires_except(board, cavity, Some(wire)), rope, moved: false });
+        true
+    }
+
+    /// Pick a wire up by its middle and aim it at a point in space. Scripted tests use this.
+    pub fn hold_wire_near(&mut self, board: &mantis_core::Board, wire: usize, target: [f64; 3]) {
+        let cavity = self.cavity();
+        let Some(w) = board.wires.get(wire) else { return };
+        let Some(rope) = mantis_core::wires::rope(board, cavity, w) else { return };
+        let point = rope.pts.len() / 2;
+        let target = mantis_core::wires::reachable(board, cavity, target, rope.radius);
+        self.live = Some(LiveWire { wire, point, target, color: mantis_core::wires::color_rgb(&w.color), others: build_wires_except(board, cavity, Some(wire)), rope, moved: true });
+    }
+
+    /// The space wires must stay in, as the scene last knew it.
+    pub fn cavity(&self) -> Option<[f64; 6]> {
+        self.scene.as_ref().and_then(|x| x.3.cavity)
+    }
+
+    /// Ask for another frame while something is in motion.
+    pub fn animating(&mut self) -> bool {
+        if self.live.is_some() {
+            self.tick += 1;
+            true
+        } else {
+            false
         }
     }
 

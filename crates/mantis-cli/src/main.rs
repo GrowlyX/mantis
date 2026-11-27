@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli add <board.mantis> <LCSC code> <x> <y> [rot]\n                                          place a part\n  mantis-cli tool <board.mantis> <tool> <json>\n                                          run one agent tool by hand\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli upgrade <board.mantis>       attach 3D models and datasheets to parts that lack them\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
+        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli add <board.mantis> <LCSC code> <x> <y> [rot]\n                                          place a part\n  mantis-cli tool <board.mantis> <tool> <json>\n                                          run one agent tool by hand\n  mantis-cli pull <board.mantis> <wire> <x,y,z>\n                                          drag a wire toward a point, as the app does\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli upgrade <board.mantis>       attach 3D models and datasheets to parts that lack them\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
     );
     std::process::exit(2)
 }
@@ -112,6 +112,33 @@ fn main() -> Result<()> {
             let out = if name == "read_datasheet" { mantis_agent::tools::read_datasheet(&session, &input)? } else { mantis_agent::tools::call(&mut session.lock().unwrap(), name, &input)? };
             println!("{}", serde_json::to_string_pretty(&out)?);
             session.lock().unwrap().save()?;
+        }
+        "pull" => {
+            // Drag a wire's middle toward a point, frame by frame, then keep the result as a drag would.
+            let (Some(name), Some(target)) = (args.get(2), args.get(3)) else { usage() };
+            let v: Vec<f64> = target.split(',').filter_map(|x| x.parse().ok()).collect();
+            let mut b = Board::load(path)?;
+            let cavity = mantis_core::mech::build(&b).and_then(|a| a.cavity);
+            let wi = b.wires.iter().position(|w| &w.name == name).ok_or_else(|| anyhow::anyhow!("no wire {name}"))?;
+            let mut rope = mantis_core::wires::rope(&b, cavity, &b.wires[wi]).ok_or_else(|| anyhow::anyhow!("wire has no shape"))?;
+            let (mid, before) = (rope.pts.len() / 2, rope.length());
+            let goal = mantis_core::wires::reachable(&b, cavity, [v[0], v[1], v[2]], rope.radius);
+            let mut worst = 0.0f64;
+            for _ in 0..600 {
+                let was = rope.pts.clone();
+                rope.pull(mid, goal);
+                rope.step();
+                worst = worst.max(rope.pts.iter().zip(&was).map(|(a, b)| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()).fold(0.0, f64::max));
+            }
+            let end = rope.pts[mid];
+            println!("length {before:.1} mm before, {:.1} mm after; held point asked for {goal:.1?}, reached {end:.1?}; largest move in one step {worst:.2} mm", rope.length());
+            let holds = rope.holds();
+            let w = &mut b.wires[wi];
+            w.length_mm = Some(rope.length());
+            w.hold_at = holds.iter().map(|h| h.0).collect();
+            w.waypoints = holds.iter().map(|h| h.1).collect();
+            w.shape = rope.pts.clone();
+            b.save(path)?;
         }
         "route" => {
             let mut b = Board::load(path)?;

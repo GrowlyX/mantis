@@ -723,6 +723,8 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
                 color: input.get("color").and_then(Value::as_str).unwrap_or("grey").to_string(),
                 length_mm: input.get("length_mm").and_then(Value::as_f64).filter(|v| *v > 0.0),
                 waypoints: input.get("waypoints").and_then(Value::as_array).map(|a| a.iter().filter_map(|p| { let v: Vec<f64> = p.as_array()?.iter().filter_map(Value::as_f64).collect(); (v.len() == 3).then(|| [v[0], v[1], v[2]]) }).collect()).unwrap_or_default(),
+                hold_at: vec![],
+                shape: vec![],
                 why: need_str(input, "why")?.to_string(),
             };
             if name.is_empty() {
@@ -738,6 +740,16 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
             let (paths, problems) = mantis_core::wires::solve(&s.board, asm.as_ref());
             let length = paths.iter().find(|p| p.name == name).map(|p| r2(p.length));
             let issues: Vec<String> = problems.into_iter().filter(|p| p.subject == name).map(|p| p.message).collect();
+            // From here on it is a real wire of this length: it can be reshaped but not stretched.
+            if let (Some(path), true) = (paths.iter().find(|p| p.name == name), issues.is_empty()) {
+                let (cut, shape) = (path.length, path.pts.clone());
+                s.touch(|b| {
+                    if let Some(w) = b.wires.iter_mut().find(|w| w.name == name) {
+                        w.length_mm.get_or_insert(cut);
+                        w.shape = shape;
+                    }
+                });
+            }
             Ok(json!({"added": name, "length_mm": length, "problems": issues, "checks": check_summary(s)}))
         }
         "remove_wire" => {

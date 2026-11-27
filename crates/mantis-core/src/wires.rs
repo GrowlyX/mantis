@@ -35,6 +35,14 @@ pub struct Wire {
     /// Points the wire is held at, in order from `from` to `to`.
     #[serde(default)]
     pub waypoints: Vec<[f64; 3]>,
+    /// How far along the wire each held point grips it, 0 to 1. When absent,
+    /// held points are spread along the wire by where they sit on its route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hold_at: Vec<f64>,
+    /// The shape the wire last settled into. Solving starts from it, so the
+    /// wire stays where the user left it instead of finding a different rest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape: Vec<[f64; 3]>,
     pub why: String,
 }
 
@@ -208,13 +216,335 @@ pub fn reachable(board: &Board, cavity: Option<[f64; 6]>, p: [f64; 3], radius: f
     p
 }
 
+/// A wire as a chain of points that can be stepped forward in time.
+///
+/// The same rope serves two uses: settled to rest to find a wire's shape, and
+/// stepped a few times a frame while the user drags it, so the wire on screen
+/// is one continuous motion rather than a series of fresh answers.
+#[derive(Clone)]
+pub struct Rope {
+    pub pts: Vec<[f64; 3]>,
+    prev: Vec<[f64; 3]>,
+    /// Points that are held in place: the two ends and any grips.
+    pub pinned: Vec<Option<[f64; 3]>>,
+    /// Rest distance between neighbouring points. The wire's length is fixed by it.
+    pub seg: f64,
+    pub radius: f64,
+    min_chord: f64,
+    solids: Vec<Box3>,
+    cavity: Option<Box3>,
+    /// How deep the last step had to push a point out of something.
+    pinch: f64,
+}
+
+impl Rope {
+    pub fn length(&self) -> f64 {
+        self.seg * (self.pts.len() - 1) as f64
+    }
+
+    /// The point of the rope nearest to `p`.
+    pub fn nearest(&self, p: [f64; 3]) -> usize {
+        (0..self.pts.len()).min_by(|a, b| dist(self.pts[*a], p).total_cmp(&dist(self.pts[*b], p))).unwrap_or(0)
+    }
+
+    /// The closest place to `target` that point `i` can actually reach: no
+    /// further from the held points on either side than the wire between
+    /// them allows. This is the wire's length, felt as a limit.
+    pub fn limit(&self, i: usize, target: [f64; 3]) -> [f64; 3] {
+        let n = self.pts.len();
+        let left = (0..i).rev().find(|k| self.pinned[*k].is_some());
+        let right = (i + 1..n).find(|k| self.pinned[*k].is_some());
+        let mut p = target;
+        for _ in 0..12 {
+            for (k, slack) in [(left, 0.985), (right, 0.985)] {
+                let Some(k) = k else { continue };
+                let anchor = self.pinned[k].unwrap();
+                let reach = (i.abs_diff(k)) as f64 * self.seg * slack;
+                let d = dist(p, anchor);
+                if d > reach && d > 1e-9 {
+                    for c in 0..3 {
+                        p[c] = anchor[c] + (p[c] - anchor[c]) * reach / d;
+                    }
+                }
+            }
+        }
+        p
+    }
+
+    /// Hold point `i` and draw it toward `target`, a little at a time so the
+    /// rest of the wire is led round obstacles rather than pulled through them.
+    pub fn pull(&mut self, i: usize, target: [f64; 3]) {
+        let goal = self.limit(i, target);
+        let from = self.pinned[i].unwrap_or(self.pts[i]);
+        let (d, most) = (dist(from, goal), self.radius * 1.5);
+        let next = if d <= most { goal } else { std::array::from_fn(|c| from[c] + (goal[c] - from[c]) * most / d) };
+        self.pinned[i] = Some(next);
+        self.pts[i] = next;
+        self.prev[i] = next;
+    }
+
+    /// Let go of point `i`.
+    pub fn release(&mut self, i: usize) {
+        if i > 0 && i + 1 < self.pts.len() {
+            self.pinned[i] = None;
+        }
+    }
+
+    /// True while point `i` still has ground to cover toward `target`.
+    pub fn trailing(&self, i: usize, target: [f64; 3]) -> bool {
+        dist(self.pts[i], self.limit(i, target)) > 0.02
+    }
+
+    /// Advance one step: inertia and gravity, then length, stiffness and collisions.
+    pub fn step(&mut self) {
+        let n = self.pts.len();
+        let (seg, radius, min_chord) = (self.seg, self.radius, self.min_chord);
+        // No point moves more than a fraction of the wire's thickness in one
+        // step, so nothing can jump through a thin part or the board.
+        let limit = radius * 0.5;
+        for i in 0..n {
+            if self.pinned[i].is_some() {
+                continue;
+            }
+            let v: [f64; 3] = std::array::from_fn(|k| ((self.pts[i][k] - self.prev[i][k]) * 0.86).clamp(-limit, limit));
+            self.prev[i] = self.pts[i];
+            self.pts[i] = [self.pts[i][0] + v[0], self.pts[i][1] + v[1], self.pts[i][2] + v[2] - 0.035];
+        }
+        self.pinch = 0.0;
+        let pts = &mut self.pts;
+        let pinned = &self.pinned;
+        for sweep in 0..14 {
+            // Sweep alternately from each end, so neither end is favoured.
+            let forward = sweep % 2 == 0;
+            for j in 0..n - 1 {
+                let i = if forward { j } else { n - 2 - j };
+                let d = dist(pts[i], pts[i + 1]).max(1e-9);
+                let err = (d - seg) / d;
+                let (fa, fb) = match (pinned[i].is_some(), pinned[i + 1].is_some()) {
+                    (true, true) => (0.0, 0.0),
+                    (true, false) => (0.0, 1.0),
+                    (false, true) => (1.0, 0.0),
+                    _ => (0.5, 0.5),
+                };
+                for k in 0..3 {
+                    let delta = (pts[i + 1][k] - pts[i][k]) * err;
+                    pts[i][k] += delta * fa;
+                    pts[i + 1][k] -= delta * fb;
+                }
+            }
+            // Stiffness. A wire cannot bend tighter than a few times its own
+            // thickness, so points two apart may not come closer than the
+            // chord of that bend. This is what stops kinks.
+            for j in 1..n - 1 {
+                let i = if forward { j } else { n - 1 - j };
+                let d = dist(pts[i - 1], pts[i + 1]).max(1e-9);
+                if d < min_chord {
+                    let push = (min_chord - d) / d * 0.5;
+                    let (fa, fb) = match (pinned[i - 1].is_some(), pinned[i + 1].is_some()) {
+                        (true, true) => (0.0, 0.0),
+                        (true, false) => (0.0, 2.0),
+                        (false, true) => (2.0, 0.0),
+                        _ => (1.0, 1.0),
+                    };
+                    for k in 0..3 {
+                        let delta = (pts[i + 1][k] - pts[i - 1][k]) * push;
+                        pts[i - 1][k] -= delta * fa;
+                        pts[i + 1][k] += delta * fb;
+                    }
+                }
+                // And a gentle pull toward the line between its neighbours, to even out the curve.
+                if pinned[i].is_none() {
+                    for k in 0..3 {
+                        pts[i][k] += ((pts[i - 1][k] + pts[i + 1][k]) / 2.0 - pts[i][k]) * 0.2;
+                    }
+                }
+            }
+            for i in 0..n {
+                if let Some(p) = pinned[i] {
+                    pts[i] = p;
+                    continue;
+                }
+                for b in &self.solids {
+                    self.pinch = self.pinch.max(push_out(&mut pts[i], b, radius));
+                }
+                if let Some(c) = self.cavity {
+                    for k in 0..3 {
+                        pts[i][k] = pts[i][k].clamp(c[k] + radius, (c[k + 3] - radius).max(c[k] + radius));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn settle(&mut self, steps: usize) {
+        for _ in 0..steps {
+            self.step();
+        }
+    }
+
+    /// True when the rope is still wedged against something after settling.
+    fn stuck(&self) -> bool {
+        self.pinch > 0.8 || self.pts.iter().zip(&self.pinned).any(|(p, h)| h.is_none() && self.solids.iter().any(|b| inside(*p, b, self.radius - 0.35)))
+    }
+
+    /// The grips along the rope, as (fraction along it, position), ends excluded.
+    pub fn holds(&self) -> Vec<(f64, [f64; 3])> {
+        let n = self.pts.len();
+        (1..n - 1).filter_map(|i| self.pinned[i].map(|p| (i as f64 / (n - 1) as f64, p))).collect()
+    }
+}
+
+/// What laying out a wire found, besides the rope itself.
+struct Laid {
+    rope: Rope,
+    /// A fixed-length wire whose route is longer than it is.
+    short: Option<(f64, f64)>,
+}
+
+/// Lay a wire out as a rope, not yet settled. `length` overrides the wire's own.
+fn lay(board: &Board, cavity: Option<[f64; 6]>, all: &[(String, Box3)], wire: &Wire, length: Option<f64>) -> Result<Laid, String> {
+    let t = to_mm(board.stackup.thickness);
+    let (w, h) = (to_mm(board.outline.w), to_mm(board.outline.h));
+    let a = resolve(board, &wire.from, xy_of(board, &wire.to))?;
+    let b = resolve(board, &wire.to, xy_of(board, &wire.from))?;
+    let radius = diameter(wire.awg) / 2.0;
+    let own = |label: &str| !label.is_empty() && (label == a.owner || label == b.owner);
+    let solids: Vec<Box3> = all.iter().filter(|(label, _)| !own(label)).map(|(_, b)| *b).collect();
+
+    // The route the wire is held along: its ends, the held points, and a
+    // detour round the board edge when the ends are on opposite faces.
+    let mut anchors = vec![a.pos];
+    // Held points are kept to places a wire can be, whatever was stored.
+    anchors.extend(wire.waypoints.iter().take(8).map(|p| reachable(board, cavity, *p, radius)));
+    let gripped = anchors.len() - 1;
+    if wire.waypoints.is_empty() && (a.pos[2] > -t / 2.0) != (b.pos[2] > -t / 2.0) {
+        let mid = [(a.pos[0] + b.pos[0]) / 2.0, (a.pos[1] + b.pos[1]) / 2.0];
+        let d = [mid[0], w - mid[0], mid[1], h - mid[1]];
+        let k = (0..4).min_by(|x, y| d[*x].total_cmp(&d[*y])).unwrap();
+        let out = radius + 0.6;
+        let edge = match k {
+            0 => [-out, mid[1]],
+            1 => [w + out, mid[1]],
+            2 => [mid[0], -out],
+            _ => [mid[0], h + out],
+        };
+        anchors.push([edge[0], edge[1], -t / 2.0]);
+    }
+    anchors.push(b.pos);
+    let straight = dist(a.pos, b.pos);
+    let route: f64 = anchors.windows(2).map(|s| dist(s[0], s[1])).sum();
+    // A wire with a set length keeps it. It is only ever too short when its
+    // two ends are further apart than it is long; held points give way first.
+    let (length, short) = match length.or(wire.length_mm) {
+        Some(l) if l + 0.01 < straight => (straight, Some((l, straight))),
+        Some(l) => (l, None),
+        // A little slack: enough to plug in, not enough to bunch up.
+        None => (route * 1.05 + 1.5, None),
+    };
+
+    let n = ((length / 1.5).ceil() as usize).clamp(12.max(anchors.len() * 4), 220);
+    let seg = length / (n - 1) as f64;
+    // Tightest bend: a radius of three wire diameters.
+    let bend = (radius * 6.0).max(seg * 0.75);
+    let min_chord = 2.0 * seg * (1.0 - (seg / (2.0 * bend)).powi(2)).max(0.0).sqrt();
+
+    // Which point of the rope each held point grips, in order along it.
+    let mut pinned: Vec<Option<[f64; 3]>> = vec![None; n];
+    pinned[0] = Some(a.pos);
+    pinned[n - 1] = Some(b.pos);
+    let stated = wire.hold_at.len() == wire.waypoints.len();
+    let (mut along, mut last) = (0.0, 0usize);
+    let mut rope = Rope { pts: Vec::new(), prev: Vec::new(), pinned: pinned.clone(), seg, radius, min_chord, solids, cavity, pinch: 0.0 };
+    for k in 1..anchors.len() - 1 {
+        along += dist(anchors[k - 1], anchors[k]);
+        let ideal = if stated && k <= gripped { (wire.hold_at[k - 1].clamp(0.0, 1.0) * (n - 1) as f64).round() as usize } else { ((along / route.max(1e-9)) * (n - 1) as f64).round() as usize };
+        let room_after = (anchors.len() - 1 - k) * 2;
+        let i = ideal.max(last + 2).min(n - 1 - room_after);
+        // A grip cannot hold the wire further from its neighbours than the wire is long.
+        rope.pinned[i] = Some(anchors[k]);
+        let reachable_grip = rope.limit(i, anchors[k]);
+        rope.pinned[i] = Some(reachable_grip);
+        anchors[k] = reachable_grip;
+        last = i;
+    }
+
+    // Start from the shape it last settled into when that still fits.
+    let remembered = wire.shape.len() == n && wire.length_mm.is_some();
+    let mut pts: Vec<[f64; 3]> = if remembered { wire.shape.clone() } else { Vec::with_capacity(n) };
+    if !remembered {
+        let route: f64 = anchors.windows(2).map(|s| dist(s[0], s[1])).sum();
+        for i in 0..n {
+            let mut s = route * i as f64 / (n - 1) as f64;
+            let mut p = *anchors.last().unwrap();
+            for leg in anchors.windows(2) {
+                let l = dist(leg[0], leg[1]);
+                if s <= l || l == 0.0 {
+                    let f = if l == 0.0 { 0.0 } else { s / l };
+                    p = [leg[0][0] + (leg[1][0] - leg[0][0]) * f, leg[0][1] + (leg[1][1] - leg[0][1]) * f, leg[0][2] + (leg[1][2] - leg[0][2]) * f];
+                    // The wire is longer than its route, and starting it straight would
+                    // leave the points squeezed together, to spring apart as a
+                    // sawtooth. So each stretch between held points starts as a smooth
+                    // arch carrying its share of the spare length, bowed away from
+                    // whichever face of the board it runs along.
+                    let spare = (length - route).max(0.0) * l / route.max(1e-9);
+                    let arch = (2.0 / std::f64::consts::PI) * (l * spare).sqrt();
+                    let away = if (leg[0][2] + leg[1][2]) / 2.0 > -t / 2.0 { 1.0 } else { -1.0 };
+                    p[2] += away * arch * (std::f64::consts::PI * f).sin();
+                    break;
+                }
+                s -= l;
+            }
+            pts.push(p);
+        }
+    }
+    for (i, p) in pts.iter_mut().enumerate() {
+        if let Some(held) = rope.pinned[i] {
+            *p = held;
+            continue;
+        }
+        // Keep the starting shape where a wire can be. Otherwise the first
+        // correction would be read as speed and fling the wire through things.
+        if let Some(c) = cavity {
+            for k in 0..3 {
+                p[k] = p[k].clamp(c[k] + radius, (c[k + 3] - radius).max(c[k] + radius));
+            }
+        }
+        for b in &rope.solids {
+            push_out(p, b, radius);
+        }
+    }
+    rope.prev = pts.clone();
+    rope.pts = pts;
+    Ok(Laid { rope, short })
+}
+
+/// The settled rope for one wire, ready to be dragged. `None` when an end cannot be found.
+pub fn rope(board: &Board, cavity: Option<[f64; 6]>, wire: &Wire) -> Option<Rope> {
+    let all = solids(board);
+    let mut laid = lay(board, cavity, &all, wire, None).ok()?;
+    laid.rope.settle(if wire.shape.len() == laid.rope.pts.len() && wire.length_mm.is_some() { 60 } else { 260 });
+    if wire.length_mm.is_none() {
+        // A wire with no stated length takes what it needs to get past what is in its way.
+        let mut length = laid.rope.length();
+        for _ in 0..2 {
+            if !laid.rope.stuck() {
+                break;
+            }
+            length *= 1.2;
+            laid = lay(board, cavity, &all, wire, Some(length)).ok()?;
+            laid.rope.settle(260);
+        }
+    }
+    Some(laid.rope)
+}
+
 /// Solve every wire's shape. `assembly` supplies the enclosure the wires must stay inside.
 pub fn solve(board: &Board, assembly: Option<&Assembly>) -> (Vec<WirePath>, Vec<Problem>) {
     solve_in(board, assembly.and_then(|a| a.cavity))
 }
 
 /// Solve every wire's shape inside a known cavity (`[x0, y0, z0, x1, y1, z1]`),
-/// without rebuilding the enclosure. This is what runs while a wire is dragged.
+/// without rebuilding the enclosure.
 pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<Problem>) {
     let mut paths = Vec::new();
     let mut problems = Vec::new();
@@ -223,231 +553,41 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
     }
     let t = to_mm(board.stackup.thickness);
     let (w, h) = (to_mm(board.outline.w), to_mm(board.outline.h));
-
-    let solids = solids(board);
-
+    let all = solids(board);
     for wire in &board.wires {
-        let mut fail = |message: String| problems.push(Problem { severity: Severity::Error, check: "wire", subject: wire.name.clone(), message });
-        let (a, b) = match (resolve(board, &wire.from, xy_of(board, &wire.to)), resolve(board, &wire.to, xy_of(board, &wire.from))) {
-            (Ok(a), Ok(b)) => (a, b),
-            (Err(e), _) | (_, Err(e)) => {
-                fail(format!("Wire {}: {e}", wire.name));
+        let mut problem = |check: &'static str, message: String| problems.push(Problem { severity: Severity::Error, check, subject: wire.name.clone(), message });
+        let short = match lay(board, cavity, &all, wire, None) {
+            Ok(laid) => laid.short,
+            Err(e) => {
+                problem("wire", format!("Wire {}: {e}", wire.name));
                 continue;
             }
         };
-        let radius = diameter(wire.awg) / 2.0;
-
-        // The route the wire is held along: its ends, the user's points, and
-        // a detour round the board edge when the ends are on opposite faces.
-        let mut anchors = vec![a.pos];
-        // Held points are kept to places a wire can be, whatever was stored.
-        anchors.extend(wire.waypoints.iter().take(8).map(|p| reachable(board, cavity, *p, radius)));
-        if wire.waypoints.is_empty() && (a.pos[2] > -t / 2.0) != (b.pos[2] > -t / 2.0) {
-            let mid = [(a.pos[0] + b.pos[0]) / 2.0, (a.pos[1] + b.pos[1]) / 2.0];
-            let d = [mid[0], w - mid[0], mid[1], h - mid[1]];
-            let k = (0..4).min_by(|x, y| d[*x].total_cmp(&d[*y])).unwrap();
-            let out = radius + 0.6;
-            let edge = match k {
-                0 => [-out, mid[1]],
-                1 => [w + out, mid[1]],
-                2 => [mid[0], -out],
-                _ => [mid[0], h + out],
-            };
-            anchors.push([edge[0], edge[1], -t / 2.0]);
-        }
-        anchors.push(b.pos);
-        let route: f64 = anchors.windows(2).map(|s| dist(s[0], s[1])).sum();
-        let length = match wire.length_mm {
-            Some(l) if l + 0.01 < route => {
-                fail(format!("Wire {} is cut to {l:.0} mm but its route is {route:.0} mm", wire.name));
-                route
-            }
-            Some(l) => l,
-            // A little slack: enough to plug in, not enough to bunch up.
-            None => route * 1.05 + 1.5,
-        };
-
-        let own = |label: &str| !label.is_empty() && (label == a.owner || label == b.owner);
-        // Lay particles along the route, then let the rope settle. Returns the
-        // shape, how hard it was still being pushed at the end, and which points are held.
-        let settle = |length: f64| -> (Vec<[f64; 3]>, f64, Vec<bool>) {
-        // Lay particles along the route, then let the rope settle.
-            let n = ((length / 1.5).ceil() as usize).clamp(12.max(anchors.len() * 4), 220);
-            let seg = length / (n - 1) as f64;
-            // Tightest bend: a radius of three wire diameters.
-            let bend = (radius * 6.0).max(seg * 0.75);
-            let min_chord = 2.0 * seg * (1.0 - (seg / (2.0 * bend)).powi(2)).max(0.0).sqrt();
-            let mut pts: Vec<[f64; 3]> = Vec::with_capacity(n);
-            let mut pinned: Vec<Option<[f64; 3]>> = vec![None; n];
-            for i in 0..n {
-                let mut s = route * i as f64 / (n - 1) as f64;
-                let mut p = *anchors.last().unwrap();
-                for leg in anchors.windows(2) {
-                    let l = dist(leg[0], leg[1]);
-                    if s <= l || l == 0.0 {
-                        let f = if l == 0.0 { 0.0 } else { s / l };
-                        p = [leg[0][0] + (leg[1][0] - leg[0][0]) * f, leg[0][1] + (leg[1][1] - leg[0][1]) * f, leg[0][2] + (leg[1][2] - leg[0][2]) * f];
-                        // The wire is longer than its route, and starting it straight would
-                        // leave the particles squeezed together, to spring apart as a
-                        // sawtooth. So each stretch between held points starts as a smooth
-                        // arch carrying its share of the spare length, bowed away from
-                        // whichever face of the board it runs along.
-                        let spare = (length - route).max(0.0) * l / route.max(1e-9);
-                        let arch = (2.0 / std::f64::consts::PI) * (l * spare).sqrt();
-                        let away = if (leg[0][2] + leg[1][2]) / 2.0 > -t / 2.0 { 1.0 } else { -1.0 };
-                        p[2] += away * arch * (std::f64::consts::PI * f).sin();
-                        break;
-                    }
-                    s -= l;
-                }
-                pts.push(p);
-            }
-            for (i, p) in pts.iter_mut().enumerate() {
-                // Keep the starting shape where a wire can be. Otherwise the first
-                // correction would be read as speed and fling the wire through things.
-                if i > 0 && i < n - 1 {
-                    if let Some(c) = cavity {
-                        for k in 0..3 {
-                            p[k] = p[k].clamp(c[k] + radius, (c[k + 3] - radius).max(c[k] + radius));
-                        }
-                    }
-                    for (label, b) in &solids {
-                        if !own(label) {
-                            push_out(p, b, radius);
-                        }
-                    }
-                }
-            }
-            // Each held point takes its own particle, in order along the wire.
-            let mut along = 0.0;
-            let mut last = 0usize;
-            for (k, anchor) in anchors.iter().enumerate().skip(1).take(anchors.len().saturating_sub(2)) {
-                along += dist(anchors[k - 1], *anchor);
-                let ideal = ((along / route.max(1e-9)) * (n - 1) as f64).round() as usize;
-                let room_after = (anchors.len() - 1 - k) * 2;
-                let i = ideal.max(last + 2).min(n - 1 - room_after);
-                pinned[i] = Some(*anchor);
-                last = i;
-            }
-            pinned[0] = Some(a.pos);
-            pinned[n - 1] = Some(b.pos);
-
-            let mut prev = pts.clone();
-            let mut pinch = 0.0f64;
-            for step in 0..260 {
-                // Verlet step with damping, gravity pulling toward the floor.
-                for i in 0..n {
-                    if pinned[i].is_some() {
-                        continue;
-                    }
-                    // No point moves more than a fraction of the wire's thickness in one
-                    // step, so nothing can jump through a thin part or the board.
-                    let limit = radius * 0.5;
-                    let v: [f64; 3] = std::array::from_fn(|k| ((pts[i][k] - prev[i][k]) * 0.86).clamp(-limit, limit));
-                    prev[i] = pts[i];
-                    pts[i] = [pts[i][0] + v[0], pts[i][1] + v[1], pts[i][2] + v[2] - 0.035];
-                }
-                pinch = 0.0;
-                for sweep in 0..14 {
-                    // Sweep alternately from each end, so neither end is favoured.
-                    let forward = sweep % 2 == 0;
-                    for j in 0..n - 1 {
-                        let i = if forward { j } else { n - 2 - j };
-                        let d = dist(pts[i], pts[i + 1]).max(1e-9);
-                        let err = (d - seg) / d;
-                        let (fa, fb) = match (pinned[i].is_some(), pinned[i + 1].is_some()) {
-                            (true, true) => (0.0, 0.0),
-                            (true, false) => (0.0, 1.0),
-                            (false, true) => (1.0, 0.0),
-                            _ => (0.5, 0.5),
-                        };
-                        for k in 0..3 {
-                            let delta = (pts[i + 1][k] - pts[i][k]) * err;
-                            pts[i][k] += delta * fa;
-                            pts[i + 1][k] -= delta * fb;
-                        }
-                    }
-                    // Stiffness. A wire cannot bend tighter than a few times its own
-                    // thickness, so points two apart may not come closer than the
-                    // chord of that bend. This is what stops kinks.
-                    for j in 1..n - 1 {
-                        let i = if forward { j } else { n - 1 - j };
-                        let d = dist(pts[i - 1], pts[i + 1]).max(1e-9);
-                        if d < min_chord {
-                            let push = (min_chord - d) / d * 0.5;
-                            let (fa, fb) = match (pinned[i - 1].is_some(), pinned[i + 1].is_some()) {
-                                (true, true) => (0.0, 0.0),
-                                (true, false) => (0.0, 2.0),
-                                (false, true) => (2.0, 0.0),
-                                _ => (1.0, 1.0),
-                            };
-                            for k in 0..3 {
-                                let delta = (pts[i + 1][k] - pts[i - 1][k]) * push;
-                                pts[i - 1][k] -= delta * fa;
-                                pts[i + 1][k] += delta * fb;
-                            }
-                        }
-                        // And a gentle pull toward the line between its neighbours, to even out the curve.
-                        if pinned[i].is_none() {
-                            for k in 0..3 {
-                                pts[i][k] += ((pts[i - 1][k] + pts[i + 1][k]) / 2.0 - pts[i][k]) * 0.2;
-                            }
-                        }
-                    }
-                    for i in 0..n {
-                        if let Some(p) = pinned[i] {
-                            pts[i] = p;
-                            continue;
-                        }
-                        for (label, b) in &solids {
-                            if own(label) {
-                                continue;
-                            }
-                            let depth = push_out(&mut pts[i], b, radius);
-                            if step > 200 {
-                                pinch = pinch.max(depth);
-                            }
-                        }
-                        if let Some(c) = cavity {
-                            for k in 0..3 {
-                                pts[i][k] = pts[i][k].clamp(c[k] + radius, (c[k + 3] - radius).max(c[k] + radius));
-                            }
-                        }
-                    }
-                }
-            }
-            let held = pinned.iter().map(Option::is_some).collect();
-            (pts, pinch, held)
-        };
-        // A wire with no stated length takes whatever it needs to get over what is in its way.
-        let mut length = length;
-        let (mut pts, mut pinch, mut held) = settle(length);
-        if wire.length_mm.is_none() {
-            for _ in 0..2 {
-                let stuck = pinch > 0.8 || pts.iter().zip(&held).any(|(p, h)| !h && solids.iter().any(|(label, b)| !own(label) && inside(*p, b, radius - 0.35)));
-                if !stuck {
-                    break;
-                }
-                length *= 1.2;
-                (pts, pinch, held) = settle(length);
-            }
+        let Some(rope) = rope(board, cavity, wire) else { continue };
+        if let Some((cut, need)) = short {
+            problem("wire", format!("Wire {} is cut to {cut:.0} mm but its ends are {need:.0} mm apart", wire.name));
         }
         // After settling, anything still buried means there is no room for the wire.
-        let buried = pts.iter().zip(&held).any(|(p, h)| !h && solids.iter().any(|(label, b)| !own(label) && inside(*p, b, radius - 0.35)));
-        if buried || pinch > 0.8 {
-            problems.push(Problem { severity: Severity::Error, check: "wire-pinched", subject: wire.name.clone(), message: if wire.length_mm.is_some() { format!("Wire {} is too short to get past what lies between its ends. Lengthen it or leave the length out.", wire.name) } else { format!("Wire {} has no room along its route: it is squeezed against a part, the board or the case. Move an end, add a waypoint, or give it more space.", wire.name) } });
+        if rope.stuck() {
+            problem(
+                "wire-pinched",
+                if wire.length_mm.is_some() {
+                    format!("Wire {} is too short to get past what lies between its ends. Lengthen it or refit it.", wire.name)
+                } else {
+                    format!("Wire {} has no room along its route: it is squeezed against a part, the board or the case. Move an end, hold it somewhere else, or give it more space.", wire.name)
+                },
+            );
         }
         // A wire cannot pass through the board.
-        let crosses = pts.windows(2).any(|s| {
+        let crosses = rope.pts.windows(2).any(|s| {
             let (lo, hi) = (s[0][2].min(s[1][2]), s[0][2].max(s[1][2]));
             let m = [(s[0][0] + s[1][0]) / 2.0, (s[0][1] + s[1][1]) / 2.0];
             lo < -t + 0.05 && hi > -0.05 && m[0] > 0.3 && m[0] < w - 0.3 && m[1] > 0.3 && m[1] < h - 0.3
         });
         if crosses {
-            problems.push(Problem { severity: Severity::Error, check: "wire-through-board", subject: wire.name.clone(), message: format!("Wire {} would have to pass through the board. Put both ends on the same side, or route it round the edge with a waypoint.", wire.name) });
+            problem("wire-through-board", format!("Wire {} would have to pass through the board. Put both ends on the same side, or lead it round the edge.", wire.name));
         }
-        let solved: f64 = pts.windows(2).map(|s| dist(s[0], s[1])).sum();
-        paths.push(WirePath { name: wire.name.clone(), pts, radius, length: solved.max(length), color: color_rgb(&wire.color) });
+        paths.push(WirePath { name: wire.name.clone(), length: rope.length(), radius: rope.radius, color: color_rgb(&wire.color), pts: rope.pts });
     }
     (paths, problems)
 }
@@ -465,7 +605,7 @@ mod tests {
     }
 
     fn wire(from: WireEnd, to: WireEnd) -> Wire {
-        Wire { name: "W1".into(), from, to, awg: 26, color: "red".into(), length_mm: None, waypoints: vec![], why: String::new() }
+        Wire { name: "W1".into(), from, to, awg: 26, color: "red".into(), length_mm: None, waypoints: vec![], hold_at: vec![], shape: vec![], why: String::new() }
     }
 
     #[test]
@@ -626,5 +766,49 @@ mod tests {
         w.length_mm = Some(10.0);
         b.wires.push(w);
         assert!(solve(&b, None).1.iter().any(|p| p.message.contains("cut to 10")));
+    }
+
+    #[test]
+    fn a_held_point_cannot_be_pulled_past_the_wires_length() {
+        let mut b = Board::new("t", 80.0, 40.0);
+        let mut w = wire(WireEnd::Point { pos: [10.0, 20.0, 5.0] }, WireEnd::Point { pos: [40.0, 20.0, 5.0] });
+        w.length_mm = Some(40.0);
+        b.wires.push(w);
+        let mut rope = rope(&b, None, &b.wires[0]).unwrap();
+        let mid = rope.pts.len() / 2;
+        // Haul the middle a long way off, a frame at a time, as a drag does.
+        let far = [25.0, 400.0, 5.0];
+        for _ in 0..600 {
+            rope.pull(mid, far);
+            rope.step();
+        }
+        // The wire is still 40 mm long, so its middle can be at most 20 mm from either end.
+        let p = rope.pts[mid];
+        assert!(dist(p, [10.0, 20.0, 5.0]) <= 20.0 + 1e-6 && dist(p, [40.0, 20.0, 5.0]) <= 20.0 + 1e-6, "{p:?}");
+        assert!(p[1] > 30.0, "it should have followed the pull as far as it could: {p:?}");
+        let total: f64 = rope.pts.windows(2).map(|s| dist(s[0], s[1])).sum();
+        assert!((total - 40.0).abs() < 1.0, "the wire stretched to {total:.1} mm");
+        assert_eq!(reversals(&rope.pts), 0);
+    }
+
+    #[test]
+    fn dragging_moves_the_wire_a_little_each_frame() {
+        let mut b = Board::new("t", 80.0, 40.0);
+        let mut w = wire(WireEnd::Point { pos: [10.0, 20.0, 5.0] }, WireEnd::Point { pos: [50.0, 20.0, 5.0] });
+        w.length_mm = Some(56.0);
+        b.wires.push(w);
+        let mut rope = rope(&b, None, &b.wires[0]).unwrap();
+        let mid = rope.pts.len() / 2;
+        let target = [30.0, 34.0, 6.0];
+        let mut worst = 0.0f64;
+        for _ in 0..240 {
+            let before = rope.pts.clone();
+            rope.pull(mid, target);
+            rope.step();
+            // No point of the wire jumps between one frame and the next.
+            worst = worst.max(rope.pts.iter().zip(&before).map(|(a, b)| dist(*a, *b)).fold(0.0, f64::max));
+        }
+        assert!(worst < 2.0, "a point jumped {worst:.2} mm in one step");
+        assert!(dist(rope.pts[mid], target) < 0.05, "the held point should arrive: {:?}", rope.pts[mid]);
     }
 }
