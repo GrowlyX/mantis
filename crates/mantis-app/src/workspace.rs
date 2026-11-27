@@ -916,6 +916,13 @@ impl Workspace {
     fn apply_scripted_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for part in std::env::var("MANTIS_STATE").unwrap_or_default().split(',') {
             match part.split_once('=') {
+                // A part of the case by name: `select=piece:Lid`.
+                Some(("select", piece)) if piece.starts_with("piece:") => {
+                    let name = &piece["piece:".len()..];
+                    if let Some(i) = mantis_core::mech::build(&self.design.board).and_then(|a| a.pieces.iter().position(|p| p.name == name)) {
+                        self.view.borrow_mut().selected = Pick::Piece(i);
+                    }
+                }
                 Some(("select", refdes)) => {
                     let found = self.design.board.comp_index(refdes);
                     if let Some(i) = found {
@@ -1112,6 +1119,7 @@ impl Workspace {
             }
         })
         .detach();
+        let writer = self.store.writer.clone();
         cx.spawn(async move |_, cx| {
             let wait = std::env::var("MANTIS_SNAPSHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(1800);
             cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
@@ -1133,6 +1141,8 @@ impl Workspace {
                 Ok(()) => println!("snapshot {}", path.display()),
                 Err(e) => eprintln!("snapshot failed: {e:#}"),
             }
+            // What was changed during the run is kept, as quitting by hand keeps it.
+            writer.flush(std::time::Duration::from_secs(5));
             let _ = cx.update(|cx| cx.quit());
         })
         .detach();

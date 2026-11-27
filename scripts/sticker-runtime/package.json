@@ -1,0 +1,6 @@
+{
+  "name": "mantis-sticker-runtime",
+  "private": true,
+  "description": "React, its static renderer and a JSX compiler, bundled for the CAD engine by scripts/make-sticker-runtime.sh",
+  "dependencies": { "react": "19.1.0", "react-dom": "19.1.0", "sucrase": "3.35.0", "@tabler/icons": "3.34.1" }
+}

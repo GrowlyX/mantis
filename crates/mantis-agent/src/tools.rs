@@ -416,8 +416,10 @@ pub fn board_summary(s: &mut Session) -> Value {
         "finish": b.stackup.finish,
         "fab": b.fab_profile,
     });
+    // Materials and colours the user chose in the app. They win over what the CAD program says.
+    let finishes: Value = b.finishes.iter().map(|(part, f)| (part.clone(), json!({"material": f.material, "color": f.color}))).collect::<serde_json::Map<_, _>>().into();
     let checks = check_summary(s);
-    json!({"board": head, "blocks": blocks, "components": components, "off_board_items": mechanicals, "mount_holes": holes, "wires": wires, "enclosure": enclosure, "nets": nets, "routing": {"tracks": tracks, "vias": vias}, "checks": checks})
+    json!({"board": head, "blocks": blocks, "components": components, "off_board_items": mechanicals, "mount_holes": holes, "wires": wires, "enclosure": enclosure, "finishes_chosen_by_user": finishes, "nets": nets, "routing": {"tracks": tracks, "vias": vias}, "checks": checks})
 }
 
 fn diagnostics(s: &mut Session) -> Value {

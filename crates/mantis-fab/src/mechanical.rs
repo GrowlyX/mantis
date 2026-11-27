@@ -102,6 +102,13 @@ pub fn export(board: &Board, dir: &Path) -> Result<Option<(Vec<PathBuf>, String)
         if piece.fab.process == mech::Process::Cnc && piece.solid.is_none() {
             sheet += "                 Machine shops usually quote from STEP, which Mantis does not write yet; the STL carries the exact geometry.\n";
         }
+        // Each sticker's artwork, at its printed size, for a sticker printer.
+        for sticker in &piece.stickers {
+            let p = dir.join(file_name(&board.name, &format!("{} sticker {}", piece.name, sticker.name), "svg"));
+            std::fs::write(&p, &sticker.svg)?;
+            sheet += &format!("                 sticker \"{}\", {:.0} x {:.0} mm: {}\n", sticker.name, sticker.size[0], sticker.size[1], p.file_name().unwrap().to_string_lossy());
+            files.push(p);
+        }
     }
     sheet += &hardware_text(&asm);
     Ok(Some((files, sheet)))

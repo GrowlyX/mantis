@@ -7,11 +7,12 @@
 
 #[cfg(target_os = "macos")]
 pub mod gpu;
+pub mod raster;
 mod scene;
 pub mod replay;
 pub mod shots;
 
-pub use scene::{CaseView, Scene, SceneOptions, Tri, ViewMode, build_object, build_scene, build_wires, build_wires_except, posed, slab_under, wire_tube};
+pub use scene::{CaseView, Decal, Finish, Scene, SceneOptions, Tri, ViewMode, build_object, build_scene, build_wires, build_wires_except, posed, slab_under, wire_tube};
 
 /// What a pixel belongs to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -125,6 +126,13 @@ impl Camera {
         let r = cross(f, u);
         let eye = [self.target[0] - f[0] * self.dist, self.target[1] - f[1] * self.dist, self.target[2] - f[2] * self.dist];
         (eye, r, u, f)
+    }
+
+    /// Where the viewer is, for shading: `(eye, true)` for a point of view, or `(toward
+    /// the viewer, false)` for a view from infinitely far away.
+    pub fn viewer(&self) -> (V3, bool) {
+        let (eye, _, _, f) = self.basis();
+        if self.ortho { ([-f[0], -f[1], -f[2]], false) } else { (eye, true) }
     }
 
     fn scale(&self, h: f32) -> f32 {
@@ -274,6 +282,33 @@ impl Default for RenderOptions {
     }
 }
 
+/// Where the light comes from. Both renderers light with it.
+pub const LIGHT: V3 = [0.35, -0.45, 0.82];
+
+/// The colour of a surface facing `n` (unit), seen from `v` (unit, toward the viewer). Plain
+/// surfaces are lit from either side, as they always were; glossy ones catch a highlight, and
+/// metal reflects a sky above and a floor below. The Metal shader does the same sums.
+pub fn shade(color: [u8; 3], n: V3, v: V3, finish: Finish) -> [u8; 3] {
+    let l = norm(LIGHT);
+    let k = 0.42 + 0.58 * dot(n, l).abs();
+    if finish.shine == 0 && !finish.metal {
+        return color.map(|c| (c as f32 * k) as u8);
+    }
+    let n = if dot(n, v) < 0.0 { [-n[0], -n[1], -n[2]] } else { n };
+    let s = finish.shine as f32 / 255.0;
+    let h = norm([l[0] + v[0], l[1] + v[1], l[2] + v[2]]);
+    let spec = if dot(n, l) > 0.0 { dot(n, h).max(0.0).powf(8.0 + 120.0 * s) * (0.12 + 0.55 * s) } else { 0.0 };
+    let out: [f32; 3] = if finish.metal {
+        let nv = dot(n, v);
+        let reflected_z = 2.0 * nv * n[2] - v[2];
+        let sky = 0.35 + 0.65 * (reflected_z * 0.5 + 0.5);
+        color.map(|c| c as f32 * (0.25 + 0.35 * k + 0.45 * sky) + spec * (0.55 * c as f32 + 0.45 * 255.0))
+    } else {
+        color.map(|c| c as f32 * k + spec * 255.0 * 0.8)
+    };
+    out.map(|c| c.clamp(0.0, 255.0) as u8)
+}
+
 struct ScreenTri {
     p: [[f32; 3]; 3],
     color: [u8; 3],
@@ -286,7 +321,8 @@ struct ScreenTri {
 pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOptions) -> Frame {
     let ss = opts.ssaa.clamp(1, 3);
     let (sw, sh) = (w.max(1) * ss, h.max(1) * ss);
-    let light = norm([0.35, -0.45, 0.82]);
+    let (viewer, from_point) = cam.viewer();
+    let view = |p: V3| if from_point { norm(sub(viewer, p)) } else { viewer };
 
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12);
     let project = |part: &[scene::Tri]| -> Vec<ScreenTri> {
@@ -303,9 +339,8 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOpti
             }
             let color = if t.lit {
                 let n = norm(cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0])));
-                // Two-sided: a face is lit by whichever side faces the light.
-                let k = 0.42 + 0.58 * dot(n, light).abs();
-                [(t.color[0] as f32 * k) as u8, (t.color[1] as f32 * k) as u8, (t.color[2] as f32 * k) as u8]
+                let centre = [(t.p[0][0] + t.p[1][0] + t.p[2][0]) / 3.0, (t.p[0][1] + t.p[1][1] + t.p[2][1]) / 3.0, (t.p[0][2] + t.p[1][2] + t.p[2][2]) / 3.0];
+                shade(t.color, n, view(centre), t.finish)
             } else {
                 t.color
             };
@@ -320,6 +355,22 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOpti
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
 
+    // Stickers: each corner on screen with where it falls on the picture, and how it is lit.
+    let decals: Vec<ScreenDecal> = scene
+        .decals
+        .iter()
+        .flat_map(|d| {
+            d.tris.iter().filter_map(move |t| {
+                let at = |v: [f32; 5]| cam.project([v[0], v[1], v[2]], sw as f32, sh as f32);
+                let (a, b, c) = (at(t[0])?, at(t[1])?, at(t[2])?);
+                let p = t.map(|v| [v[0], v[1], v[2]]);
+                let n = norm(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+                let k = 0.42 + 0.58 * dot(n, norm(LIGHT)).abs();
+                Some(ScreenDecal { p: [a, b, c], uv: t.map(|v| [v[3], v[4]]), image: d.image.clone(), k, alpha: d.alpha as f32 / 255.0 })
+            })
+        })
+        .collect();
+
     let mut color = vec![0u8; sw * sh * 3];
     for px in color.chunks_exact_mut(3) {
         px.copy_from_slice(&opts.background);
@@ -331,7 +382,8 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOpti
     std::thread::scope(|s| {
         let tris = &tris;
         for (i, ((cband, iband), dband)) in color.chunks_mut(band * sw * 3).zip(ids.chunks_mut(band * sw)).zip(depth.chunks_mut(band * sw)).enumerate() {
-            s.spawn(move || raster_band(tris, cband, iband, dband, sw, i * band));
+            let decals = &decals;
+            s.spawn(move || raster_band(tris, decals, cband, iband, dband, sw, i * band));
         }
     });
 
@@ -363,11 +415,67 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOpti
     frame
 }
 
-fn raster_band(tris: &[ScreenTri], color: &mut [u8], ids: &mut [u32], depth: &mut [f32], sw: usize, y0: usize) {
+struct ScreenDecal {
+    p: [[f32; 3]; 3],
+    uv: [[f32; 2]; 3],
+    image: std::sync::Arc<raster::Raster>,
+    k: f32,
+    alpha: f32,
+}
+
+/// Lay stickers over what is drawn: each pixel of one that is not behind something takes its
+/// colour from the picture, lit as the surface under it is.
+fn raster_decals(decals: &[ScreenDecal], color: &mut [u8], depth: &[f32], sw: usize, y0: usize, rows: usize) {
+    let (band_min, band_max) = (y0 as i32, (y0 + rows) as i32 - 1);
+    for d in decals {
+        let [a, b, c] = d.p;
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if area.abs() < 1e-7 {
+            continue;
+        }
+        let inv = 1.0 / area;
+        let y_lo = (a[1].min(b[1]).min(c[1]).floor() as i32).max(band_min);
+        let y_hi = (a[1].max(b[1]).max(c[1]).ceil() as i32).min(band_max);
+        let x_lo = (a[0].min(b[0]).min(c[0]).floor() as i32).max(0);
+        let x_hi = (a[0].max(b[0]).max(c[0]).ceil() as i32).min(sw as i32 - 1);
+        for y in y_lo..=y_hi {
+            let py = y as f32 + 0.5;
+            let row = (y as usize - y0) * sw;
+            for x in x_lo..=x_hi {
+                let px = x as f32 + 0.5;
+                let w0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) * inv;
+                let w1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) * inv;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let i = row + x as usize;
+                let z = w0 * a[2] + w1 * b[2] + w2 * c[2];
+                // On the surface or in front of it; a little behind is the surface itself.
+                if z < depth[i] - depth[i].abs() * 1e-4 - 1e-6 {
+                    continue;
+                }
+                let u = w0 * d.uv[0][0] + w1 * d.uv[1][0] + w2 * d.uv[2][0];
+                let v = w0 * d.uv[0][1] + w1 * d.uv[1][1] + w2 * d.uv[2][1];
+                let s = d.image.sample(u, v);
+                let cover = s[3] / 255.0 * d.alpha;
+                for ch in 0..3 {
+                    let under = color[i * 3 + ch] as f32;
+                    color[i * 3 + ch] = (s[ch] * d.k * d.alpha + under * (1.0 - cover)).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn raster_band(tris: &[ScreenTri], decals: &[ScreenDecal], color: &mut [u8], ids: &mut [u32], depth: &mut [f32], sw: usize, y0: usize) {
     let rows = ids.len() / sw;
     let (band_min, band_max) = (y0 as i32, (y0 + rows) as i32 - 1);
-    // Solid geometry first, then see-through geometry blended over it.
+    // Solid geometry first, then stickers on it, then see-through geometry blended over both.
     for clear in [false, true] {
+        if clear {
+            raster_decals(decals, color, depth, sw, y0, rows);
+        }
         for t in tris.iter().filter(|t| (t.alpha < 255) == clear) {
             if t.max_y < band_min || t.min_y > band_max {
                 continue;

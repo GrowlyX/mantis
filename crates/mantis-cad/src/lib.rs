@@ -32,6 +32,12 @@ pub use worker::{run_worker_if_asked, use_worker};
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// A complete, working program: a screwed case with a button cap. Tests run it.
 pub const EXAMPLE: &str = include_str!("example.js");
+/// React, its static renderer and a JSX compiler, which stickers are drawn with. Built by
+/// `scripts/make-sticker-runtime.sh`; loaded only for programs that make stickers.
+const STICKERS: &str = include_str!("stickers.js");
+/// The Tabler icon set, as the nodes each icon is drawn with.
+const ICONS_OUTLINE: &str = include_str!("../assets/icons-outline.json");
+const ICONS_FILLED: &str = include_str!("../assets/icons-filled.json");
 
 /// Longest a program may run.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -100,6 +106,21 @@ pub struct Join {
     pub threaded: bool,
 }
 
+/// A label the program sticks to a part: what it shows, and how it is laid. See `sticker` in the prelude.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StickerOut {
+    pub name: String,
+    /// The part it is stuck to.
+    pub on: String,
+    pub origin: [f64; 3],
+    pub facing: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub size: [f64; 2],
+    pub svg: String,
+    pub material: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ScriptError {
     pub message: String,
@@ -119,6 +140,8 @@ pub struct Built {
     pub joins: Vec<Join>,
     pub error: Option<ScriptError>,
     pub seconds: f32,
+    #[serde(default)]
+    pub stickers: Vec<StickerOut>,
 }
 
 // What a program can read -----------------------------------------------------------
@@ -186,6 +209,31 @@ pub fn context(board: &Board) -> Value {
 // Running a program ------------------------------------------------------------------
 
 /// The line of the user's program that an error came from, read out of a stack trace.
+/// One icon's nodes, as JSON, or why there is none.
+fn icon(name: &str, filled: bool) -> String {
+    use std::sync::OnceLock;
+    static SETS: OnceLock<(Value, Value)> = OnceLock::new();
+    let (outline, solid) = SETS.get_or_init(|| (serde_json::from_str(ICONS_OUTLINE).unwrap_or_default(), serde_json::from_str(ICONS_FILLED).unwrap_or_default()));
+    let set = if filled { solid } else { outline };
+    let name = name.trim().trim_start_matches("icon-").trim_start_matches("Icon").to_lowercase();
+    if let Some(nodes) = set.get(&name) {
+        return json!({"nodes": nodes}).to_string();
+    }
+    let all: Vec<&String> = set.as_object().map(|m| m.keys().collect()).unwrap_or_default();
+    // Close names: those that share its first word, or contain it.
+    let stem = name.split('-').next().unwrap_or(&name);
+    let close: Vec<&str> = all.iter().filter(|k| k.contains(name.as_str()) || k.starts_with(stem)).take(12).map(|k| k.as_str()).collect();
+    let kind = if filled { "filled icon" } else { "icon" };
+    let hint = if close.is_empty() { "Names are Tabler's, such as bolt, usb, battery-charging, wifi, alert-triangle".to_string() } else { format!("Close names: {}", close.join(", ")) };
+    json!({"error": format!("there is no {kind} called \"{name}\". {hint}")}).to_string()
+}
+
+/// The line a sucrase error names, as "(line:column)".
+fn line_of_syntax_error(text: &str) -> Option<u32> {
+    let open = text.rfind('(')?;
+    text[open + 1..].split(':').next()?.parse().ok()
+}
+
 fn line_in(text: &str) -> Option<u32> {
     let at = text.find("model.js:")? + "model.js:".len();
     text[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
@@ -225,6 +273,7 @@ fn script(req: &Request, kernel: &Rc<RefCell<Kernel>>, started: Instant) -> Resu
         .map_err(plain)?;
         let globals = ctx.globals();
         globals.set("__k", native).map_err(plain)?;
+        globals.set("__icon", Function::new(ctx.clone(), |name: String, filled: bool| -> String { icon(&name, filled) }).map_err(plain)?).map_err(plain)?;
         for (name, value) in [("board", req.context.get("board").cloned().unwrap_or(json!({}))), ("threads", req.context.get("threads").cloned().unwrap_or(json!({}))), ("__params", json!(req.params))] {
             globals.set(name, ctx.json_parse(value.to_string()).map_err(plain)?).map_err(plain)?;
         }
@@ -243,10 +292,31 @@ fn script(req: &Request, kernel: &Rc<RefCell<Kernel>>, started: Instant) -> Resu
                 ScriptError { message, line: line_in(&text) }
             })
         };
+        // A program that makes stickers may write JSX, and has React to draw them with.
+        let stickers = req.code.contains("sticker(");
+        if stickers {
+            let mut options = rquickjs::context::EvalOptions::default();
+            options.global = true;
+            options.strict = false;
+            ctx.eval_with_options::<(), _>(format!("{STICKERS}\nvar React = __stickers.React;"), options).catch(&ctx).map_err(|e| ScriptError { message: format!("the sticker runtime did not load: {e}"), line: None })?;
+        }
         run(PRELUDE.to_string(), "prelude.js")?;
+        let code = if stickers {
+            globals.set("__source", req.code.clone()).map_err(plain)?;
+            // Sucrase keeps every line where it was, so errors still name the author's lines.
+            ctx.eval::<String, _>("__stickers.transform(__source, { transforms: ['jsx'], production: true }).code").catch(&ctx).map_err(|caught| {
+                let text = match &caught {
+                    rquickjs::CaughtError::Exception(e) => e.message().unwrap_or_else(|| caught.to_string()),
+                    _ => caught.to_string(),
+                };
+                ScriptError { line: line_of_syntax_error(&text), message: format!("the program's JSX could not be read: {text}") }
+            })?
+        } else {
+            req.code.clone()
+        };
         // The program runs in its own scope so its names cannot collide with the API's, and
         // on the first line so its line numbers are the author's.
-        run(format!("(function () {{ {}\n}})();", req.code), "model.js")?;
+        run(format!("(function () {{ {}\n}})();", code), "model.js")?;
         let out: String = ctx.eval("JSON.stringify(__out)").map_err(plain)?;
         serde_json::from_str(&out).map_err(|e| ScriptError { message: format!("could not read the program's results: {e}"), line: None })
     })
@@ -297,6 +367,15 @@ fn finish(req: &Request, kernel: &Kernel, out: &Value, built: &mut Built) {
     built.hardware = out["hardware"].as_array().into_iter().flatten().map(|h| (text(h, "item", ""), h["qty"].as_u64().unwrap_or(1) as usize)).collect();
     built.notes = out["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
     built.params = out["params"].as_array().into_iter().flatten().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect();
+    for s in out["stickers"].as_array().into_iter().flatten() {
+        let Ok(sticker) = serde_json::from_value::<StickerOut>(s.clone()) else { continue };
+        if !built.parts.iter().any(|p| p.name == sticker.on) {
+            let names: Vec<&str> = built.parts.iter().map(|p| p.name.as_str()).collect();
+            built.error = Some(ScriptError { message: format!("sticker \"{}\" is on \"{}\", but there is no part called that. Parts: {}", sticker.name, sticker.on, names.join(", ")), line: None });
+            return;
+        }
+        built.stickers.push(sticker);
+    }
     built.interior = out.get("interior").filter(|i| i.is_object()).map(|i| {
         let (a, b) = (p3(&i["min"]), p3(&i["max"]));
         [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2]), a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]
@@ -454,6 +533,7 @@ pub fn assembly(board: &Board) -> Option<Assembly> {
         // The views move a piece 15 mm for each unit.
         let explode = p.explode.map(|mm| mm / 15.0).unwrap_or(if (p.bounds[2] + p.bounds[5]) / 2.0 > -t / 2.0 { 1.0 } else { -1.0 });
         asm.pieces.push(Piece {
+            stickers: Vec::new(),
             name: p.name.clone(),
             source: Source::Program,
             fab: Fabrication { process, material: p.material.clone(), color: p.color.clone() },
@@ -507,6 +587,18 @@ pub fn assembly(board: &Board) -> Option<Assembly> {
         };
         *counts.entry(format!("{} x {:.0} mm {head} screw", s.thread, s.length)).or_default() += 1;
     }
+    // Each sticker lands on the surface of its part, and is printed to buy.
+    for s in &built.stickers {
+        let Some(at) = asm.pieces.iter().position(|p| p.name == s.on) else { continue };
+        let piece = &mut asm.pieces[at];
+        let tris = mech::project_sticker(&piece.mesh(), s.origin, s.facing, s.right, s.up, s.size);
+        if tris.is_empty() {
+            asm.problems.push(Problem { severity: Severity::Warning, check: "cad-sticker", subject: s.name.clone(), message: format!("Sticker \"{}\" lands nowhere on {}: nothing of it faces that way under the sticker's {:.0} x {:.0} mm. Check `at` and `facing`.", s.name, s.on, s.size[0], s.size[1]) });
+            continue;
+        }
+        piece.stickers.push(mech::Sticker { name: s.name.clone(), svg: s.svg.clone(), size: s.size, tris });
+        *counts.entry(format!("{} sticker \"{}\", {:.0} x {:.0} mm", s.material, s.name, s.size[0], s.size[1])).or_default() += 1;
+    }
     asm.hardware = counts.into_iter().map(|(item, qty)| Hardware { item, qty }).chain(built.hardware.iter().map(|(item, qty)| Hardware { item: item.clone(), qty: *qty })).collect();
     asm.notes = built.notes.clone();
     if !built.parts.is_empty() {
@@ -539,6 +631,50 @@ mod tests {
 
     fn run(code: &str) -> Built {
         evaluate(&request(&board(code)).unwrap())
+    }
+
+    #[test]
+    fn a_sticker_drawn_with_react_and_an_icon_lands_on_its_part() {
+        let code = r##"
+            const lid = part("Lid", box(30, 20, 3).translate(17, 25, 12), { material: "PETG", color: "white" });
+            const Label = ({ width, height }) => (
+              <svg viewBox={`0 0 ${width} ${height}`}>
+                <rect width={width} height={height} rx={1} fill="#111" />
+                <Icon name="bolt" x={1} y={1} size={6} color="#ffcc00" />
+                <text x={8} y={5} fontSize={3}>{["5", "V"].join(" ")}</text>
+              </svg>
+            );
+            sticker("Power", { on: lid, at: [17, 25], size: [20, 8], render: Label });
+            sticker("Side", { on: "Lid", facing: "front", at: [17, 13.5], size: [10, 2], svg: "<rect width='10' height='2' fill='red'/>" });
+        "##;
+        let built = run(code);
+        assert!(built.error.is_none(), "{:?}", built.error);
+        assert_eq!(built.stickers.len(), 2);
+        let power = &built.stickers[0];
+        assert_eq!(power.on, "Lid");
+        // JSX ran, the icon's own path is in it, and the markup is a complete SVG document.
+        assert!(power.svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"") && power.svg.contains("M13 3l0 7l6 0l-8 11l0 -7l-6 0l8 -11") && power.svg.contains(">5 V</text>"), "{}", power.svg);
+        assert!(built.stickers[1].svg.contains("viewBox=\"0 0 10 2\""), "{}", built.stickers[1].svg);
+
+        let asm = assembly(&board(code)).unwrap();
+        let lid = asm.pieces.iter().find(|p| p.name == "Lid").unwrap();
+        assert_eq!(lid.stickers.len(), 2, "{:?}", asm.problems);
+        // On top of the 3 mm lid, which stands from z 12 to 15.
+        assert!(lid.stickers[0].tris.iter().flatten().all(|p| (p[2] - 15.05).abs() < 1e-3));
+        assert!(asm.hardware.iter().any(|h| h.item.contains("Vinyl sticker \"Power\", 20 x 8 mm")), "{:?}", asm.hardware.iter().map(|h| &h.item).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_sticker_that_misses_or_names_no_part_is_reported() {
+        let missing = run(r#"part("Lid", box(30, 20, 3)); sticker("Logo", { on: "Lidd", size: [5, 5], svg: "<rect/>" });"#);
+        assert!(missing.error.as_ref().is_some_and(|e| e.message.contains("no part called that. Parts: Lid")), "{:?}", missing.error);
+        let icon = run(r#"part("Lid", box(30, 20, 3)); sticker("Logo", { on: "Lid", size: [5, 5], render: () => <Icon name="bolts" /> });"#);
+        assert!(icon.error.as_ref().is_some_and(|e| e.message.contains("no icon called \"bolts\"") && e.message.contains("bolt")), "{:?}", icon.error);
+        let jsx = run("part(\"Lid\", box(30, 20, 3));\nsticker(\"Logo\", { on: \"Lid\", size: [5, 5], render: () => <svg><rect></svg> });");
+        assert!(jsx.error.as_ref().is_some_and(|e| e.line == Some(2)), "{:?}", jsx.error);
+        let code = r#"part("Lid", box(30, 20, 3).translate(17, 25, 12)); sticker("Off", { on: "Lid", at: [90, 90], size: [5, 5], svg: "<rect/>" });"#;
+        let asm = assembly(&board(code)).unwrap();
+        assert!(asm.problems.iter().any(|p| p.check == "cad-sticker" && p.message.contains("lands nowhere on Lid")));
     }
 
     #[test]

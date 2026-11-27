@@ -91,45 +91,174 @@ pub struct Fabrication {
     pub color: String,
 }
 
+/// A material a mechanical part can be made from, and how it is made and looks.
+#[derive(Clone, Copy, Debug)]
+pub struct Material {
+    /// As the app offers it and the order sheet names it.
+    pub name: &'static str,
+    pub process: Process,
+    /// The colour it comes in when none is asked for.
+    pub color: &'static str,
+    pub metal: bool,
+    /// How glossy it is, 0 (matte) to 255 (polished).
+    pub shine: u8,
+    /// Whether it takes a colour: printed plastic and anodizing do, bare metal and wood do not.
+    pub colored: bool,
+}
+
+/// Every material the app offers, in the order it lists them.
+pub const MATERIALS: &[Material] = &[
+    Material { name: "PLA", process: Process::Print3d, color: "white", metal: false, shine: 40, colored: true },
+    Material { name: "PETG", process: Process::Print3d, color: "black", metal: false, shine: 80, colored: true },
+    Material { name: "ABS", process: Process::Print3d, color: "black", metal: false, shine: 30, colored: true },
+    Material { name: "ASA", process: Process::Print3d, color: "grey", metal: false, shine: 30, colored: true },
+    Material { name: "TPU", process: Process::Print3d, color: "black", metal: false, shine: 20, colored: true },
+    Material { name: "Resin", process: Process::Print3d, color: "grey", metal: false, shine: 110, colored: true },
+    Material { name: "Nylon PA12", process: Process::Print3d, color: "grey", metal: false, shine: 8, colored: true },
+    Material { name: "Aluminium 6061", process: Process::Cnc, color: "natural", metal: true, shine: 150, colored: false },
+    Material { name: "Anodized aluminium", process: Process::Cnc, color: "black", metal: true, shine: 110, colored: true },
+    Material { name: "Stainless steel 304", process: Process::Cnc, color: "natural", metal: true, shine: 180, colored: false },
+    Material { name: "Brass", process: Process::Cnc, color: "natural", metal: true, shine: 200, colored: false },
+    Material { name: "Acrylic", process: Process::LaserCut, color: "clear", metal: false, shine: 220, colored: true },
+    Material { name: "Plywood", process: Process::LaserCut, color: "natural", metal: false, shine: 6, colored: false },
+];
+
+/// The material a free-text name means, if it is one the app knows: "PETG", "anodised 6061",
+/// "aluminum", "clear acrylic".
+pub fn material(name: &str) -> Option<&'static Material> {
+    let n = name.to_lowercase();
+    let has = |k: &str| n.contains(k);
+    let pick = |want: &str| MATERIALS.iter().find(|m| m.name == want);
+    if has("anodi") {
+        pick("Anodized aluminium")
+    } else if has("alumin") || has("6061") || has("7075") {
+        pick("Aluminium 6061")
+    } else if has("steel") || has("stainless") {
+        pick("Stainless steel 304")
+    } else if has("brass") {
+        pick("Brass")
+    } else if has("acryl") || has("pmma") || has("perspex") {
+        pick("Acrylic")
+    } else if has("ply") || has("wood") {
+        pick("Plywood")
+    } else if has("nylon") || has("pa12") || has("pa 12") {
+        pick("Nylon PA12")
+    } else {
+        MATERIALS.iter().find(|m| n.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case(m.name)))
+    }
+}
+
+/// The colours the app offers for a part, as names it understands, with how each looks.
+pub const COLORS: &[(&str, [u8; 3])] = &[
+    ("black", [34, 35, 38]),
+    ("white", [232, 232, 228]),
+    ("grey", [128, 132, 138]),
+    ("red", [196, 44, 40]),
+    ("orange", [232, 120, 30]),
+    ("yellow", [232, 196, 40]),
+    ("green", [40, 140, 78]),
+    ("blue", [38, 92, 190]),
+    ("purple", [120, 70, 180]),
+    ("pink", [226, 110, 160]),
+    ("clear", [196, 222, 236]),
+];
+
+/// A colour written as `#rrggbb`, or a name such as "black", "dark blue" or "smoke".
+pub fn color_rgb(color: &str) -> Option<[u8; 3]> {
+    let c = color.trim().to_lowercase();
+    if let Some(hex) = c.strip_prefix('#')
+        && hex.len() == 6
+        && let Ok(v) = u32::from_str_radix(hex, 16)
+    {
+        return Some([(v >> 16) as u8, (v >> 8) as u8, v as u8]);
+    }
+    if c.contains("smoke") {
+        return Some([40, 44, 52]);
+    }
+    let named = COLORS.iter().find(|(name, _)| c.contains(name) || (*name == "grey" && c.contains("gray"))).map(|(_, rgb)| *rgb);
+    let extra = [("silver", [190, 194, 200]), ("gold", [212, 172, 72]), ("navy", [30, 46, 96]), ("teal", [28, 136, 140]), ("transparent", [196, 222, 236]), ("tint", [40, 44, 52])];
+    named.or_else(|| extra.iter().find(|(name, _)| c.contains(name)).map(|(_, rgb)| *rgb)).map(|rgb| {
+        // "Dark" and "light" shades of a named colour.
+        let shade = |k: f32| rgb.map(|v| (v as f32 * k).min(255.) as u8);
+        if c.contains("dark") { shade(0.65) } else if c.contains("light") { rgb.map(|v| v + (255 - v) / 2) } else { rgb }
+    })
+}
+
+/// How a part is drawn: its colour, how see-through it is, and the kind of surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub rgb: [u8; 3],
+    /// 255 is solid.
+    pub alpha: u8,
+    pub metal: bool,
+    /// 0 is matte, 255 polished.
+    pub shine: u8,
+}
+
+/// A material or colour chosen for one part in the app.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Finish {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
 impl Fabrication {
     /// Display colour and opacity (255 is solid).
     pub fn appearance(&self) -> ([u8; 3], u8) {
+        let look = self.look();
+        (look.rgb, look.alpha)
+    }
+
+    /// How the part is drawn, from its material and colour.
+    pub fn look(&self) -> Look {
         let c = self.color.to_lowercase();
+        let known = material(&self.material);
         let m = self.material.to_lowercase();
         let clear = c.contains("clear") || c.contains("transparent") || c.contains("smoke") || c.contains("tint");
-        let metal = m.contains("alumin") || m.contains("steel") || m.contains("brass") || m.contains("metal");
-        let rgb = if c.contains("smoke") {
-            [40, 44, 52]
-        } else if clear {
-            [196, 222, 236]
-        } else if c.contains("black") {
-            [34, 35, 38]
-        } else if c.contains("white") {
-            [232, 232, 228]
-        } else if c.contains("red") {
-            [196, 44, 40]
-        } else if c.contains("blue") {
-            [38, 92, 190]
-        } else if c.contains("green") {
-            [40, 140, 78]
-        } else if c.contains("yellow") {
-            [232, 196, 40]
-        } else if c.contains("orange") {
-            [232, 120, 30]
-        } else if c.contains("purple") {
-            [120, 70, 180]
-        } else if m.contains("brass") {
-            [200, 168, 84]
-        } else if metal || c.contains("silver") || c.contains("natural") && metal {
-            [176, 180, 186]
-        } else if m.contains("wood") || m.contains("ply") {
-            [206, 170, 116]
-        } else if c.contains("grey") || c.contains("gray") {
-            [128, 132, 138]
-        } else {
-            [58, 60, 66]
+        let metal = known.is_some_and(|k| k.metal) || m.contains("metal");
+        // Bare metal and wood are their own colour, whatever is written beside them.
+        let natural = |name: &str| match name {
+            "Brass" => [200, 168, 84],
+            "Stainless steel 304" => [168, 172, 178],
+            "Plywood" => [206, 170, 116],
+            _ => [176, 180, 186],
         };
-        (rgb, if clear { 90 } else { 255 })
+        let own = known.filter(|k| !k.colored).map(|k| natural(k.name));
+        let rgb = own.or_else(|| color_rgb(&c)).unwrap_or_else(|| {
+            if c.contains("natural") || metal {
+                natural(known.map_or("", |k| k.name))
+            } else if m.contains("wood") || m.contains("ply") {
+                [206, 170, 116]
+            } else {
+                [58, 60, 66]
+            }
+        });
+        Look { rgb, alpha: if clear { 90 } else { 255 }, metal, shine: known.map_or(if metal { 150 } else { 30 }, |k| k.shine) }
+    }
+
+    /// The same part in a material or colour chosen in the app. A change of material that
+    /// is made another way changes how it is made too: aluminium is milled, acrylic is cut.
+    pub fn with(&self, finish: &Finish) -> Fabrication {
+        let mut out = self.clone();
+        if let Some(name) = finish.material.as_deref().filter(|m| !m.trim().is_empty()) {
+            out.material = name.to_string();
+            if let Some(known) = material(name) {
+                out.process = known.process;
+                // A colour the new material cannot take gives way to its own.
+                if !known.colored || (out.color.to_lowercase().contains("clear") && known.process != Process::LaserCut && known.name != "Resin") {
+                    out.color = known.color.to_string();
+                }
+            }
+        }
+        // Bare metal and wood are their own colour; a colour chosen for something else waits
+        // for a material that takes one.
+        let takes_color = material(&out.material).is_none_or(|k| k.colored);
+        if let Some(color) = finish.color.as_deref().filter(|c| !c.trim().is_empty() && takes_color) {
+            out.color = color.to_string();
+        }
+        out
     }
 }
 
@@ -300,6 +429,121 @@ pub enum Source {
     Program,
 }
 
+/// A printed label stuck to a piece: what it shows, and where it lies on the piece's surface.
+#[derive(Clone, Debug)]
+pub struct Sticker {
+    pub name: String,
+    /// What is printed, as SVG with a view box of its size in millimetres.
+    pub svg: String,
+    /// Width and height, millimetres.
+    pub size: [f64; 2],
+    /// The patch of the piece's surface it covers, each corner with where it falls on the
+    /// label: `[x, y, z, u, v]`, with `u` across and `v` down, both from 0 to 1.
+    pub tris: Vec<[[f32; 5]; 3]>,
+}
+
+/// Where a label lands on a solid. It is laid along `facing` from in front of the solid and
+/// takes the shape of the first surface it meets, so it wraps a curved lid as it would in
+/// the hand. `origin` is any point on the line through its centre; `right` and `up` are the
+/// label's own axes, square to `facing`. What faces away from `facing`, and what is hidden
+/// behind a nearer surface, is left bare.
+pub fn project_sticker(mesh: &[[[f32; 3]; 3]], origin: [f64; 3], facing: [f64; 3], right: [f64; 3], up: [f64; 3], size: [f64; 2]) -> Vec<[[f32; 5]; 3]> {
+    type V = [f64; 3];
+    let sub = |a: V, b: V| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: V, b: V| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let unit = |a: V| {
+        let l = dot(a, a).sqrt().max(1e-12);
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let (d, r, u) = (unit(facing), unit(right), unit(up));
+    let (hw, hh) = (size[0] / 2.0, size[1] / 2.0);
+    // A point of a clipped polygon: where it is, and where it falls across and up the label
+    // and how far along `facing` it is.
+    #[derive(Clone, Copy)]
+    struct P {
+        at: [f64; 3],
+        s: f64,
+        t: f64,
+        depth: f64,
+    }
+    let point = |at: V| {
+        let q = sub(at, origin);
+        P { at, s: dot(q, r), t: dot(q, u), depth: dot(q, d) }
+    };
+    let lerp = |a: P, b: P, k: f64| {
+        let at = [a.at[0] + (b.at[0] - a.at[0]) * k, a.at[1] + (b.at[1] - a.at[1]) * k, a.at[2] + (b.at[2] - a.at[2]) * k];
+        P { at, s: a.s + (b.s - a.s) * k, t: a.t + (b.t - a.t) * k, depth: a.depth + (b.depth - a.depth) * k }
+    };
+    // Keep the part of a polygon on the inner side of one edge of the label.
+    let clip = |poly: Vec<P>, side: &dyn Fn(&P) -> f64| -> Vec<P> {
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            let (fa, fb) = (side(&a), side(&b));
+            if fa >= 0.0 {
+                out.push(a);
+            }
+            if (fa >= 0.0) != (fb >= 0.0) {
+                out.push(lerp(a, b, fa / (fa - fb)));
+            }
+        }
+        out
+    };
+    // Every piece of surface that faces the way the label is laid, cut to the label's outline.
+    let mut pieces: Vec<Vec<P>> = Vec::new();
+    for tri in mesh {
+        let v = tri.map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]);
+        let n = unit(cross(sub(v[1], v[0]), sub(v[2], v[0])));
+        if dot(n, d) < 0.2 {
+            continue;
+        }
+        let mut poly: Vec<P> = v.iter().map(|p| point(*p)).collect();
+        if poly.iter().all(|p| p.s > hw) || poly.iter().all(|p| p.s < -hw) || poly.iter().all(|p| p.t > hh) || poly.iter().all(|p| p.t < -hh) {
+            continue;
+        }
+        for side in [&|p: &P| hw - p.s, &|p: &P| p.s + hw, &|p: &P| hh - p.t, &|p: &P| p.t + hh] as [&dyn Fn(&P) -> f64; 4] {
+            poly = clip(poly, side);
+            if poly.len() < 3 {
+                break;
+            }
+        }
+        if poly.len() >= 3 {
+            pieces.push(poly);
+        }
+    }
+    // Of surfaces one behind another (the top of a tray's wall and its floor), only the
+    // nearest is covered.
+    let inside = |p: (f64, f64), a: &P, b: &P, c: &P| -> Option<f64> {
+        let area = (b.s - a.s) * (c.t - a.t) - (b.t - a.t) * (c.s - a.s);
+        if area.abs() < 1e-12 {
+            return None;
+        }
+        let w0 = ((b.s - p.0) * (c.t - p.1) - (b.t - p.1) * (c.s - p.0)) / area;
+        let w1 = ((c.s - p.0) * (a.t - p.1) - (c.t - p.1) * (a.s - p.0)) / area;
+        let w2 = 1.0 - w0 - w1;
+        (w0 >= -1e-9 && w1 >= -1e-9 && w2 >= -1e-9).then_some(w0 * a.depth + w1 * b.depth + w2 * c.depth)
+    };
+    let fans: Vec<Vec<[P; 3]>> = pieces.iter().map(|poly| (1..poly.len() - 1).map(|i| [poly[0], poly[i], poly[i + 1]]).collect()).collect();
+    let mut out = Vec::new();
+    for (i, fan) in fans.iter().enumerate() {
+        for tri in fan {
+            let centre = ((tri[0].s + tri[1].s + tri[2].s) / 3.0, (tri[0].t + tri[1].t + tri[2].t) / 3.0);
+            let depth = (tri[0].depth + tri[1].depth + tri[2].depth) / 3.0;
+            let hidden = fans.iter().enumerate().any(|(j, other)| j != i && other.iter().any(|o| inside(centre, &o[0], &o[1], &o[2]).is_some_and(|z| z > depth + 0.05)));
+            if hidden {
+                continue;
+            }
+            // Laid a twentieth of a millimetre proud of the surface, so it is drawn over it.
+            out.push(tri.map(|p| {
+                let at = [p.at[0] + d[0] * 0.05, p.at[1] + d[1] * 0.05, p.at[2] + d[2] * 0.05];
+                [at[0] as f32, at[1] as f32, at[2] as f32, ((p.s + hw) / size[0]) as f32, ((hh - p.t) / size[1]) as f32]
+            }));
+        }
+    }
+    out
+}
+
 /// A piece as a true solid from the CAD kernel, already turned into what the rest of
 /// the app needs: triangles to draw and print, its measured volume, and a STEP file.
 #[derive(Clone, Debug, Default)]
@@ -320,6 +564,8 @@ pub struct Piece {
     pub name: String,
     pub source: Source,
     pub fab: Fabrication,
+    /// Printed labels stuck to its outside.
+    pub stickers: Vec<Sticker>,
     pub slabs: Vec<Slab>,
     /// Set when the piece is a kernel solid, in which case `slabs` is empty.
     pub solid: Option<std::sync::Arc<SolidData>>,
@@ -676,9 +922,18 @@ fn head_name(h: ScrewHead) -> &'static str {
 /// Build the enclosure for a board, or `None` when it has no enclosure spec.
 pub fn build(board: &Board) -> Option<Assembly> {
     // A CAD program, when the board has one, is the whole of the mechanical design.
-    if board.cad.is_some() {
-        return GENERATOR.get().and_then(|g| g(board));
+    let mut asm = if board.cad.is_some() { GENERATOR.get().and_then(|g| g(board))? } else { generate(board)? };
+    // Materials and colours chosen in the app win over what the parts were drawn with.
+    for piece in &mut asm.pieces {
+        if let Some(finish) = board.finishes.get(&piece.name) {
+            piece.fab = piece.fab.with(finish);
+        }
     }
+    Some(asm)
+}
+
+/// The enclosure the older 2.5D generator derives from `board.enclosure`.
+fn generate(board: &Board) -> Option<Assembly> {
     let spec = board.enclosure.as_ref()?;
     let mut asm = Assembly::default();
     let mm = to_mm;
@@ -919,7 +1174,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
                 tray.push(Feature { add: false, z0, z1, region: cut });
             }
             tray.extend(custom(PartOf::Bottom, &lv));
-            asm.pieces.push(Piece { name: "Tray".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: slabs(&tray), solid: None, explode: -1.0 });
+            asm.pieces.push(Piece { stickers: Vec::new(), name: "Tray".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: slabs(&tray), solid: None, explode: -1.0 });
 
             // Lid: a plate, with a post down to the board at each mounting hole when the process can make one.
             let integral_posts = spec.top.process != Process::LaserCut && ceiling > 0.8;
@@ -952,7 +1207,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
                 problem(Severity::Warning, "case-countersink", "Lid", format!("The lid is too thin or the process cannot cut a countersink for {thread_name}; the heads will stand proud. Use a thicker lid or a pan head."));
             }
             top.extend(custom(PartOf::Top, &lv));
-            asm.pieces.push(Piece { name: "Lid".into(), source: Source::Case, fab: spec.top.clone(), slabs: slabs(&top), solid: None, explode: 1.0 });
+            asm.pieces.push(Piece { stickers: Vec::new(), name: "Lid".into(), source: Source::Case, fab: spec.top.clone(), slabs: slabs(&top), solid: None, explode: 1.0 });
 
             // One screw per hole clamps lid, board and tray together.
             match length {
@@ -975,7 +1230,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
                     }
                     asm.hardware.push(Hardware { item: format!("{thread_name} clearance spacer, {ceiling:.1} mm, unthreaded"), qty: posts.len() });
                 } else {
-                    asm.pieces.push(Piece { name: "Lid spacers".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: vec![Slab { z0: 0.0, z1: ceiling, region: ring }], solid: None, explode: 0.5 });
+                    asm.pieces.push(Piece { stickers: Vec::new(), name: "Lid spacers".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: vec![Slab { z0: 0.0, z1: ceiling, region: ring }], solid: None, explode: 0.5 });
                     asm.notes.push(format!("The flat lid rests on {} spacers, {ceiling:.1} mm tall, made with the tray", posts.len()));
                 }
             }
@@ -1018,8 +1273,8 @@ pub fn build(board: &Board) -> Option<Assembly> {
             levels = lv;
             bottom.extend(custom(PartOf::Bottom, &lv));
             top.extend(custom(PartOf::Top, &lv));
-            asm.pieces.push(Piece { name: "Bottom plate".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: slabs(&bottom), solid: None, explode: -1.0 });
-            asm.pieces.push(Piece { name: "Top plate".into(), source: Source::Case, fab: spec.top.clone(), slabs: slabs(&top), solid: None, explode: 1.0 });
+            asm.pieces.push(Piece { stickers: Vec::new(), name: "Bottom plate".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: slabs(&bottom), solid: None, explode: -1.0 });
+            asm.pieces.push(Piece { stickers: Vec::new(), name: "Top plate".into(), source: Source::Case, fab: spec.top.clone(), slabs: slabs(&top), solid: None, explode: 1.0 });
             let head = if spec.lid_head == ScrewHead::Countersunk { ScrewHead::Pan } else { spec.lid_head };
             if spec.lid_head == ScrewHead::Countersunk {
                 asm.notes.push("Flat sheet cannot take a countersink, so the plates use pan head screws".into());
@@ -1096,7 +1351,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
             "sits flush with the lid".to_string()
         };
         asm.notes.push(format!("{name} rests on the actuator {:.1} mm above the board, {stands} and is kept in by a {flange_t:.1} mm flange under the lid with {CAP_PLAY} mm of play", c.seat));
-        asm.pieces.push(Piece { name, source: Source::Cap(cap.refdes.clone()), fab, slabs: slabs(&f), solid: None, explode: 0.5 });
+        asm.pieces.push(Piece { stickers: Vec::new(), name, source: Source::Cap(cap.refdes.clone()), fab, slabs: slabs(&f), solid: None, explode: 0.5 });
     }
     if !caps.is_empty() {
         asm.notes.push("Print caps top face down, so the face that is pressed comes off the bed smooth".into());
@@ -1121,7 +1376,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
             -0.5
         };
         let fab = part.fab.clone().unwrap_or_else(|| printed(if explode > 0.0 { &spec.top } else { &spec.bottom }));
-        asm.pieces.push(Piece { name: part.name.clone(), source: Source::Part(part.name.clone()), fab, slabs: stack, solid: None, explode });
+        asm.pieces.push(Piece { stickers: Vec::new(), name: part.name.clone(), source: Source::Part(part.name.clone()), fab, slabs: stack, solid: None, explode });
     }
 
     // Fitted parts must not occupy the same space as the case, each other, or what is on the board.
@@ -1437,5 +1692,68 @@ mod tests {
         let mut b = crate::blocks::demo_board(&crate::parts::Library::builtin()).unwrap();
         b.enclosure = Some(spec(CaseStyle::Shell, Process::Print3d));
         assert!(build(&b).unwrap().problems.iter().any(|p| p.check == "case-mounting"));
+    }
+
+    #[test]
+    fn materials_and_colours_are_read_from_what_is_written() {
+        assert_eq!(material("anodised aluminium 6061").map(|m| m.name), Some("Anodized aluminium"));
+        assert_eq!(material("Aluminum").map(|m| m.name), Some("Aluminium 6061"));
+        assert_eq!(material("clear acrylic 3 mm").map(|m| m.name), Some("Acrylic"));
+        assert_eq!(material("PETG").map(|m| m.name), Some("PETG"));
+        assert!(material("unobtainium").is_none());
+        assert_eq!(color_rgb("#FF8000"), Some([255, 128, 0]));
+        assert_eq!(color_rgb("dark blue"), Some([24, 59, 123]));
+        assert!(color_rgb("plaid").is_none());
+
+        let printed = Fabrication { process: Process::Print3d, material: "PETG".into(), color: "black".into() };
+        // Milled in aluminium, it is milled, metal, and its own colour.
+        let milled = printed.with(&Finish { material: Some("Aluminium 6061".into()), color: None });
+        assert_eq!(milled.process, Process::Cnc);
+        let look = milled.look();
+        assert!(look.metal && look.rgb == [176, 180, 186] && look.shine > 100, "{look:?}");
+        // Anodizing takes a colour; a colour alone keeps the material.
+        let anodized = printed.with(&Finish { material: Some("Anodized aluminium".into()), color: Some("red".into()) });
+        assert_eq!((anodized.look().rgb, anodized.look().metal), ([196, 44, 40], true));
+        // Brass cannot be blue; the blue is kept for when it is anodized again.
+        let brass = printed.with(&Finish { material: Some("Brass".into()), color: Some("#2b5fd9".into()) });
+        assert_eq!((brass.color.as_str(), brass.look().rgb), ("natural", [200, 168, 84]));
+        let orange = printed.with(&Finish { material: None, color: Some("#ff8000".into()) });
+        assert_eq!((orange.material.as_str(), orange.look().rgb, orange.look().metal), ("PETG", [255, 128, 0], false));
+    }
+
+    /// A box as outward-facing triangles: `[x0, y0, z0]` to `[x1, y1, z1]`.
+    fn cube(lo: [f32; 3], hi: [f32; 3]) -> Vec<[[f32; 3]; 3]> {
+        let c = |i: usize| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }];
+        // Each face as four corners, counter-clockwise seen from outside.
+        let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        faces.iter().flat_map(|f| [[c(f[0]), c(f[1]), c(f[2])], [c(f[0]), c(f[2]), c(f[3])]]).collect()
+    }
+
+    #[test]
+    fn a_sticker_covers_the_face_it_is_laid_on_and_nothing_behind_it() {
+        // A lid 40 x 30 x 4 on top of a floor plate that also faces up, under the lid.
+        let mut mesh = cube([0.0, 0.0, 10.0], [40.0, 30.0, 14.0]);
+        mesh.extend(cube([0.0, 0.0, 0.0], [40.0, 30.0, 2.0]));
+        let tris = project_sticker(&mesh, [20.0, 15.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [20.0, 10.0]);
+        assert!(!tris.is_empty());
+        let area: f32 = tris
+            .iter()
+            .map(|t| {
+                let (a, b, c) = (t[0], t[1], t[2]);
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.0
+            })
+            .sum();
+        // It covers exactly its own 20 x 10, on the lid's top and nowhere else.
+        assert!((area - 200.0).abs() < 0.01, "{area}");
+        assert!(tris.iter().flatten().all(|p| (p[2] - 14.05).abs() < 1e-4 && (10.0..=30.0).contains(&p[0]) && (10.0..=20.0).contains(&p[1])));
+        // The label's corners fall on its own corners: left edge u = 0, top edge v = 0.
+        assert!(tris.iter().flatten().all(|p| (0.0..=1.0).contains(&p[3]) && (0.0..=1.0).contains(&p[4])));
+        let corner = tris.iter().flatten().find(|p| (p[0] - 10.0).abs() < 1e-4 && (p[1] - 20.0).abs() < 1e-4).expect("the top left corner");
+        assert!(corner[3].abs() < 1e-5 && corner[4].abs() < 1e-5, "{corner:?}");
+
+        // Laid on the front, it wraps nothing that faces up; off the part, it lands nowhere.
+        let front = project_sticker(&mesh, [20.0, 0.0, 12.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [10.0, 3.0]);
+        assert!(!front.is_empty() && front.iter().flatten().all(|p| (p[1] + 0.05).abs() < 1e-4));
+        assert!(project_sticker(&mesh, [100.0, 100.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [5.0, 5.0]).is_empty());
     }
 }

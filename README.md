@@ -79,7 +79,7 @@ MANTIS_SNAPSHOT=out.png MANTIS_STATE=theme=light,tab=parts,chat=sample mantis bo
 MANTIS_SNAPSHOT=out.png MANTIS_DO='rclick@SW4;item@2' MANTIS_SIZE=900x600 mantis board.mantis
 ```
 
-`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model|files|memory`, `select=REF`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N`, `mode=copper`, `sidebar=collapsed`, `board=hidden|wide|<width>`, `search=<text>`, `rename=1`, `delete=1`, `draft=<text>`, `queue=<first>|<second>` and `chat=` one of `sample`, `open`, `empty`, `failed`, `compacted`, or a turn under way: `waiting`, `thinking`, `calling`, `writing`. A run with `MANTIS_STATE` or `MANTIS_SNAPSHOT` set does not save the window's layout or rename a project, but `ask=` does run a real turn and keep it. To keep a test run away from real projects altogether, give it a home folder of its own (`HOME=/tmp/somewhere mantis ...`): the store, the project folders it brings in and the saved key are all found under it. `MANTIS_STATE` is split at commas, so an `ask=` cannot contain one. `hold=<ms>` holds the design for that long, a second in, as a slow tool would.
+`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model|files|memory`, `select=REF` or `select=piece:<part name>`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N`, `mode=copper`, `sidebar=collapsed`, `board=hidden|wide|<width>`, `search=<text>`, `rename=1`, `delete=1`, `draft=<text>`, `queue=<first>|<second>` and `chat=` one of `sample`, `open`, `empty`, `failed`, `compacted`, or a turn under way: `waiting`, `thinking`, `calling`, `writing`. A run with `MANTIS_STATE` or `MANTIS_SNAPSHOT` set does not save the window's layout or rename a project, but `ask=` does run a real turn and keep it. To keep a test run away from real projects altogether, give it a home folder of its own (`HOME=/tmp/somewhere mantis ...`): the store, the project folders it brings in and the saved key are all found under it. `MANTIS_STATE` is split at commas, so an `ask=` cannot contain one. `hold=<ms>` holds the design for that long, a second in, as a slow tool would.
 
 A snapshot run also prints how the interface thread fared: its longest stall, how many frames were built and the slowest of them. A stall of about a second with nothing else slow is macOS making a hidden window wait for a drawable, not the app.
 
@@ -98,7 +98,29 @@ mantis-cli tool board.mantis cad '{"action":"reference"}'   # the modelling API 
 
 `crates/mantis-cad/src/prelude.js` is the whole modelling API and `example.js` a complete, tested case. Each part is exported as STL and STEP.
 
-`vendor/aisdk` is aisdk 0.6.14 with one patch so tool results can carry images; see `vendor/aisdk/MANTIS.md`.
+### Materials and colours
+
+`part()` takes a material and a colour. The materials the app knows are listed in `mantis_core::mech::MATERIALS`: printed plastics (PLA, PETG, ABS, ASA, TPU, resin, nylon PA12), milled metals (aluminium 6061, anodized aluminium, stainless steel, brass), and laser-cut acrylic and plywood. Each says how it is made and how it looks, so aluminium is drawn as metal, acrylic as glossy and clear, and plywood as wood. A colour is a name ("black", "dark blue", "clear") or `#rrggbb`; bare metal and wood are their own colour whatever is written.
+
+Selecting a part of the case in the app shows a menu of materials and a row of colours. A choice there is kept with the board under `finishes`, wins over what the program says, and does not run the program again; "As drawn" goes back. The agent sees those choices in `get_board`, and the order sheet and exported files carry them.
+
+### Stickers
+
+A program can stick a printed label to the outside of any part with `sticker()`: its artwork is a React component written in JSX, and `<Icon name="...">` draws any of the 4,964 Tabler icons. The label takes the shape of the surface it is laid on, so it wraps a curved lid, and only the nearest surface under it is covered.
+
+```js
+sticker("Port", { on: "Tray", facing: "front", at: [20, -4], size: [24, 6], render: ({ width, height }) => (
+  <svg viewBox={`0 0 ${width} ${height}`}>
+    <rect width={width} height={height} rx={1.5} fill="#111" />
+    <Icon name="usb" x={1} y={1} size={4} color="#fff" />
+    <text x={6} y={4.2} fontSize={3} fill="#fff">USB-C 5 V</text>
+  </svg>
+) });
+```
+
+The JSX runs inside the CAD engine with React 19's static renderer and sucrase, bundled into `crates/mantis-cad/src/stickers.js` and loaded only for programs that make stickers; `scripts/make-sticker-runtime.sh` rebuilds it and the icon data, and `crates/mantis-cad/assets/NOTICE` carries their licences. The SVG is drawn with resvg and the system's fonts and laid on the part by both renderers. Each sticker's artwork goes into the order package beside the part, at its printed size, and onto the list of things to buy.
+
+`vendor/aisdk` is aisdk 0.6.14 with a few patches; see `vendor/aisdk/MANTIS.md`.
 
 ## What the checks mean
 

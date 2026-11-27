@@ -180,7 +180,8 @@ fn draw_frames(wanted: Arc<Wanted>, models: Arc<Mutex<ModelStore>>, fetched: Arc
                 // No Metal device: draw on the CPU, wires included.
                 let (built, loose) = (&scene.as_ref().unwrap().3, &wires.as_ref().unwrap().3);
                 let mut all = Scene::default();
-                all.tris.extend(built.tris.iter().chain(&loose.tris).map(|t| mantis_render::Tri { p: t.p, color: t.color, id: t.id, lit: t.lit, alpha: t.alpha }));
+                all.tris.extend(built.tris.iter().chain(&loose.tris).copied());
+                all.decals.extend(built.decals.iter().cloned());
                 render(&all, &camera, w, h, &job.render)
             }
         };

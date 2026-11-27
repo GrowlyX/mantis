@@ -3,12 +3,99 @@
 
 use super::*;
 use gpui::{canvas, div, px};
-use mantis_ui::{Badge, BadgeVariant, Card, CardHeader, ContextMenu, Tabs, Theme};
+use mantis_core::mech::{COLORS, Finish, MATERIALS, Process};
+use mantis_ui::{Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardHeader, ContextMenu, DropdownMenu, MenuContent, MenuItem, Tabs, Theme, alpha};
 
 /// The six ways up a gravity test is replayed, as the switch names them.
 const WAYS: [&str; 6] = ["Upright", "Upside down", "Front", "Back", "Left", "Right"];
 
 impl Workspace {
+    /// Choose what a mechanical part is made of and its colour. The choice is kept with the
+    /// board and wins over what the part was drawn with; `None` goes back to that.
+    fn set_finish(&mut self, part: String, change: impl FnOnce(&mut Finish) + 'static, cx: &mut Context<Self>) {
+        if self.busy() {
+            Toast::info("Wait for the turn to finish").description("The design is being changed by the agent.").show(cx);
+            return;
+        }
+        self.change(cx, move |b| {
+            let finish = b.finishes.entry(part.clone()).or_default();
+            change(finish);
+            if *finish == Finish::default() {
+                b.finishes.remove(&part);
+            }
+            b.record("user", "finish", serde_json::json!({"part": part, "finish": b.finishes.get(&part)}));
+            Ok(())
+        });
+    }
+
+    /// The material menu and colour swatches under a selected part's card.
+    fn finish_controls(&self, part: &str, material: &str, color: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = Theme::of(cx);
+        let known = mantis_core::mech::material(material);
+        let chosen = MATERIALS.iter().position(|m| Some(m.name) == known.map(|k| k.name));
+        let name = part.to_string();
+        let pick = MenuContent::new().width(px(220.)).radio_group(
+            chosen,
+            MATERIALS.iter().map(|m| MenuItem::radio(m.name)),
+            on(cx, move |this, i: usize, _, cx| {
+                let material = MATERIALS[i.min(MATERIALS.len() - 1)].name.to_string();
+                // A new material starts in its own colour unless one was chosen that it can take.
+                this.set_finish(name.clone(), move |f| f.material = Some(material), cx);
+            }),
+        );
+        let trigger = Button::new("finish-material", known.map_or(material.to_string(), |k| k.name.to_string())).variant(ButtonVariant::Outline).size(ButtonSize::Sm).icon_end("chevron-down");
+        let menu = DropdownMenu::new("finish-material-menu", pick).trigger(trigger);
+        let overridden = self.design.board.finishes.contains_key(part);
+        let colored = known.is_none_or(|k| k.colored);
+        let clear_ok = known.is_some_and(|k| k.process == Process::LaserCut || k.name == "Resin");
+        let current = mantis_core::mech::color_rgb(color);
+        let mut swatches = div().flex().flex_wrap().gap(px(6.));
+        if colored {
+            for (i, (label, rgb)) in COLORS.iter().enumerate().filter(|(_, (label, _))| *label != "clear" || clear_ok) {
+                let (name, label) = (part.to_string(), label.to_string());
+                let on_it = current == Some(*rgb) || color.eq_ignore_ascii_case(&label);
+                let fill = gpui::rgb(u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]));
+                swatches = swatches.child(
+                    div()
+                        .id(("swatch", i))
+                        .size(px(20.))
+                        .rounded_full()
+                        .bg(fill)
+                        .border_1()
+                        .border_color(alpha(t.foreground, 0.18))
+                        .when(on_it, |d| d.border_2().border_color(t.primary))
+                        .cursor_pointer()
+                        .tooltip(mantis_ui::tooltip(label.clone()))
+                        .on_click(click(cx, move |this, _, cx| {
+                            let label = label.clone();
+                            this.set_finish(name.clone(), move |f| f.color = Some(label), cx);
+                        })),
+                );
+            }
+        }
+        let reset = part.to_string();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(menu)
+                    .child(div().flex_1())
+                    .when(overridden, |d| {
+                        d.child(Button::new("finish-reset", "As drawn").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).tooltip("Use the material and colour the part was drawn with").on_click(click(cx, move |this, _, cx| {
+                            this.set_finish(reset.clone(), |f| *f = Finish::default(), cx);
+                        })))
+                    }),
+            )
+            .when(colored, |d| d.child(swatches))
+            .when(!colored, |d| d.child(div().text_color(t.muted_foreground).child("Its own colour")))
+            .into_any_element()
+    }
+
     /// The switches at the top left: what is drawn, and how.
     fn view_switches(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (mode, case, exploded) = {
@@ -88,8 +175,18 @@ impl Workspace {
                 d.child(div().absolute().bottom(px(12.)).right(px(12.)).child(Badge::new("Building").variant(BadgeVariant::Secondary).spinner("building")))
             })
             .when_some(selection, |d, (label, detail, why)| {
+                // A mechanical part can be given another material or colour from here.
+                let finish = matches!(self.view.borrow().selected, Pick::Piece(_)).then(|| {
+                    let mut said = detail.split(" · ").skip(1);
+                    let (material, color) = (said.next().unwrap_or_default().to_string(), said.next().unwrap_or_default().to_string());
+                    self.finish_controls(&label, &material, &color, cx)
+                });
                 let card = Card::new().small().header(CardHeader::new(label).description(detail).small());
-                let card = if why.is_empty() { card } else { card.content(div().flex().flex_col().child(why)) };
+                let card = match (why.is_empty(), finish) {
+                    (true, None) => card,
+                    (false, None) => card.content(div().flex().flex_col().child(why)),
+                    (_, Some(controls)) => card.content(div().flex().flex_col().gap(px(10.)).when(!why.is_empty(), |d| d.child(why)).child(controls)),
+                };
                 d.child(div().absolute().bottom(px(12.)).left(px(12.)).w(px(340.)).flex().flex_col().on_mouse_down(MouseButton::Left, stop).on_mouse_down(MouseButton::Right, stop).child(card))
             });
         // A right-click anywhere on the board opens the menu for what is under the pointer.

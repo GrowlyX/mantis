@@ -335,9 +335,11 @@ const sweep = (profile, points, smooth = false) => {
 
 // What the program produces ----------------------------------------------------
 
-const __out = { parts: [], screws: [], notes: [], params: [], hardware: [], interior: null };
+const __out = { parts: [], screws: [], notes: [], params: [], hardware: [], interior: null, stickers: [] };
 
-// Declare a finished part. `options`: material, process ("3d_print" | "laser_cut" | "cnc"), color,
+// Declare a finished part. `options`: material ("PLA", "PETG", "ABS", "ASA", "TPU", "Resin", "Nylon PA12",
+// "Aluminium 6061", "Anodized aluminium", "Stainless steel 304", "Brass", "Acrylic", "Plywood"),
+// process ("3d_print" | "laser_cut" | "cnc"), color (a name such as "black", "dark blue", "clear", or "#rrggbb"),
 // heldBy {to, with}, over [names of board parts it is allowed to overlap], explode (millimetres it moves along z
 // in an exploded view, negative for down; by default 15 away from the board).
 const part = (name, solid, options = {}) => {
@@ -372,6 +374,106 @@ const param = (name, value, options = {}) => {
 };
 const print = (...args) => { __call("log", { text: args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ") }); };
 const console = { log: print, warn: print, error: print };
+
+// Stickers ---------------------------------------------------------------------
+//
+// A sticker is a printed label stuck to the outside of a part: a logo, the name of a port, a
+// warning, a scale round a knob. It is drawn as SVG, written as JSX with React, and it takes the
+// shape of the surface it lands on, so it wraps a curved lid. The whole program may use JSX once
+// it calls sticker(); `React` and `Icon` are then defined.
+//
+//   sticker("Port label", {
+//     on: "Lid",                 // the part it is stuck to, by name or as the solid given to part()
+//     facing: "top",             // which way its face looks: top, bottom, front (-y), back (+y),
+//                                // left (-x), right (+x), or a vector [x, y, z]
+//     at: [20, 6],               // its centre: [x, y, z] in board coordinates. The coordinate along
+//                                // `facing` does not matter, so [x, y] is enough on top or bottom,
+//                                // and [x, z] means [x, 0, z] on front or back
+//     size: [24, 8],             // width and height in millimetres
+//     rotate: 0,                 // degrees, turning it on the face
+//     render: ({ width, height }) => (
+//       <svg viewBox={`0 0 ${width} ${height}`}>
+//         <rect width={width} height={height} rx={1.5} fill="#111" />
+//         <Icon name="usb" x={1} y={1} size={6} color="#fff" />
+//         <text x={9} y={5.6} fontSize={3.6} fill="#fff" fontWeight={600}>USB-C 5 V</text>
+//       </svg>
+//     ),
+//   });
+//
+// `render` is a component, called with the size in millimetres, or a React element, or SVG markup
+// as a string. Draw in millimetres: the label's view box is its size unless you set another.
+// Upright on top, the label reads from the front; on a side it stands with its top up.
+// Icon draws any Tabler icon (tabler.io/icons) by name: name, size (mm), color, stroke, filled, x, y.
+const __FACING = { top: [0, 0, 1], bottom: [0, 0, -1], front: [0, -1, 0], back: [0, 1, 0], left: [-1, 0, 0], right: [1, 0, 0] };
+const __cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const __unit = (a) => { const l = __len(a); return [a[0] / l, a[1] / l, a[2] / l]; };
+// What a sticker shows, as SVG markup with its size in millimetres.
+const __svgOf = (content, w, h, name) => {
+  let markup;
+  if (typeof content === "string") markup = content;
+  else if (content === undefined || content === null) throw new Error(`sticker "${name}" needs render: a component, a React element or SVG markup`);
+  else {
+    if (typeof __stickers === "undefined") throw new Error(`sticker "${name}": React is not loaded`);
+    const { React: R, renderToStaticMarkup } = __stickers;
+    const element = typeof content === "function" ? R.createElement(content, { width: w, height: h }) : content;
+    markup = renderToStaticMarkup(element);
+  }
+  markup = markup.trim();
+  // Whatever is not one svg is put in one, a millimetre to a unit.
+  if (!/^<svg[\s>]/.test(markup)) markup = `<svg viewBox="0 0 ${w} ${h}">${markup}</svg>`;
+  const open = markup.slice(0, markup.indexOf(">"));
+  let attrs = "";
+  if (!/\sxmlns=/.test(open)) attrs += ` xmlns="http://www.w3.org/2000/svg"`;
+  if (!/\sviewBox=/.test(open)) attrs += ` viewBox="0 0 ${w} ${h}"`;
+  if (!/\swidth=/.test(open)) attrs += ` width="${w}mm"`;
+  if (!/\sheight=/.test(open)) attrs += ` height="${h}mm"`;
+  if (!/\sfont-family=/.test(open)) attrs += ` font-family="Helvetica Neue, Helvetica, Arial, sans-serif"`;
+  return `<svg${attrs}${markup.slice(4)}`;
+};
+// Stick a printed label to the outside of a part. See above.
+const sticker = (name, spec = {}) => {
+  if (typeof name !== "string" || !name.trim()) throw new Error("sticker needs a name");
+  if (__out.stickers.some((s) => s.name === name)) throw new Error(`there are two stickers called "${name}"; give each its own name`);
+  let on = spec.on;
+  if (on instanceof Solid) {
+    const declared = __out.parts.find((p) => p.id === on.id);
+    if (!declared) throw new Error(`sticker "${name}": declare its part with part() first, or name the part in \`on\``);
+    on = declared.name;
+  }
+  if (typeof on !== "string" || !on) throw new Error(`sticker "${name}" needs on: the part it is stuck to`);
+  const facingName = spec.facing === undefined ? "top" : spec.facing;
+  const raw = typeof facingName === "string" ? __FACING[facingName] : facingName;
+  if (!Array.isArray(raw) || raw.length !== 3 || !raw.every(Number.isFinite) || __len(raw) < 1e-9) throw new Error(`sticker "${name}": facing must be top, bottom, front, back, left, right or a vector [x, y, z], got ${JSON.stringify(facingName)}`);
+  const d = __unit(raw);
+  // Upright: on a side its top is up; on top or underneath it reads from the front.
+  let up = spec.up ? __axis(spec.up, `sticker "${name}": up`) : Math.abs(d[2]) > 0.9 ? [0, 1, 0] : [0, 0, 1];
+  const k = __dot(up, d);
+  up = __unit([up[0] - d[0] * k, up[1] - d[1] * k, up[2] - d[2] * k]);
+  let right = __cross(up, d);
+  const turn = __rad(__num(spec.rotate || 0, `sticker "${name}": rotate`));
+  if (turn) {
+    const [c, s] = [Math.cos(turn), Math.sin(turn)];
+    [right, up] = [[0, 1, 2].map((i) => right[i] * c + up[i] * s), [0, 1, 2].map((i) => up[i] * c - right[i] * s)];
+  }
+  const size = spec.size;
+  if (!Array.isArray(size) || size.length !== 2 || !size.every((v) => Number.isFinite(v) && v > 0)) throw new Error(`sticker "${name}" needs size: [width, height] in millimetres`);
+  const at = spec.at || [0, 0, 0];
+  if (!Array.isArray(at) || at.length < 2 || !at.every(Number.isFinite)) throw new Error(`sticker "${name}" needs at: its centre as [x, y, z]`);
+  // Two numbers are the two coordinates across the face.
+  const origin = at.length === 3 ? at : Math.abs(d[2]) > 0.9 ? [at[0], at[1], 0] : Math.abs(d[1]) > 0.9 ? [at[0], 0, at[1]] : [0, at[0], at[1]];
+  const svg = __svgOf(spec.render !== undefined ? spec.render : spec.svg, size[0], size[1], name);
+  __out.stickers.push({ name, on, origin, facing: d, right, up, size, svg, material: String(spec.material || "Vinyl") });
+  return name;
+};
+// A Tabler icon (tabler.io/icons) as an element to put in a sticker: <Icon name="bolt" size={6} color="#fff" />.
+const Icon = (props = {}) => {
+  const { name, size = 24, color = "currentColor", stroke = 2, filled = false, ...rest } = props;
+  const found = JSON.parse(__icon(String(name), !!filled));
+  if (found.error) throw new Error(found.error);
+  const R = __stickers.React;
+  const paint = filled ? { fill: color, stroke: "none" } : { fill: "none", stroke: color, strokeWidth: stroke, strokeLinecap: "round", strokeLinejoin: "round" };
+  return R.createElement("svg", { width: size, height: size, viewBox: "0 0 24 24", ...paint, ...rest }, found.nodes.map(([tag, attrs], i) => R.createElement(tag, { ...attrs, key: i })));
+};
 
 // Board helpers ---------------------------------------------------------------
 

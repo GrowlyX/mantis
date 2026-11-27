@@ -24,6 +24,27 @@ pub struct Tri {
     pub lit: bool,
     /// 255 is solid; lower values are see-through and cannot be picked.
     pub alpha: u8,
+    pub finish: Finish,
+}
+
+/// The kind of surface a triangle has, beyond its colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Finish {
+    /// 0 is matte; 255 polished.
+    pub shine: u8,
+    pub metal: bool,
+}
+
+/// A printed label laid on a surface.
+#[derive(Clone)]
+pub struct Decal {
+    /// What it is stuck to, so it moves with it in a replay.
+    pub member: Member,
+    /// Each corner as `[x, y, z, u, v]`, `u` across and `v` down the picture.
+    pub tris: Vec<[[f32; 5]; 3]>,
+    pub image: std::sync::Arc<crate::raster::Raster>,
+    /// 255 is solid.
+    pub alpha: u8,
 }
 
 /// How the enclosure is drawn.
@@ -62,6 +83,8 @@ pub struct Scene {
     pub cavity: Option<[f64; 6]>,
     /// Which triangles belong to each separately moving thing. Whatever is in no range belongs to the board.
     pub members: Vec<(Member, std::ops::Range<usize>)>,
+    /// Stickers, drawn over the surfaces they are stuck to.
+    pub decals: Vec<Decal>,
 }
 
 type Rgb = [u8; 3];
@@ -106,7 +129,7 @@ const NM: f64 = 1e-6;
 
 impl Scene {
     fn tri(&mut self, a: V3, b: V3, c: V3, color: Rgb, id: u32, lit: bool) {
-        self.tris.push(Tri { p: [a, b, c], color, id, lit, alpha: 255 });
+        self.tris.push(Tri { p: [a, b, c], color, id, lit, alpha: 255, finish: Finish::default() });
     }
 
     /// Flat convex polygon at height `z`. Points are nanometres.
@@ -539,16 +562,24 @@ fn build(board: &Board, opts: &SceneOptions, models: &ModelStore, only: Option<P
     // The enclosure: pieces, spacers and the screws that hold it together.
     if let (true, Some(asm)) = (real && opts.case != CaseView::Hidden, &assembly) {
         for (pi, piece) in asm.pieces.iter().enumerate() {
-            let (rgb, mut alpha) = piece.fab.appearance();
+            let look = piece.fab.look();
+            let (rgb, mut alpha) = (look.rgb, look.alpha);
             if opts.case == CaseView::Ghost {
                 alpha = alpha.min(56);
             }
+            let finish = Finish { shine: look.shine, metal: look.metal };
             let dz = piece.explode * opts.explode;
             let id = Pick::Piece(pi).encode();
             let start = s.tris.len();
             for tri in piece.mesh() {
                 let p = tri.map(|v| [v[0], v[1], v[2] + dz]);
-                s.tris.push(Tri { p, color: rgb, id, lit: true, alpha });
+                s.tris.push(Tri { p, color: rgb, id, lit: true, alpha, finish });
+            }
+            for sticker in &piece.stickers {
+                let Some(image) = crate::raster::sticker(&sticker.svg, sticker.size) else { continue };
+                let tris = sticker.tris.iter().map(|t| t.map(|v| [v[0], v[1], v[2] + dz, v[3], v[4]])).collect();
+                // A sticker on a see-through case is as faint as the case.
+                s.decals.push(Decal { member: Member::Piece(pi), tris, image, alpha: if opts.case == CaseView::Ghost { 56 } else { 255 } });
             }
             s.members.push((Member::Piece(pi), start..s.tris.len()));
         }
@@ -636,7 +667,16 @@ fn build(board: &Board, opts: &SceneOptions, models: &ModelStore, only: Option<P
 /// A copy of a scene with every point moved by `place`, which is told what the point belongs
 /// to. This is how a simulation is replayed: the scene is built once and re-posed each frame.
 pub fn posed(base: &Scene, place: &dyn Fn(Member, V3) -> V3) -> Scene {
-    let mut out = Scene { tris: base.tris.clone(), cavity: base.cavity, members: base.members.clone() };
+    let mut out = Scene { tris: base.tris.clone(), cavity: base.cavity, members: base.members.clone(), decals: base.decals.clone() };
+    for d in &mut out.decals {
+        let m = d.member;
+        for t in &mut d.tris {
+            for v in t.iter_mut() {
+                let [x, y, z] = place(m, [v[0], v[1], v[2]]);
+                (v[0], v[1], v[2]) = (x, y, z);
+            }
+        }
+    }
     let mut owner = vec![Member::Board; base.tris.len()];
     for (m, range) in &base.members {
         owner[range.clone()].fill(*m);
@@ -652,6 +692,6 @@ pub fn slab_under(scene: &mut Scene, centre: V3, half: f32, color: [u8; 3]) {
     let [x, y, z] = centre;
     let v = [[x - half, y - half, z], [x + half, y - half, z], [x + half, y + half, z], [x - half, y + half, z]];
     let id = Pick::None.encode();
-    scene.tris.push(Tri { p: [v[0], v[1], v[2]], color, id, lit: false, alpha: 255 });
-    scene.tris.push(Tri { p: [v[0], v[2], v[3]], color, id, lit: false, alpha: 255 });
+    scene.tris.push(Tri { p: [v[0], v[1], v[2]], color, id, lit: false, alpha: 255, finish: Finish::default() });
+    scene.tris.push(Tri { p: [v[0], v[2], v[3]], color, id, lit: false, alpha: 255, finish: Finish::default() });
 }

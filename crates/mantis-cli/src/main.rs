@@ -306,7 +306,8 @@ fn main() -> Result<()> {
                     AgentEvent::ToolStart { name, .. } => println!("\n  > {name}"),
                     AgentEvent::ToolDone { name, ok, summary, .. } => println!("  {} {name} {summary}", if ok { "ok" } else { "FAILED" }),
                     AgentEvent::Error(e) => println!("error: {e}"),
-                    AgentEvent::BoardChanged | AgentEvent::Done => {}
+                    AgentEvent::Compacting => println!("  (summarizing the conversation)"),
+                    AgentEvent::Compacted { .. } | AgentEvent::Steered(_) | AgentEvent::BoardChanged | AgentEvent::Done => {}
                 }),
             );
             session.lock().unwrap().save()?;

@@ -254,7 +254,7 @@ impl Workspace {
     }
 
     /// Run `f` as one undoable edit, then save.
-    fn change(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Board) -> anyhow::Result<()>) {
+    pub(super) fn change(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Board) -> anyhow::Result<()>) {
         if self.busy() {
             return;
         }

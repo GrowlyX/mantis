@@ -335,6 +335,10 @@ pub struct Board {
     /// running it against this board, so they follow the board when it changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cad: Option<CadProgram>,
+    /// Materials and colours chosen in the app for mechanical parts, by part name. They win
+    /// over what the part was drawn with, and leave its shape alone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub finishes: BTreeMap<String, crate::mech::Finish>,
     pub waivers: Vec<Waiver>,
     pub log: Vec<LogEntry>,
 }
@@ -394,6 +398,7 @@ impl Board {
             wires: vec![],
             enclosure: None,
             cad: None,
+            finishes: BTreeMap::new(),
             waivers: vec![],
             log: vec![],
         }
