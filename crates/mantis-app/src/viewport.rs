@@ -4,7 +4,7 @@ use gpui::{Bounds, Corners, Pixels, RenderImage, Window, point, px, size};
 use mantis_agent::Session;
 use mantis_core::geom::to_mm;
 use mantis_render::gpu::GpuRenderer;
-use mantis_render::{Camera, CaseView, Frame, Pick, RenderOptions, Scene, SceneOptions, ViewMode, build_scene, build_wires, render};
+use mantis_render::{Camera, CaseView, Frame, Pick, RenderOptions, Scene, SceneOptions, ViewMode, build_object, build_scene, build_wires, render};
 use smallvec::SmallVec;
 use std::sync::{Arc, Mutex};
 
@@ -22,6 +22,7 @@ struct Key {
     models: usize,
     case: CaseView,
     exploded: bool,
+    dragging: Pick,
 }
 
 /// Everything the view remembers between frames.
@@ -33,6 +34,8 @@ pub struct Viewport {
     pub camera: Option<Camera>,
     pub selected: Pick,
     pub hovered: Pick,
+    /// The object being dragged. It is drawn in the overlay so the scene stays put.
+    pub dragging: Pick,
     /// Where the view sits in the window, in logical pixels.
     pub bounds: Bounds<Pixels>,
     pub scale: f32,
@@ -44,7 +47,7 @@ pub struct Viewport {
     fetching: Arc<std::sync::atomic::AtomicBool>,
     scene: Option<(u64, SceneOptions, usize, Scene)>,
     /// Loose wires, kept apart from the scene so dragging one redoes only this.
-    wires: Option<(u64, u64, Scene)>,
+    wires: Option<(u64, u64, Pick, Scene)>,
     /// The Metal renderer. `None` falls back to the CPU rasteriser.
     gpu: Option<GpuRenderer>,
     frame: Option<Frame>,
@@ -62,6 +65,7 @@ impl Viewport {
             camera: None,
             selected: Pick::None,
             hovered: Pick::None,
+            dragging: Pick::None,
             bounds: Bounds::default(),
             scale: 2.0,
             key: None,
@@ -151,12 +155,12 @@ impl Viewport {
                 });
             }
         }
-        let key = Key { version: s.version, wires: s.wire_version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage, models: self.models.len(), case: self.case, exploded: self.exploded };
+        let key = Key { version: s.version, wires: s.wire_version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage, models: self.models.len(), case: self.case, exploded: self.exploded, dragging: self.dragging };
         if self.key == Some(key) {
             return;
         }
         // The scene is rebuilt and uploaded only when the board or the view of it changes.
-        let opts = SceneOptions { mode: self.mode, case: self.case, explode: if self.exploded { 16.0 } else { 0.0 }, wires: false };
+        let opts = SceneOptions { mode: self.mode, case: self.case, explode: if self.exploded { 16.0 } else { 0.0 }, wires: false, hide: self.dragging };
         if self.scene.as_ref().is_none_or(|(v, o, n, _)| *v != s.version || *o != opts || *n != self.models.len()) {
             let scene = build_scene(&s.board, &opts, &self.models);
             if let Some(gpu) = self.gpu.as_mut() {
@@ -167,13 +171,17 @@ impl Viewport {
         }
         let started = std::time::Instant::now();
         // Wires are re-solved whenever one moves; that is all a drag has to redo.
-        if self.wires.as_ref().is_none_or(|(v, wv, _)| *v != s.version || *wv != s.wire_version) {
+        if self.wires.as_ref().is_none_or(|(v, wv, d, _)| *v != s.version || *wv != s.wire_version || *d != self.dragging) {
             let cavity = self.scene.as_ref().and_then(|x| x.3.cavity);
-            let wires = if self.mode == ViewMode::Realistic { build_wires(&s.board, cavity) } else { Scene::default() };
+            let mut wires = if self.mode == ViewMode::Realistic { build_wires(&s.board, cavity) } else { Scene::default() };
+            // Whatever is being dragged is drawn here too, at its current position.
+            if self.dragging != Pick::None {
+                wires.tris.extend(build_object(&s.board, &opts, &self.models, self.dragging).tris);
+            }
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.set_overlay(&wires);
             }
-            self.wires = Some((s.version, s.wire_version, wires));
+            self.wires = Some((s.version, s.wire_version, self.dragging, wires));
         }
         drop(s);
         let ropts = RenderOptions { background: stage, ssaa: if scale >= 1.5 { 1 } else { 2 }, selected: self.selected, hovered: self.hovered, accent };
@@ -181,7 +189,7 @@ impl Viewport {
             Some(gpu) => gpu.render(&camera, w, h, &ropts),
             None => {
                 // No Metal device: draw on the CPU, wires included.
-                let (scene, wires) = (&self.scene.as_ref().unwrap().3, &self.wires.as_ref().unwrap().2);
+                let (scene, wires) = (&self.scene.as_ref().unwrap().3, &self.wires.as_ref().unwrap().3);
                 let mut all = Scene::default();
                 all.tris.extend(scene.tris.iter().chain(&wires.tris).map(|t| mantis_render::Tri { p: t.p, color: t.color, id: t.id, lit: t.lit, alpha: t.alpha }));
                 render(&all, &camera, w, h, &ropts)

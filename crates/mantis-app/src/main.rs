@@ -10,7 +10,7 @@ use gpui::{App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, Wi
 use mantis_agent::Session;
 use mantis_core::{Board, Library, blocks, route};
 use std::path::PathBuf;
-use workspace::{Quit, Undo, Workspace};
+use workspace::{DeleteSelection, Deselect, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, Quit, RotateSelection, Undo, Workspace};
 
 /// Open the board named on the command line, or the reference design.
 fn open_session() -> anyhow::Result<Session> {
@@ -44,6 +44,18 @@ fn main() {
     Application::new().run(move |cx: &mut App| {
         text_input::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-z", Undo, Some("Workspace")), KeyBinding::new("cmd-q", Quit, None)]);
+        // These apply while the board view has the keyboard, not while typing in the chat.
+        let stage = Some("Stage");
+        cx.bind_keys([
+            KeyBinding::new("backspace", DeleteSelection, stage),
+            KeyBinding::new("delete", DeleteSelection, stage),
+            KeyBinding::new("r", RotateSelection, stage),
+            KeyBinding::new("escape", Deselect, stage),
+            KeyBinding::new("left", NudgeLeft, stage),
+            KeyBinding::new("right", NudgeRight, stage),
+            KeyBinding::new("up", NudgeUp, stage),
+            KeyBinding::new("down", NudgeDown, stage),
+        ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
         let options = WindowOptions {

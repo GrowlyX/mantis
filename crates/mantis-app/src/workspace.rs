@@ -20,7 +20,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-actions!(mantis, [Undo, Quit]);
+mod edit;
+
+actions!(mantis, [Undo, Quit, DeleteSelection, RotateSelection, Deselect, NudgeLeft, NudgeRight, NudgeUp, NudgeDown]);
 
 fn mantis_core_dist(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
@@ -67,6 +69,8 @@ struct Drag {
     pan: bool,
     /// Set while a wire is being pulled.
     wire: Option<WireDrag>,
+    /// Set while a part, item or hole is being moved.
+    grab: Option<edit::Grab>,
 }
 
 pub struct Workspace {
@@ -85,6 +89,9 @@ pub struct Workspace {
     chat_scroll: ScrollHandle,
     theme: Theme,
     focus: FocusHandle,
+    /// Takes the keyboard while the pointer is working in the board view.
+    stage_focus: FocusHandle,
+    menu: Option<edit::Menu>,
     _subs: Vec<Subscription>,
 }
 
@@ -167,6 +174,8 @@ impl Workspace {
             chat_scroll: ScrollHandle::new(),
             theme,
             focus: cx.focus_handle(),
+            stage_focus: cx.focus_handle(),
+            menu: None,
             _subs: subs,
         };
         ws.sync_input(cx);
@@ -219,6 +228,25 @@ impl Workspace {
                     }
                 }
                 Some(("tab", "parts")) => self.tab = Tab::Parts,
+                // Open the right-click menu for a component, as if it had been clicked.
+                Some(("menu", refdes)) => {
+                    let found = self.session.lock().ok().and_then(|s| s.board.comp_index(refdes));
+                    if let Some(i) = found {
+                        self.view.borrow_mut().selected = Pick::Component(i);
+                        self.menu = Some(edit::Menu { pos: gpui::point(px(760.), px(240.)), target: Pick::Component(i) });
+                    }
+                }
+                // Move a component by hand, through the same code a drag ends with.
+                Some(("drag", spec)) => {
+                    let mut it = spec.split(':');
+                    if let (Some(refdes), Some(x), Some(y)) = (it.next(), it.next().and_then(|v| v.parse::<f64>().ok()), it.next().and_then(|v| v.parse::<f64>().ok())) {
+                        let found = self.session.lock().ok().and_then(|s| s.board.comp_index(refdes));
+                        if let Some(i) = found {
+                            self.view.borrow_mut().selected = Pick::Component(i);
+                            self.scripted_move(Pick::Component(i), [x, y], cx);
+                        }
+                    }
+                }
                 Some(("mode", "copper")) => self.view.borrow_mut().set_mode(ViewMode::Layout),
                 Some(("theme", "light")) => self.theme = Theme::for_appearance(gpui::WindowAppearance::Light),
                 Some(("theme", "dark")) => self.theme = Theme::for_appearance(gpui::WindowAppearance::Dark),
@@ -282,7 +310,8 @@ impl Workspace {
             Pick::Component(i) => {
                 let c = b.components.get(i)?;
                 let p = b.part_of(c)?;
-                Some((format!("{} · {}", c.refdes, p.value), format!("{} · {}", p.mpn, p.package), c.why.clone()))
+                let side = if c.side == Layer::Bottom { " · bottom" } else { "" };
+                Some((format!("{} · {}", c.refdes, p.value), format!("{} · {} · x {:.2} y {:.2} · {}°{side}", p.mpn, p.package, to_mm(c.pos.x), to_mm(c.pos.y), c.rot), c.why.clone()))
             }
             Pick::Pad { comp, pad } => {
                 let (c, p) = b.pad(comp, pad)?;
@@ -520,10 +549,18 @@ impl Workspace {
 
     // Pointer ----------------------------------------------------------------------
 
-    fn stage_down(&mut self, ev: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn stage_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.stage_focus);
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
         let flat = self.view.borrow().mode == ViewMode::Layout;
-        let wire = if ev.button == MouseButton::Left && !flat { self.grab_wire(ev.position) } else { None };
-        self.drag = Some(Drag { last: ev.position, moved: false, pan: flat || ev.modifiers.shift || ev.button != MouseButton::Left, wire });
+        let left = ev.button == MouseButton::Left;
+        // Dragging what is already selected moves it; anything else moves the camera.
+        let under = Self::subject(self.view.borrow().pick_at(ev.position));
+        let grab = if left && !ev.modifiers.shift { self.begin_grab(ev.position, under) } else { None };
+        let wire = if left && !flat && grab.is_none() { self.grab_wire(ev.position) } else { None };
+        self.drag = Some(Drag { last: ev.position, moved: false, pan: flat || ev.modifiers.shift || !left, wire, grab });
     }
 
     /// If the pointer is on a wire, take hold of it: reuse the waypoint under
@@ -566,6 +603,20 @@ impl Workspace {
     }
 
     fn stage_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.as_ref().is_some_and(|d| d.grab.is_some()) {
+            let mut d = self.drag.take().unwrap();
+            let mut g = d.grab.take().unwrap();
+            if ev.pressed_button.is_none() {
+                // The button was released outside the view.
+                self.end_grab(g, cx);
+                return;
+            }
+            d.moved |= self.move_grab(&mut g, ev.position, ev.modifiers.alt, cx);
+            d.last = ev.position;
+            d.grab = Some(g);
+            self.drag = Some(d);
+            return;
+        }
         let mut view = self.view.borrow_mut();
         if let Some(d) = &mut self.drag {
             if ev.pressed_button.is_none() {
@@ -618,7 +669,20 @@ impl Workspace {
     }
 
     fn stage_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let d = self.drag.take();
+        let mut d = self.drag.take();
+        if let Some(g) = d.as_mut().and_then(|d| d.grab.take()) {
+            self.end_grab(g, cx);
+        }
+        // A right-click that did not turn into a pan opens the menu for what is under it.
+        if ev.button == MouseButton::Right && d.as_ref().is_some_and(|d| !d.moved) {
+            let target = Self::subject(self.view.borrow().pick_at(ev.position));
+            if target != Pick::None {
+                self.view.borrow_mut().selected = target;
+            }
+            self.menu = Some(edit::Menu { pos: ev.position, target });
+            cx.notify();
+            return;
+        }
         if let Some(w) = d.as_ref().and_then(|d| d.wire) {
             // Recompute the checks now that the wire has stopped moving.
             if let Ok(mut s) = self.session.lock() {
@@ -904,6 +968,24 @@ impl Workspace {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::stage_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::stage_up))
             .on_scroll_wheel(cx.listener(Self::stage_scroll))
+            .track_focus(&self.stage_focus)
+            .key_context("Stage")
+            .on_action(cx.listener(|this, _: &DeleteSelection, _, cx| {
+                let target = Self::subject(this.view.borrow().selected);
+                this.delete(target, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RotateSelection, _, cx| {
+                let target = Self::subject(this.view.borrow().selected);
+                this.rotate(target, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Deselect, _, cx| {
+                this.menu = None;
+                this.select(Pick::None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NudgeLeft, _, cx| this.nudge(-0.25, 0.0, cx)))
+            .on_action(cx.listener(|this, _: &NudgeRight, _, cx| this.nudge(0.25, 0.0, cx)))
+            .on_action(cx.listener(|this, _: &NudgeUp, _, cx| this.nudge(0.0, 0.25, cx)))
+            .on_action(cx.listener(|this, _: &NudgeDown, _, cx| this.nudge(0.0, -0.25, cx)))
             .child(
                 canvas(
                     move |bounds, window, _| view.borrow_mut().prepare(bounds, window.scale_factor(), &session, stage, accent),
@@ -940,6 +1022,7 @@ impl Workspace {
                     .child(self.button("route", "Route", t.neutral).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.route(cx))))
                     .child(self.button("export", "Export", t.green).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export(cx)))),
             )
+            .children(self.render_menu(cx))
             .when_some(selection, |d, (label, detail, why)| {
                 d.child(
                     div()

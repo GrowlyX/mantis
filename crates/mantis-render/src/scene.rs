@@ -43,11 +43,13 @@ pub struct SceneOptions {
     /// Draw loose wires as part of the scene. Turn off to draw them
     /// separately with [`build_wires`], which is much cheaper to redo.
     pub wires: bool,
+    /// Leave this object out, because it is being drawn separately while it is dragged.
+    pub hide: Pick,
 }
 
 impl Default for SceneOptions {
     fn default() -> Self {
-        SceneOptions { mode: ViewMode::Realistic, case: CaseView::Closed, explode: 0.0, wires: true }
+        SceneOptions { mode: ViewMode::Realistic, case: CaseView::Closed, explode: 0.0, wires: true, hide: Pick::None }
     }
 }
 
@@ -387,6 +389,23 @@ fn cross(s: &mut Scene, x: f32, y: f32, half: f32, z: f32, color: Rgb, id: u32) 
 }
 
 pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> Scene {
+    build(board, opts, models, None)
+}
+
+/// Just one object: a component with its pads, an off-board item, or a
+/// mounting hole. Drawn on its own while it is dragged, so each frame of the
+/// drag redoes this and not the whole scene.
+pub fn build_object(board: &Board, opts: &SceneOptions, models: &ModelStore, object: Pick) -> Scene {
+    build(board, opts, models, Some(object))
+}
+
+fn build(board: &Board, opts: &SceneOptions, models: &ModelStore, only: Option<Pick>) -> Scene {
+    // `base` is everything that is not a movable object: board, copper, case.
+    let base = only.is_none();
+    let shown = |p: Pick| match only {
+        Some(o) => o == p,
+        None => opts.hide != p,
+    };
     let mode = opts.mode;
     let pal = palette(board, mode);
     let real = mode == ViewMode::Realistic;
@@ -396,8 +415,10 @@ pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> S
 
     // Substrate.
     let outline = board.outline.shape().outline(12);
-    s.poly(&outline, 0.0, pal.mask, board_id, real);
-    if real {
+    if base {
+        s.poly(&outline, 0.0, pal.mask, board_id, real);
+    }
+    if real && base {
         s.poly(&outline, -t, pal.mask, board_id, true);
         s.walls(&outline, -t, 0.0, pal.edge, board_id);
     }
@@ -415,6 +436,13 @@ pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> S
             Owner::Pad { comp, pad } => (pal.pad, 0.024, Pick::Pad { comp, pad }.encode()),
             Owner::Mount(_) => continue,
         };
+        let visible = match c.owner {
+            Owner::Pad { comp, .. } => shown(Pick::Component(comp)),
+            _ => base,
+        };
+        if !visible {
+            continue;
+        }
         s.shape(&c.shape, z_of(c.layer, lift), color, id);
     }
     for h in board.holes() {
@@ -426,13 +454,21 @@ pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> S
                 Owner::Mount(i) => Pick::Mount(i).encode(),
                 _ => board_id,
             };
+            let visible = match h.owner {
+                Owner::Mount(i) => shown(Pick::Mount(i)),
+                Owner::Pad { comp, .. } => shown(Pick::Component(comp)),
+                _ => base,
+            };
+            if !visible {
+                continue;
+            }
             s.shape(&h.shape, z_of(layer, 0.036), pal.hole, id);
         }
     }
 
     // Silkscreen.
     for layer in [Layer::Top, Layer::Bottom] {
-        if layer == Layer::Bottom && !real {
+        if (layer == Layer::Bottom && !real) || !base {
             continue;
         }
         for l in board.silk(layer) {
@@ -442,6 +478,9 @@ pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> S
 
     for (ci, c) in board.components.iter().enumerate() {
         let (Some(part), Some(fp)) = (board.part_of(c), board.footprint_of(c)) else { continue };
+        if !shown(Pick::Component(ci)) {
+            continue;
+        }
         if real {
             if !c.dnp {
                 body(&mut s, board, ci, c, part, fp, models);
@@ -455,9 +494,13 @@ pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> S
         }
     }
     // Screws in mounting holes. An enclosure brings its own, drawn with it below.
-    let assembly = mantis_core::mech::build(board);
+    let assembly = if base { mantis_core::mech::build(board) } else { None };
+    let has_case = board.enclosure.is_some();
     for (mi, m) in board.mount_holes.iter().enumerate() {
         let Some(spec) = m.spec() else { continue };
+        if !shown(Pick::Mount(mi)) {
+            continue;
+        }
         let id = Pick::Mount(mi).encode();
         let f = |v: i64| (v as f64 * NM) as f32;
         let (x, y) = (f(m.pos.x), f(m.pos.y));
@@ -472,7 +515,7 @@ pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> S
             }
             continue;
         }
-        if m.head == ScrewHead::None || assembly.is_some() {
+        if m.head == ScrewHead::None || has_case {
             continue;
         }
         let (seat, sign) = if m.side == Layer::Top { (0.0, 1.0) } else { (-t, -1.0) };
@@ -510,12 +553,15 @@ pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> S
     }
     // Loose wires, each a tube along its settled path.
     s.cavity = assembly.as_ref().and_then(|a| a.cavity);
-    if real && opts.wires {
+    if real && opts.wires && base {
         let wires = build_wires(board, s.cavity);
         s.tris.extend(wires.tris);
     }
     // Off-board items: display modules, batteries and the like.
     for (mi, m) in board.mechanicals.iter().enumerate() {
+        if !shown(Pick::Mechanical(mi)) {
+            continue;
+        }
         let id = Pick::Mechanical(mi).encode();
         let r = m.rect();
         let (x0, y0, x1, y1) = ((r.min.x as f64 * NM) as f32, (r.min.y as f64 * NM) as f32, (r.max.x as f64 * NM) as f32, (r.max.y as f64 * NM) as f32);

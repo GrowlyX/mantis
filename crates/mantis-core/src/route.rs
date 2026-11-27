@@ -127,6 +127,48 @@ pub fn autoroute(board: &mut Board) -> RouteReport {
     }
 }
 
+/// Re-route only the named nets, leaving every other track where it is. Used
+/// after a part is moved by hand, so the rest of the layout is not disturbed.
+pub fn route_nets(board: &mut Board, nets: &[String]) -> RouteReport {
+    board.tracks.retain(|t| !nets.contains(&t.net));
+    board.vias.retain(|v| !nets.contains(&v.net));
+    let order: Vec<String> = net_order(board).into_iter().filter(|n| nets.contains(n)).collect();
+    let (tracks, vias, failed) = route_all(board, &order);
+    let length: f64 = tracks.iter().map(|t| t.a.dist(t.b)).sum();
+    let report = RouteReport { nets_routed: order.len() - failed.len(), nets_failed: failed, tracks: tracks.len(), vias: vias.len(), length_mm: length / 1e6, passes: 1 };
+    board.tracks.extend(tracks);
+    board.vias.extend(vias);
+    report
+}
+
+/// The nets that need routing again after component `ci` changed: its own,
+/// plus any whose copper now comes too close to its pads.
+pub fn nets_disturbed_by(board: &Board, ci: usize) -> Vec<String> {
+    let Some(c) = board.components.get(ci) else { return vec![] };
+    let mut nets: Vec<String> = c.pins.values().cloned().collect();
+    if let Some(fp) = board.footprint_of(c) {
+        let xf = c.xf();
+        let limit = board.rules.clearance as f64;
+        for pad in fp.pads.iter().filter(|p| p.has_copper()) {
+            let shape = pad.shape(&xf);
+            let own = c.pins.get(&pad.name);
+            for t in board.tracks.iter().filter(|t| Some(&t.net) != own) {
+                if (pad.kind == PadKind::Tht || t.layer == c.side) && shape.dist(&t.shape()) < limit {
+                    nets.push(t.net.clone());
+                }
+            }
+            for v in board.vias.iter().filter(|v| Some(&v.net) != own) {
+                if shape.dist(&Shape::circle(v.pos, v.dia / 2)) < limit {
+                    nets.push(v.net.clone());
+                }
+            }
+        }
+    }
+    nets.sort();
+    nets.dedup();
+    nets
+}
+
 /// Short signal nets first, then supply rails, ground last (it has the most freedom).
 fn net_order(board: &Board) -> Vec<String> {
     let mut nets: Vec<(u8, i64, String)> = Vec::new();

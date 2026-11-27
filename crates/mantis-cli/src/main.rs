@@ -154,7 +154,7 @@ fn main() -> Result<()> {
             mantis_fab::models::load_for_board(&b, &mut models, true);
             let case = if args.iter().any(|a| a == "--ghost") { CaseView::Ghost } else if args.iter().any(|a| a == "--no-case") { CaseView::Hidden } else { CaseView::Closed };
             let explode = if args.iter().any(|a| a == "--explode") { 14.0 } else { 0.0 };
-            let scene = build_scene(&b, &SceneOptions { mode, case, explode, wires: true }, &models);
+            let scene = build_scene(&b, &SceneOptions { mode, case, explode, wires: true, ..Default::default() }, &models);
             let mut cam = Camera::fit(to_mm(b.outline.w) as f32, to_mm(b.outline.h) as f32, w as f32 / h as f32, flat);
             if let Some(i) = args.iter().position(|a| a == "--yaw") {
                 cam.yaw = args[i + 1].parse()?;

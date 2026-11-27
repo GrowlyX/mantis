@@ -732,6 +732,27 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_part_reroutes_only_what_it_disturbed() {
+        use crate::route::{nets_disturbed_by, route_nets};
+        let mut b = demo_board(&Library::builtin()).unwrap();
+        autoroute(&mut b);
+        // The LED's series resistor, moved a few millimetres as a user would drag it.
+        let ci = b.components.iter().position(|c| c.why.starts_with("LED current limit")).unwrap();
+        let untouched: Vec<_> = b.tracks.iter().filter(|t| t.net == "USB_DP" || t.net == "EN").cloned().collect();
+        b.components[ci].pos = b.components[ci].pos.add(Pt::mm(1.5, 3.0));
+        let nets = nets_disturbed_by(&b, ci);
+        assert!(nets.contains(&"IO10".to_string()), "{nets:?}");
+        assert!(!nets.contains(&"USB_DP".to_string()), "{nets:?}");
+        let report = route_nets(&mut b, &nets);
+        assert!(report.nets_failed.is_empty(), "{:?}", report.nets_failed);
+        // Nets the move did not touch keep exactly the tracks they had.
+        let after: Vec<_> = b.tracks.iter().filter(|t| t.net == "USB_DP" || t.net == "EN").cloned().collect();
+        assert_eq!(untouched, after);
+        let errors: Vec<_> = run(&b).diagnostics.into_iter().filter(|d| d.severity == Severity::Error).map(|d| d.message).collect();
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    #[test]
     fn demo_board_routes_clean() {
         let mut b = demo_board(&Library::builtin()).unwrap();
         let rep = autoroute(&mut b);
