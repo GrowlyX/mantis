@@ -13,7 +13,7 @@
 use crate::board::{Board, Layer as Side, MechKind, ScrewHead, screw_spec};
 use crate::check::Severity;
 use crate::geom::{Nm, Pt, to_mm};
-use geo::{Area, BooleanOps, Coord, LineString, MultiPolygon, Polygon, TriangulateEarcut};
+use geo::{Area, BooleanOps, Coord, LineString, MapCoords, MultiPolygon, Polygon, TriangulateEarcut};
 use serde::{Deserialize, Serialize};
 
 pub type Region = MultiPolygon<f64>;
@@ -26,6 +26,35 @@ pub enum Process {
     LaserCut,
     /// Milled from solid.
     Cnc,
+}
+
+impl ButtonCap {
+    /// A round cap sized from the button's body, with the usual printed fits.
+    pub fn sized_for(board: &Board, refdes: &str) -> Option<ButtonCap> {
+        let c = board.comp(refdes)?;
+        let body = c.xf().rect(&board.footprint_of(c)?.body);
+        let side = to_mm((body.max.x - body.min.x).min(body.max.y - body.min.y));
+        let d = (((side * 0.7 + 1.5) * 2.0).round() / 2.0).clamp(4.0, 14.0);
+        Some(ButtonCap {
+            refdes: refdes.to_string(),
+            round: true,
+            size: [crate::geom::mm(d); 2],
+            corner: crate::geom::mm(1.0),
+            proud: crate::geom::mm(1.0),
+            flange: crate::geom::mm(1.0),
+            clearance: crate::geom::mm(0.25),
+            chamfer: crate::geom::mm(0.4),
+            socket: None,
+            seat: None,
+            fab: None,
+            why: String::new(),
+        })
+    }
+
+    /// The cap's narrowest width, millimetres.
+    fn narrowest(&self) -> f64 {
+        if self.round { to_mm(self.size[0]) } else { to_mm(self.size[0].min(self.size[1])) }
+    }
 }
 
 impl Process {
@@ -132,6 +161,91 @@ pub struct WallOpening {
     pub margin: Nm,
 }
 
+/// A cap over a push button: it rests on the actuator, comes up through its own
+/// hole in the lid, and a flange under the lid stops it falling out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ButtonCap {
+    pub refdes: String,
+    pub round: bool,
+    /// Diameter when round, else width and length.
+    pub size: [Nm; 2],
+    /// Corner radius of a rectangular cap.
+    pub corner: Nm,
+    /// How far the top stands above the lid.
+    pub proud: Nm,
+    /// How far the retaining flange reaches past the cap all round.
+    pub flange: Nm,
+    /// Gap between the cap and its hole, all round.
+    pub clearance: Nm,
+    /// Bevel on the top edge.
+    pub chamfer: Nm,
+    /// A socket underneath that fits over the actuator: its diameter and depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<[Nm; 2]>,
+    /// Height of the actuator's top above the board, when it is not the part's height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fab: Option<Fabrication>,
+    pub why: String,
+}
+
+/// The height a custom part's dimensions are measured up from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Datum {
+    BoardTop,
+    BoardBottom,
+    LidTop,
+    LidUnderside,
+    /// The inside face of the tray floor or bottom plate.
+    Floor,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Profile {
+    Circle { d: Nm },
+    Rect { w: Nm, l: Nm, r: Nm },
+    Polygon { pts: Vec<Pt> },
+}
+
+/// One prism of a custom part: a profile carried through a height range, added or cut away.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Solid {
+    pub cut: bool,
+    pub profile: Profile,
+    /// Centre of the profile, measured from the part's anchor.
+    pub at: Pt,
+    pub rot: i32,
+    /// Bottom and top, measured up from the part's datum.
+    pub z: [Nm; 2],
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartOf {
+    /// A separate piece with its own files.
+    New,
+    /// Material added to or cut from the lid or top plate.
+    Top,
+    /// Material added to or cut from the tray or bottom plate.
+    Bottom,
+}
+
+/// A part drawn by hand, as a stack of prisms: a knob, a light pipe, a battery
+/// clip, a rib in the tray, a vent in the lid.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CasePart {
+    pub name: String,
+    pub part_of: PartOf,
+    /// A component, off-board item or mounting hole to measure from; the board origin when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    pub datum: Datum,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fab: Option<Fabrication>,
+    pub solids: Vec<Solid>,
+    pub why: String,
+}
+
 /// The enclosure as declared. Everything else is derived from it and the board.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EnclosureSpec {
@@ -156,6 +270,10 @@ pub struct EnclosureSpec {
     pub openings: Vec<WallOpening>,
     #[serde(default)]
     pub lid_holes: Vec<LidHole>,
+    #[serde(default)]
+    pub caps: Vec<ButtonCap>,
+    #[serde(default)]
+    pub parts: Vec<CasePart>,
     pub why: String,
 }
 
@@ -166,9 +284,21 @@ pub struct Slab {
     pub region: Region,
 }
 
+/// Where a piece comes from, so it can be edited or removed at its source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Generated with the case: tray, lid, plates, spacers.
+    Case,
+    /// The cap on this button.
+    Cap(String),
+    /// The custom part of this name.
+    Part(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct Piece {
     pub name: String,
+    pub source: Source,
     pub fab: Fabrication,
     pub slabs: Vec<Slab>,
     /// Which way it moves in an exploded view: -1 down, +1 up.
@@ -261,6 +391,95 @@ pub fn rounded_rect(x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> Region {
 
 fn empty() -> Region {
     MultiPolygon(vec![])
+}
+
+fn turn(p: [f64; 2], deg: i32) -> [f64; 2] {
+    let (s, c) = (deg as f64).to_radians().sin_cos();
+    [p[0] * c - p[1] * s, p[0] * s + p[1] * c]
+}
+
+/// A profile as a region: turned, moved to `centre`, and grown by `grow` all round (shrunk when negative).
+fn outline(profile: &Profile, centre: [f64; 2], rot: i32, grow: f64) -> Region {
+    let local = match profile {
+        Profile::Circle { d } => {
+            let r = to_mm(*d) / 2.0 + grow;
+            if r <= 0.01 {
+                return empty();
+            }
+            return circle(centre[0], centre[1], r);
+        }
+        Profile::Rect { w, l, r } => {
+            let (hw, hl) = (to_mm(*w) / 2.0 + grow, to_mm(*l) / 2.0 + grow);
+            if hw <= 0.01 || hl <= 0.01 {
+                return empty();
+            }
+            rounded_rect(-hw, -hl, hw, hl, to_mm(*r) + grow)
+        }
+        Profile::Polygon { pts } => {
+            if pts.len() < 3 {
+                return empty();
+            }
+            poly(pts.iter().map(|p| [to_mm(p.x), to_mm(p.y)]).collect())
+        }
+    };
+    local.map_coords(|c| {
+        let p = turn([c.x, c.y], rot);
+        Coord { x: p[0] + centre[0], y: p[1] + centre[1] }
+    })
+}
+
+/// The heights a custom part can be measured from, once the case is sized.
+#[derive(Copy, Clone, Default)]
+struct Levels {
+    board_bottom: f64,
+    lid_under: f64,
+    lid_top: f64,
+    floor: f64,
+    /// The outside face of the floor.
+    base: f64,
+}
+
+impl Levels {
+    fn of(&self, d: Datum) -> f64 {
+        match d {
+            Datum::BoardTop => 0.0,
+            Datum::BoardBottom => self.board_bottom,
+            Datum::LidTop => self.lid_top,
+            Datum::LidUnderside => self.lid_under,
+            Datum::Floor => self.floor,
+        }
+    }
+}
+
+/// Free play between a cap's flange and the lid, so the cap never preloads the switch.
+const CAP_PLAY: f64 = 0.15;
+/// Thinnest retaining flange worth making.
+const CAP_FLANGE_MIN: f64 = 0.6;
+
+fn part_features(part: &CasePart, origin: ([f64; 2], i32), lv: &Levels) -> Vec<Feature> {
+    let (base, (c, rot)) = (lv.of(part.datum), origin);
+    part.solids
+        .iter()
+        .filter(|s| s.z[1] > s.z[0])
+        .map(|s| {
+            let o = turn([to_mm(s.at.x), to_mm(s.at.y)], rot);
+            Feature { add: !s.cut, z0: base + to_mm(s.z[0]), z1: base + to_mm(s.z[1]), region: outline(&s.profile, [c[0] + o[0], c[1] + o[1]], rot + s.rot, 0.0) }
+        })
+        .collect()
+}
+
+/// Volume two slab stacks share, ignoring faces that merely touch.
+fn shared_volume(a: &[Slab], b: &[Slab]) -> f64 {
+    let mut v = 0.0;
+    for x in a {
+        for y in b {
+            let dz = x.z1.min(y.z1) - x.z0.max(y.z0) - 0.02;
+            if dz > 0.0 {
+                v += x.region.intersection(&y.region).unsigned_area() * dz;
+            }
+        }
+    }
+    v
 }
 
 /// One solid feature of a piece: material added or removed over a height range.
@@ -409,6 +628,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
         rect: [f64; 4],
         height: f64,
         top: bool,
+        rot: i32,
     }
     let bodies: Vec<Body> = board
         .components
@@ -416,23 +636,80 @@ pub fn build(board: &Board) -> Option<Assembly> {
         .filter_map(|c| {
             let (part, fp) = (board.part_of(c)?, board.footprint_of(c)?);
             let b = c.xf().rect(&fp.body);
-            Some(Body { refdes: c.refdes.clone(), prefix: part.prefix.clone(), rect: [mm(b.min.x), mm(b.min.y), mm(b.max.x), mm(b.max.y)], height: mm(part.body.size[2]), top: c.side == Side::Top })
+            Some(Body { refdes: c.refdes.clone(), prefix: part.prefix.clone(), rect: [mm(b.min.x), mm(b.min.y), mm(b.max.x), mm(b.max.y)], height: mm(part.body.size[2]), top: c.side == Side::Top, rot: c.rot })
         })
         .collect();
     let display = board.mechanicals.iter().find(|m| m.kind == MechKind::Display && m.side == Side::Top);
 
-    // Lid holes: stated ones first, then one for every button tall enough to reach the lid.
-    let mut holes: Vec<(String, [f64; 2], [f64; 2], bool)> = Vec::new();
+    // Where a fitted part can be measured from: a component, an off-board item or a mounting hole.
+    let anchor = |name: &str| -> Option<([f64; 2], i32)> {
+        if let Some(b) = bodies.iter().find(|b| b.refdes == name) {
+            return Some(([(b.rect[0] + b.rect[2]) / 2.0, (b.rect[1] + b.rect[3]) / 2.0], b.rot));
+        }
+        if let Some(m) = board.mechanicals.iter().find(|m| m.name == name) {
+            let rc = m.rect();
+            return Some(([mm(rc.min.x + rc.max.x) / 2.0, mm(rc.min.y + rc.max.y) / 2.0], m.rot));
+        }
+        board.mount_holes.iter().find(|m| m.name == name).map(|m| ([mm(m.pos.x), mm(m.pos.y)], 0))
+    };
+    let origin_of = |part: &CasePart| match &part.anchor {
+        Some(a) => anchor(a),
+        None => Some(([0.0, 0.0], 0)),
+    };
+    for part in &spec.parts {
+        if origin_of(part).is_none() {
+            problem(Severity::Error, "case-part", &part.name, format!("{} is measured from {}, which is not on the board", part.name, part.anchor.as_deref().unwrap_or("nothing")));
+        }
+    }
+    // Material the custom parts add to, or cut from, the lid and the tray.
+    let custom = |of: PartOf, lv: &Levels| -> Vec<Feature> { spec.parts.iter().filter(|p| p.part_of == of).filter_map(|p| Some(part_features(p, origin_of(p)?, lv))).flatten().collect() };
+
+    // Lid holes: stated ones first, then one under each cap, then one for every button tall enough to reach the lid.
+    let mut holes: Vec<(String, Region)> = Vec::new();
     for hole in &spec.lid_holes {
+        if hole.refdes.as_ref().is_some_and(|r| spec.caps.iter().any(|c| &c.refdes == r)) {
+            // The cap on this button cuts its own hole.
+            continue;
+        }
         let centre = match (&hole.refdes, hole.pos) {
             (Some(r), _) => bodies.iter().find(|b| &b.refdes == r).map(|b| [(b.rect[0] + b.rect[2]) / 2.0, (b.rect[1] + b.rect[3]) / 2.0]),
             (None, Some(p)) => Some([mm(p.x), mm(p.y)]),
             _ => None,
         };
         match centre {
-            Some(c) => holes.push((hole.refdes.clone().unwrap_or_default(), c, [mm(hole.size[0]), mm(hole.size[1])], hole.round)),
+            Some(c) => {
+                let (sx, sy) = (mm(hole.size[0]), mm(hole.size[1]));
+                holes.push((hole.refdes.clone().unwrap_or_default(), if hole.round { circle(c[0], c[1], sx / 2.0) } else { rect(c[0] - sx / 2.0, c[1] - sy / 2.0, c[0] + sx / 2.0, c[1] + sy / 2.0) }));
+            }
             None => problem(Severity::Error, "lid-hole", hole.refdes.as_deref().unwrap_or("lid"), format!("A lid hole names {}, which is not on the board", hole.refdes.as_deref().unwrap_or("nothing"))),
         }
+    }
+
+    struct CapPlan<'a> {
+        cap: &'a ButtonCap,
+        centre: [f64; 2],
+        rot: i32,
+        /// Top of the actuator, and the underside of the cap (lower when it has a socket).
+        seat: f64,
+        bottom: f64,
+        profile: Profile,
+    }
+    let mut caps: Vec<CapPlan> = Vec::new();
+    for cap in &spec.caps {
+        let Some(b) = bodies.iter().find(|b| b.refdes == cap.refdes) else {
+            problem(Severity::Error, "cap", &cap.refdes, format!("A button cap names {}, which is not on the board", cap.refdes));
+            continue;
+        };
+        if !b.top {
+            problem(Severity::Error, "cap", &cap.refdes, format!("{} is on the underside of the board. A cap comes up through the lid, so its button must be on top.", cap.refdes));
+            continue;
+        }
+        let seat = cap.seat.map(mm).unwrap_or(b.height);
+        let depth = cap.socket.map_or(0.0, |s| mm(s[1])).clamp(0.0, (seat - 0.2).max(0.0));
+        let profile = if cap.round { Profile::Circle { d: cap.size[0] } } else { Profile::Rect { w: cap.size[0], l: cap.size[1], r: cap.corner } };
+        let centre = [(b.rect[0] + b.rect[2]) / 2.0, (b.rect[1] + b.rect[3]) / 2.0];
+        holes.push((cap.refdes.clone(), outline(&profile, centre, b.rot, mm(cap.clearance))));
+        caps.push(CapPlan { cap, centre, rot: b.rot, seat, bottom: seat - depth, profile });
     }
 
     // Height of the cavity above the board.
@@ -447,11 +724,23 @@ pub fn build(board: &Board) -> Option<Assembly> {
             ceiling = face + 0.2;
         }
     }
+    // A cap needs room between the button and the lid for the flange that keeps it in.
+    for c in &caps {
+        let need = c.bottom + CAP_FLANGE_MIN + CAP_PLAY;
+        if need > ceiling + 1e-6 {
+            asm.notes.push(format!(
+                "Lid raised from {ceiling:.1} to {need:.1} mm above the board so the cap on {} has room for its retaining flange{}. A cap with a socket over the actuator sits lower.",
+                c.cap.refdes,
+                if display.is_some() { ", which leaves the display below the lid" } else { "" }
+            ));
+            ceiling = need;
+        }
+    }
     let reaching: Vec<&Body> = bodies.iter().filter(|b| b.top && b.prefix == "SW" && b.height > ceiling - 2.5 && !holes.iter().any(|h| h.0 == b.refdes)).collect();
     for b in reaching {
         let d = ((b.rect[2] - b.rect[0]).min(b.rect[3] - b.rect[1]) * 0.6 + 1.0).max(3.0);
-        holes.push((b.refdes.clone(), [(b.rect[0] + b.rect[2]) / 2.0, (b.rect[1] + b.rect[3]) / 2.0], [d, d], true));
-        asm.notes.push(format!("{} gets a {:.1} mm hole in the lid, sized from its body; set it explicitly if its cap is a different size", b.refdes, d));
+        holes.push((b.refdes.clone(), circle((b.rect[0] + b.rect[2]) / 2.0, (b.rect[1] + b.rect[3]) / 2.0, d / 2.0)));
+        asm.notes.push(format!("{} gets a bare {:.1} mm hole in the lid, sized from its body. Give it a button cap for a proper pressable cover.", b.refdes, d));
     }
     for b in bodies.iter().filter(|b| b.top && b.height > ceiling + 0.01 && !holes.iter().any(|h| h.0 == b.refdes)) {
         problem(Severity::Error, "case-height", &b.refdes, format!("{} is {:.1} mm tall but the lid sits {:.1} mm above the board", b.refdes, b.height, ceiling));
@@ -491,13 +780,12 @@ pub fn build(board: &Board) -> Option<Assembly> {
             lid_cuts.push(rounded_rect(x0, y0, x1, y1, 1.0));
         }
     }
-    for (_, c, size, round) in &holes {
-        lid_cuts.push(if *round { circle(c[0], c[1], size[0] / 2.0) } else { rect(c[0] - size[0] / 2.0, c[1] - size[1] / 2.0, c[0] + size[0] / 2.0, c[1] + size[1] / 2.0) });
-    }
+    lid_cuts.extend(holes.iter().map(|h| h.1.clone()));
 
     let display_rect_mm = display.map(|d| { let rc = d.rect(); [mm(rc.min.x), mm(rc.min.y), mm(rc.max.x), mm(rc.max.y)] });
     let mut opened_refs: Vec<String> = Vec::new();
     let mut lid_height = ceiling;
+    let levels: Levels;
     let screw_name = |len: f64, head: ScrewHead| format!("{thread_name} x {len:.0} mm {} screw", head_name(head));
 
     match spec.style {
@@ -517,6 +805,8 @@ pub fn build(board: &Board) -> Option<Assembly> {
                 }
             }
             let (floor_top, floor_bot) = (-t - standoff, -t - standoff - floor);
+            let lv = Levels { board_bottom: -t, lid_under: ceiling, lid_top, floor: floor_top, base: floor_bot };
+            levels = lv;
 
             // Tray: floor, walls, a boss under each mounting hole.
             let mut tray = vec![
@@ -563,7 +853,8 @@ pub fn build(board: &Board) -> Option<Assembly> {
                 let (z0, z1) = if b.top { (-0.3, (b.height + margin).min(ceiling)) } else { ((-t - b.height - margin).max(floor_top), -t + 0.3) };
                 tray.push(Feature { add: false, z0, z1, region: cut });
             }
-            asm.pieces.push(Piece { name: "Tray".into(), fab: spec.bottom.clone(), slabs: slabs(&tray), explode: -1.0 });
+            tray.extend(custom(PartOf::Bottom, &lv));
+            asm.pieces.push(Piece { name: "Tray".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: slabs(&tray), explode: -1.0 });
 
             // Lid: a plate, with a post down to the board at each mounting hole when the process can make one.
             let integral_posts = spec.top.process != Process::LaserCut && ceiling > 0.8;
@@ -595,7 +886,8 @@ pub fn build(board: &Board) -> Option<Assembly> {
             } else if spec.lid_head == ScrewHead::Countersunk {
                 problem(Severity::Warning, "case-countersink", "Lid", format!("The lid is too thin or the process cannot cut a countersink for {thread_name}; the heads will stand proud. Use a thicker lid or a pan head."));
             }
-            asm.pieces.push(Piece { name: "Lid".into(), fab: spec.top.clone(), slabs: slabs(&top), explode: 1.0 });
+            top.extend(custom(PartOf::Top, &lv));
+            asm.pieces.push(Piece { name: "Lid".into(), source: Source::Case, fab: spec.top.clone(), slabs: slabs(&top), explode: 1.0 });
 
             // One screw per hole clamps lid, board and tray together.
             match length {
@@ -618,7 +910,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
                     }
                     asm.hardware.push(Hardware { item: format!("{thread_name} clearance spacer, {ceiling:.1} mm, unthreaded"), qty: posts.len() });
                 } else {
-                    asm.pieces.push(Piece { name: "Lid spacers".into(), fab: spec.bottom.clone(), slabs: vec![Slab { z0: 0.0, z1: ceiling, region: ring }], explode: 0.5 });
+                    asm.pieces.push(Piece { name: "Lid spacers".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: vec![Slab { z0: 0.0, z1: ceiling, region: ring }], explode: 0.5 });
                     asm.notes.push(format!("The flat lid rests on {} spacers, {ceiling:.1} mm tall, made with the tray", posts.len()));
                 }
             }
@@ -651,8 +943,12 @@ pub fn build(board: &Board) -> Option<Assembly> {
             for cut in &lid_cuts {
                 top.push(Feature { add: false, z0: ceiling, z1: ceiling + lid, region: cut.clone() });
             }
-            asm.pieces.push(Piece { name: "Bottom plate".into(), fab: spec.bottom.clone(), slabs: slabs(&bottom), explode: -1.0 });
-            asm.pieces.push(Piece { name: "Top plate".into(), fab: spec.top.clone(), slabs: slabs(&top), explode: 1.0 });
+            let lv = Levels { board_bottom: -t, lid_under: ceiling, lid_top: ceiling + lid, floor: -t - standoff, base: -t - standoff - floor };
+            levels = lv;
+            bottom.extend(custom(PartOf::Bottom, &lv));
+            top.extend(custom(PartOf::Top, &lv));
+            asm.pieces.push(Piece { name: "Bottom plate".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: slabs(&bottom), explode: -1.0 });
+            asm.pieces.push(Piece { name: "Top plate".into(), source: Source::Case, fab: spec.top.clone(), slabs: slabs(&top), explode: 1.0 });
             let head = if spec.lid_head == ScrewHead::Countersunk { ScrewHead::Pan } else { spec.lid_head };
             if spec.lid_head == ScrewHead::Countersunk {
                 asm.notes.push("Flat sheet cannot take a countersink, so the plates use pan head screws".into());
@@ -679,9 +975,124 @@ pub fn build(board: &Board) -> Option<Assembly> {
         }
     }
 
-    // Rules of each fabrication process.
     let mut problem = |severity, check: &'static str, subject: &str, message: String| asm.problems.push(Problem { severity, check, subject: subject.to_string(), message });
-    for (piece, thickness, is_wall) in asm.pieces.iter().flat_map(|p| {
+    let lv = levels;
+    let case_pieces = asm.pieces.len();
+
+    // Button caps: a body from the actuator up through the lid, a flange under the lid, a bevelled top.
+    let printed = |fab: &Fabrication| if fab.process == Process::LaserCut { Fabrication { process: Process::Print3d, material: "PETG".into(), color: "black".into() } } else { fab.clone() };
+    for c in &caps {
+        let cap = c.cap;
+        let name = format!("Cap {}", cap.refdes);
+        let fab = cap.fab.clone().unwrap_or_else(|| printed(&spec.top));
+        let top_z = lv.lid_top + mm(cap.proud);
+        let flange_top = lv.lid_under - CAP_PLAY;
+        let flange_t = (flange_top - c.bottom).min(1.0);
+        let least = cap.narrowest();
+        if least < 2.0 || top_z <= flange_top + 0.2 {
+            problem(Severity::Error, "cap", &cap.refdes, format!("{name} is too small to make: it needs to be at least 2 mm across and reach above the underside of the lid"));
+            continue;
+        }
+        let bevel = mm(cap.chamfer).clamp(0.0, (least / 4.0).min((top_z - flange_top) / 2.0));
+        let mut f = vec![Feature { add: true, z0: c.bottom, z1: top_z - bevel, region: outline(&c.profile, c.centre, c.rot, 0.0) }];
+        if bevel > 0.05 {
+            const STEPS: usize = 4;
+            for k in 0..STEPS {
+                let (a, b) = (k as f64 / STEPS as f64, (k + 1) as f64 / STEPS as f64);
+                f.push(Feature { add: true, z0: top_z - bevel * (1.0 - a), z1: top_z - bevel * (1.0 - b), region: outline(&c.profile, c.centre, c.rot, -bevel * b) });
+            }
+        }
+        if flange_t >= CAP_FLANGE_MIN - 1e-6 && cap.flange > 0 {
+            f.push(Feature { add: true, z0: flange_top - flange_t, z1: flange_top, region: outline(&c.profile, c.centre, c.rot, mm(cap.flange)) });
+        } else {
+            problem(Severity::Warning, "cap", &cap.refdes, format!("{name} has no retaining flange, so it will fall out when the case is turned over"));
+        }
+        if let Some(s) = cap.socket.filter(|_| c.seat > c.bottom + 0.05) {
+            let bore = mm(s[0]) + 0.1 + fab.process.hole_allowance();
+            f.push(Feature { add: false, z0: c.bottom, z1: c.seat, region: circle(c.centre[0], c.centre[1], bore / 2.0) });
+            if (least - bore) / 2.0 < 0.8 {
+                problem(Severity::Warning, "cap", &cap.refdes, format!("{name}: only {:.1} mm of wall is left around its {bore:.1} mm socket. Make the cap wider or the socket narrower.", (least - bore) / 2.0));
+            }
+        }
+        if mm(cap.clearance) < 0.1 {
+            problem(Severity::Warning, "cap", &cap.refdes, format!("{name}: {:.2} mm of clearance in its hole is too tight to slide; 0.2 to 0.3 mm suits a printed cap", mm(cap.clearance)));
+        }
+        let proud = mm(cap.proud);
+        let stands = if proud > 0.005 {
+            format!("stands {proud:.1} mm above the lid")
+        } else if proud < -0.005 {
+            format!("sits {:.1} mm below the lid's surface", -proud)
+        } else {
+            "sits flush with the lid".to_string()
+        };
+        asm.notes.push(format!("{name} rests on the actuator {:.1} mm above the board, {stands} and is kept in by a {flange_t:.1} mm flange under the lid with {CAP_PLAY} mm of play", c.seat));
+        asm.pieces.push(Piece { name, source: Source::Cap(cap.refdes.clone()), fab, slabs: slabs(&f), explode: 0.5 });
+    }
+    if !caps.is_empty() {
+        asm.notes.push("Print caps top face down, so the face that is pressed comes off the bed smooth".into());
+    }
+
+    // Custom parts that stand on their own.
+    for part in spec.parts.iter().filter(|p| p.part_of == PartOf::New) {
+        let Some(origin) = origin_of(part) else { continue };
+        let stack = slabs(&part_features(part, origin, &lv));
+        if stack.is_empty() {
+            problem(Severity::Error, "case-part", &part.name, format!("{} has no material: every solid is cut away or has no height", part.name));
+            continue;
+        }
+        let (z0, z1) = (stack.iter().map(|s| s.z0).fold(f64::MAX, f64::min), stack.iter().map(|s| s.z1).fold(f64::MIN, f64::max));
+        let explode = if z0 >= lv.lid_top - 0.01 {
+            1.5
+        } else if z1 <= lv.base + 0.01 {
+            -1.5
+        } else if (z0 + z1) / 2.0 >= -t / 2.0 {
+            0.5
+        } else {
+            -0.5
+        };
+        let fab = part.fab.clone().unwrap_or_else(|| printed(if explode > 0.0 { &spec.top } else { &spec.bottom }));
+        asm.pieces.push(Piece { name: part.name.clone(), source: Source::Part(part.name.clone()), fab, slabs: stack, explode });
+    }
+
+    // Fitted parts must not occupy the same space as the case, each other, or what is on the board.
+    let mut solids: Vec<(String, Slab)> = bodies
+        .iter()
+        .map(|b| (b.refdes.clone(), Slab { z0: if b.top { 0.0 } else { -t - b.height }, z1: if b.top { b.height } else { -t }, region: rect(b.rect[0], b.rect[1], b.rect[2], b.rect[3]) }))
+        .collect();
+    for m in &board.mechanicals {
+        let rc = m.rect();
+        let (lo, hi) = (mm(m.gap), mm(m.gap + m.size[2]));
+        let (z0, z1) = if m.side == Side::Top { (lo, hi) } else { (-t - hi, -t - lo) };
+        solids.push((m.name.clone(), Slab { z0, z1, region: rect(mm(rc.min.x), mm(rc.min.y), mm(rc.max.x), mm(rc.max.y)) }));
+    }
+    for i in case_pieces..asm.pieces.len() {
+        let piece = &asm.pieces[i];
+        let own = match &piece.source {
+            Source::Cap(r) => Some(r.clone()),
+            Source::Part(n) => spec.parts.iter().find(|p| &p.name == n).and_then(|p| p.anchor.clone()),
+            Source::Case => None,
+        };
+        let bb = piece.bounds();
+        let apart = |o: [f64; 6]| o[0] >= bb[3] || o[3] <= bb[0] || o[1] >= bb[4] || o[4] <= bb[1] || o[2] >= bb[5] || o[5] <= bb[2];
+        for (j, other) in asm.pieces.iter().enumerate() {
+            if j == i || (j >= case_pieces && j < i) || apart(other.bounds()) {
+                continue;
+            }
+            let v = shared_volume(&piece.slabs, &other.slabs);
+            if v > 0.05 {
+                problem(Severity::Warning, "case-fit", &piece.name, format!("{} runs into {}: they share {v:.1} mm³. Resize it, move it, or cut {} to clear it.", piece.name, other.name, other.name));
+            }
+        }
+        for (name, solid) in solids.iter().filter(|s| own.as_deref() != Some(s.0.as_str())) {
+            let v = shared_volume(&piece.slabs, std::slice::from_ref(solid));
+            if v > 0.05 {
+                problem(Severity::Warning, "case-fit", &piece.name, format!("{} runs into {name}: they share {v:.1} mm³. Resize or move it.", piece.name));
+            }
+        }
+    }
+
+    // Rules of each fabrication process.
+    for (piece, thickness, is_wall) in asm.pieces.iter().filter(|p| p.source == Source::Case).flat_map(|p| {
         let plate = if p.explode < 0.0 { floor } else { lid };
         [(p, plate, false), (p, wall, true)]
     }) {
@@ -698,7 +1109,9 @@ pub fn build(board: &Board) -> Option<Assembly> {
     for piece in &asm.pieces {
         match piece.fab.process {
             Process::LaserCut => {
-                if !piece.is_flat() {
+                if !piece.is_flat() && piece.source != Source::Case {
+                    problem(Severity::Error, "case-process", &piece.name, format!("{} changes shape through its height, so it cannot be cut from flat sheet. Print or mill it.", piece.name));
+                } else if !piece.is_flat() {
                     problem(Severity::Error, "case-process", &piece.name, format!("{} has walls or bosses, which cannot be cut from flat sheet. Print or mill it, or use the sandwich style.", piece.name));
                 } else {
                     let th = piece.slabs[0].z1 - piece.slabs[0].z0;
@@ -708,7 +1121,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
                 }
             }
             Process::Cnc => {
-                if !piece.is_flat() && r + gap < 1.5 {
+                if piece.source == Source::Case && !piece.is_flat() && r + gap < 1.5 {
                     problem(Severity::Warning, "case-corner", &piece.name, format!("{}: inside corners of {:.1} mm radius need a cutter smaller than 3 mm; a radius of 1.5 mm or more is cheaper to mill", piece.name, r + gap));
                 }
             }
@@ -721,7 +1134,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
             let at_wall = opened_refs.iter().any(|r| r == &b.refdes);
             let under_display = display_rect_mm.is_some_and(|d| b.rect[0] < d[2] && b.rect[2] > d[0] && b.rect[1] < d[3] && b.rect[3] > d[1]);
             if !at_wall && !under_display {
-                problem(Severity::Warning, "case-access", &b.refdes, format!("{} is {:.1} mm tall and the lid is {:.1} mm above the board, with no hole over it: it cannot be pressed. Add a lid hole with a cap or plunger, or use a taller button.", b.refdes, b.height, lid_height));
+                problem(Severity::Warning, "case-access", &b.refdes, format!("{} is {:.1} mm tall and the lid is {:.1} mm above the board, with no hole over it: it cannot be pressed. Give it a button cap, or use a taller button.", b.refdes, b.height, lid_height));
             }
         }
     }
@@ -763,6 +1176,8 @@ mod tests {
             auto_openings: true,
             openings: vec![],
             lid_holes: vec![],
+            caps: vec![],
+            parts: vec![],
             why: String::new(),
         }
     }
@@ -850,6 +1265,101 @@ mod tests {
         assert!(a.pieces.iter().all(Piece::is_flat));
         assert_eq!(a.spacers.len(), 8);
         assert_eq!(a.fasteners.len(), 8);
+    }
+
+    fn cap(refdes: &str) -> ButtonCap {
+        ButtonCap { refdes: refdes.into(), round: true, size: [mm(5.0); 2], corner: 0, proud: mm(1.0), flange: mm(1.0), clearance: mm(0.25), chamfer: mm(0.4), socket: None, seat: None, fab: None, why: String::new() }
+    }
+
+    fn closed_volume(piece: &Piece) -> f64 {
+        piece
+            .mesh()
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]);
+                (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_button_cap_fits_its_switch_and_cannot_fall_out() {
+        let mut b = board();
+        let sw = b.components.iter().find(|c| c.refdes.starts_with("SW")).unwrap().refdes.clone();
+        let mut s = spec(CaseStyle::Shell, Process::Print3d);
+        s.caps.push(cap(&sw));
+        b.enclosure = Some(s);
+        let a = build(&b).unwrap();
+        let piece = a.pieces.iter().find(|p| p.source == Source::Cap(sw.clone())).expect("a cap piece");
+        let lid = a.pieces.iter().find(|p| p.name == "Lid").unwrap();
+        let (cb, lb) = (piece.bounds(), lid.bounds());
+        let part = b.part_of(b.comp(&sw).unwrap()).unwrap();
+        // It rests on the switch and stands 1 mm above the lid.
+        assert!((cb[2] - to_mm(part.body.size[2])).abs() < 1e-6, "{cb:?}");
+        assert!((cb[5] - lb[5] - 1.0).abs() < 1e-6, "{cb:?} {lb:?}");
+        // The flange is wider than the hole (5 mm cap, 0.25 clearance) and sits under the lid.
+        let flange = piece.slabs.iter().max_by(|x, y| x.region.unsigned_area().total_cmp(&y.region.unsigned_area())).unwrap();
+        assert!((cb[3] - cb[0] - 7.0).abs() < 0.01, "{cb:?}");
+        assert!(flange.z1 < lid.slabs.iter().map(|s| s.z0).fold(f64::MIN, f64::max) + 1e-6);
+        // It moves freely: nothing shares its space.
+        let fit: Vec<_> = a.problems.iter().filter(|p| p.check == "case-fit" || p.check == "cap").map(|p| &p.message).collect();
+        assert!(fit.is_empty(), "{fit:?}");
+        // The hole in the lid is the cap plus clearance, not the bare hole a tall button would get.
+        let hole = circle((cb[0] + cb[3]) / 2.0, (cb[1] + cb[4]) / 2.0, 2.74);
+        let top = lid.slabs.iter().max_by(|x, y| x.z1.total_cmp(&y.z1)).unwrap();
+        assert!(top.region.intersection(&hole).unsigned_area() < 1e-6);
+        assert!(top.region.intersection(&circle((cb[0] + cb[3]) / 2.0, (cb[1] + cb[4]) / 2.0, 2.8)).unsigned_area() > 0.1);
+        let (vol, want) = (closed_volume(piece), piece.volume_mm3());
+        assert!((vol - want).abs() / want < 0.01, "mesh {vol:.2} vs solid {want:.2}");
+    }
+
+    #[test]
+    fn the_lid_rises_when_a_cap_has_no_room_and_a_socket_avoids_it() {
+        let mut b = board();
+        let sw = b.components.iter().find(|c| c.refdes.starts_with("SW")).unwrap().refdes.clone();
+        let mut s = spec(CaseStyle::Shell, Process::Print3d);
+        let tall = cap(&sw);
+        s.caps.push(ButtonCap { seat: Some(mm(9.0)), ..tall.clone() });
+        b.enclosure = Some(s.clone());
+        let a = build(&b).unwrap();
+        assert!(a.notes.iter().any(|n| n.starts_with("Lid raised")), "{:?}", a.notes);
+        let lid_under = a.pieces.iter().find(|p| p.name == "Lid").unwrap().slabs.iter().map(|s| s.z0).fold(f64::MIN, f64::max);
+        assert!(lid_under >= 9.0 + CAP_FLANGE_MIN + CAP_PLAY - 1e-6, "{lid_under}");
+        s.caps[0] = ButtonCap { seat: Some(mm(9.0)), socket: Some([mm(3.0), mm(8.0)]), size: [mm(6.0); 2], ..tall };
+        b.enclosure = Some(s);
+        let a = build(&b).unwrap();
+        assert!(!a.notes.iter().any(|n| n.starts_with("Lid raised")), "{:?}", a.notes);
+    }
+
+    #[test]
+    fn custom_parts_join_the_case_or_stand_alone() {
+        let mut b = board();
+        let mut s = spec(CaseStyle::Shell, Process::Print3d);
+        b.enclosure = Some(s.clone());
+        let plain = build(&b).unwrap();
+        let lid_volume = plain.pieces[1].volume_mm3();
+        // A vent slot through the lid.
+        let slot = Solid { cut: true, profile: Profile::Rect { w: mm(8.0), l: mm(1.5), r: mm(0.7) }, at: Pt::mm(17.0, 40.0), rot: 0, z: [mm(-3.0), mm(0.0)] };
+        s.parts.push(CasePart { name: "Vent".into(), part_of: PartOf::Top, anchor: None, datum: Datum::LidTop, fab: None, solids: vec![slot], why: String::new() });
+        // A foot stuck under the tray, and a block that wrongly sits inside the lid.
+        let disc = |z: [f64; 2]| Solid { cut: false, profile: Profile::Circle { d: mm(6.0) }, at: Pt::mm(17.0, 25.0), rot: 0, z: [mm(z[0]), mm(z[1])] };
+        s.parts.push(CasePart { name: "Foot".into(), part_of: PartOf::New, anchor: None, datum: Datum::Floor, fab: None, solids: vec![disc([-4.0, -2.0])], why: String::new() });
+        s.parts.push(CasePart { name: "Plug".into(), part_of: PartOf::New, anchor: None, datum: Datum::LidTop, fab: None, solids: vec![disc([-2.0, 1.0])], why: String::new() });
+        s.parts.push(CasePart { name: "Lost".into(), part_of: PartOf::New, anchor: Some("U99".into()), datum: Datum::LidTop, fab: None, solids: vec![disc([0.0, 1.0])], why: String::new() });
+        b.enclosure = Some(s);
+        let a = build(&b).unwrap();
+        assert_eq!(a.pieces.len(), 4);
+        assert!(a.pieces[1].volume_mm3() < lid_volume - 30.0);
+        let foot = a.pieces.iter().find(|p| p.name == "Foot").unwrap();
+        assert!((foot.bounds()[5] - a.pieces[0].bounds()[2]).abs() < 1e-6, "the foot touches the underside of the tray");
+        assert!(foot.explode < -1.0);
+        let fit: Vec<&str> = a.problems.iter().filter(|p| p.check == "case-fit").map(|p| p.subject.as_str()).collect();
+        assert_eq!(fit, vec!["Plug"], "{:?}", a.problems);
+        assert!(a.problems.iter().any(|p| p.check == "case-part" && p.subject == "Lost"));
+        for p in &a.pieces {
+            let (vol, want) = (closed_volume(p), p.volume_mm3());
+            assert!((vol - want).abs() / want < 0.01, "{}: mesh {vol:.1} vs solid {want:.1}", p.name);
+        }
     }
 
     #[test]

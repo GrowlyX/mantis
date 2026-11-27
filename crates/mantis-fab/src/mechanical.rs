@@ -141,7 +141,7 @@ mod tests {
             window_inset: mm(1.5),
             auto_openings: true,
             openings: vec![],
-            lid_holes: vec![],
+            lid_holes: vec![], caps: vec![], parts: vec![],
             why: String::new(),
         });
         let asm = mech::build(&b).unwrap();
@@ -155,5 +155,16 @@ mod tests {
         assert_eq!(text.matches("POLYLINE").count(), 5);
         assert!(text.ends_with("EOF\n"));
         assert!(dxf(&asm.pieces[0]).is_none());
+
+        // A button cap is a piece like any other: it gets its own file and a line on the sheet.
+        let sw = b.components.iter().find(|c| c.refdes.starts_with("SW")).unwrap().refdes.clone();
+        let cap = mech::ButtonCap::sized_for(&b, &sw).unwrap();
+        b.enclosure.as_mut().unwrap().caps.push(cap);
+        let dir = std::env::temp_dir().join(format!("mantis-caps-{}", std::process::id()));
+        let (files, sheet) = export(&b, &dir).unwrap().unwrap();
+        let stl_file = files.iter().find(|f| f.file_name().unwrap().to_string_lossy().contains("Cap")).expect("a file for the cap");
+        assert!(std::fs::metadata(stl_file).unwrap().len() > 84);
+        assert!(sheet.contains(&format!("Cap {sw}")) && sheet.contains("3D print"), "{sheet}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

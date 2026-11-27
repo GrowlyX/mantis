@@ -8,7 +8,7 @@ Mantis is a native Mac app built entirely in Rust on [GPUI](https://www.gpui.rs)
 
 | Crate | What it does |
 | --- | --- |
-| `mantis-core` | Board IR in integer nanometres, KiCad and EasyEDA footprint importers, part library, circuit blocks, auto-placer, two-layer autorouter, enclosures derived from the board, wire physics, verification tiers |
+| `mantis-core` | Board IR in integer nanometres, KiCad and EasyEDA footprint importers, part library, circuit blocks, auto-placer, two-layer autorouter, enclosures derived from the board (case, button caps, custom parts drawn as stacked prisms), wire physics, verification tiers |
 | `mantis-fab` | Gerber X2, Excellon, PCBWay BOM and centroid files, order sheet, live LCSC price and stock, any-part import |
 | `mantis-render` | 3D renderer with per-pixel picking: Metal on macOS, with a CPU rasteriser as fallback and reference; runs headless |
 | `mantis-agent` | Claude Opus 5.5 design agent through `aisdk`, with typed board tools |

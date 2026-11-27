@@ -33,6 +33,7 @@ pub(super) enum Command {
     Reroute,
     Release,
     Refit,
+    Cap,
     Delete,
     Fit,
     RouteAll,
@@ -204,8 +205,60 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A push button on top of the board, under an enclosure, that has no cap yet.
+    fn wants_cap(b: &Board, target: Pick) -> bool {
+        let Pick::Component(i) = target else { return false };
+        let (Some(c), Some(spec)) = (b.components.get(i), b.enclosure.as_ref()) else { return false };
+        c.side == mantis_core::board::Layer::Top && b.part_of(c).is_some_and(|p| p.prefix == "SW") && !spec.caps.iter().any(|k| k.refdes == c.refdes)
+    }
+
+    /// The cap or custom part a picked enclosure piece stands for; `None` for the case itself.
+    fn fitted(b: &Board, target: Pick) -> Option<mantis_core::mech::Source> {
+        let Pick::Piece(i) = target else { return None };
+        let source = mantis_core::mech::build(b)?.pieces.get(i)?.source.clone();
+        (source != mantis_core::mech::Source::Case).then_some(source)
+    }
+
+    fn add_cap(&mut self, target: Pick, cx: &mut Context<Self>) {
+        self.change(cx, |b| {
+            if !Self::wants_cap(b, target) {
+                return Ok(());
+            }
+            let Pick::Component(i) = target else { return Ok(()) };
+            let refdes = b.components[i].refdes.clone();
+            let mut cap = mantis_core::mech::ButtonCap::sized_for(b, &refdes).ok_or_else(|| anyhow::anyhow!("{refdes} has no footprint to size a cap from"))?;
+            cap.why = "Added by hand".into();
+            b.enclosure.as_mut().unwrap().caps.push(cap);
+            b.record("user", "add_button_cap", serde_json::json!({"buttons": [refdes]}));
+            Ok(())
+        });
+    }
+
     pub(super) fn delete(&mut self, target: Pick, cx: &mut Context<Self>) {
-        if matches!(target, Pick::None | Pick::Board | Pick::Piece(_) | Pick::Pad { .. }) {
+        if matches!(target, Pick::None | Pick::Board | Pick::Pad { .. }) {
+            return;
+        }
+        if let Pick::Piece(_) = target {
+            // Only caps and custom parts can go; the case itself is changed through its settings.
+            let source = self.session.lock().ok().and_then(|s| Self::fitted(&s.board, target));
+            let Some(source) = source else { return };
+            self.view.borrow_mut().selected = Pick::None;
+            self.change(cx, |b| {
+                let Some(spec) = b.enclosure.as_mut() else { return Ok(()) };
+                let name = match &source {
+                    mantis_core::mech::Source::Cap(r) => {
+                        spec.caps.retain(|c| &c.refdes != r);
+                        format!("Cap {r}")
+                    }
+                    mantis_core::mech::Source::Part(n) => {
+                        spec.parts.retain(|p| &p.name != n);
+                        n.clone()
+                    }
+                    mantis_core::mech::Source::Case => return Ok(()),
+                };
+                b.record("user", "delete", serde_json::json!({"object": name}));
+                Ok(())
+            });
             return;
         }
         self.view.borrow_mut().selected = Pick::None;
@@ -297,19 +350,21 @@ impl Workspace {
     }
 
     /// What the menu offers for a target: command, title, one line of what it does, destructive.
-    pub(super) fn menu_items(target: Pick) -> Vec<(Command, &'static str, &'static str, bool)> {
+    pub(super) fn menu_items(&self, target: Pick) -> Vec<(Command, &'static str, &'static str, bool)> {
         let ask = (Command::Ask, "Ask", "Attach it to your next message", false);
         let suggest = (Command::Suggest, "Suggest", "Have Claude review it and propose changes", false);
         let delete = (Command::Delete, "Delete", "Remove it from the board", true);
+        let (wants_cap, fitted) = self.session.lock().map(|s| (Self::wants_cap(&s.board, target), Self::fitted(&s.board, target).is_some())).unwrap_or((false, false));
         match target {
-            Pick::Component(_) => vec![
-                ask,
-                suggest,
-                (Command::Rotate, "Rotate", "Turn it a quarter turn", false),
-                (Command::Flip, "Flip", "Move it to the other face of the board", false),
-                (Command::Reroute, "Reroute", "Route its nets again", false),
-                delete,
-            ],
+            Pick::Component(_) => {
+                let mut items = vec![ask, suggest, (Command::Rotate, "Rotate", "Turn it a quarter turn", false), (Command::Flip, "Flip", "Move it to the other face of the board", false), (Command::Reroute, "Reroute", "Route its nets again", false)];
+                if wants_cap {
+                    items.push((Command::Cap, "Add cap", "Make a cover that presses it through the lid", false));
+                }
+                items.push(delete);
+                items
+            }
+            Pick::Piece(_) if fitted => vec![ask, suggest, (Command::Delete, "Delete", "Remove it from the enclosure", true)],
             Pick::Mechanical(_) => vec![ask, suggest, (Command::Rotate, "Rotate", "Turn it a quarter turn", false), (Command::Flip, "Flip", "Move it to the other face of the board", false), delete],
             Pick::Mount(_) => vec![ask, (Command::Flip, "Flip", "Put the screw head on the other face", false), delete],
             Pick::Wire(_) => vec![
@@ -352,6 +407,7 @@ impl Workspace {
                 }
                 Ok(())
             }),
+            Command::Cap => self.add_cap(target, cx),
             Command::Delete => self.delete(target, cx),
             Command::Fit => self.view.borrow_mut().refit(),
             Command::RouteAll => self.route(cx),
@@ -363,7 +419,7 @@ impl Workspace {
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<Div> {
         let menu = self.menu.as_ref()?;
         let t = self.theme;
-        let items = Self::menu_items(menu.target);
+        let items = self.menu_items(menu.target);
         let bounds = self.view.borrow().bounds;
         let (width, row) = (236.0f32, 46.0f32);
         let height = items.len() as f32 * row + 8.0;

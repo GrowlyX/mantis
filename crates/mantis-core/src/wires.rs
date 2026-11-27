@@ -706,7 +706,7 @@ mod tests {
             b.mount_holes.push(MountHole { name: format!("H{}", i + 1), pos: Pt::mm(*x, *y), thread: "M2.5".into(), head: ScrewHead::None, length: mm(6.0), side: Layer::Top });
         }
         let fab = Fabrication { process: Process::Print3d, material: "PETG".into(), color: "black".into() };
-        b.enclosure = Some(EnclosureSpec { style: CaseStyle::Shell, wall: mm(2.0), floor: mm(2.0), lid: mm(3.0), clearance: mm(0.5), standoff: mm(8.0), headroom: mm(1.0), lid_head: ScrewHead::Pan, bottom: fab.clone(), top: fab, window_inset: mm(1.5), auto_openings: true, openings: vec![], lid_holes: vec![], why: String::new() });
+        b.enclosure = Some(EnclosureSpec { style: CaseStyle::Shell, wall: mm(2.0), floor: mm(2.0), lid: mm(3.0), clearance: mm(0.5), standoff: mm(8.0), headroom: mm(1.0), lid_head: ScrewHead::Pan, bottom: fab.clone(), top: fab, window_inset: mm(1.5), auto_openings: true, openings: vec![], lid_holes: vec![], caps: vec![], parts: vec![], why: String::new() });
         let asm = crate::mech::build(&b).unwrap();
         let cavity = asm.cavity.unwrap();
         // Under the board, from the battery to a point near the far end, with the
