@@ -286,6 +286,13 @@ impl LanguageModelOptions {
         self.messages.iter().map(|m| m.message.clone()).collect()
     }
 
+    /// Mantis patch: add a user message to the conversation, as part of the step now
+    /// starting. A step hook uses it to pass on something said while the model worked.
+    pub fn push_user_message(&mut self, text: impl Into<String>) {
+        let text: String = text.into();
+        self.messages.push(TaggedMessage::new(self.current_step_id, Message::User(text.into())));
+    }
+
     /// Executes a tool call and adds the result to the message history.
     pub(crate) async fn handle_tool_call(
         &mut self,

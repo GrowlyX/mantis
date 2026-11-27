@@ -432,6 +432,106 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Where the conversation was summarized: a rule across the column that unfolds to the summary.
+    fn compacted_turn(&self, turn: usize, summary: &str, open: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let ink = Ink::of(cx);
+        let chevron = tween(("compacted-chevron", turn), if open { 0.5 } else { 0. }, Transition::ms(300, mantis_ui::Ease::STANDARD), window);
+        let rule = || div().flex_1().h(px(1.)).bg(ink.line);
+        let label = div()
+            .id(("compacted", turn))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(7.))
+            .px(px(6.))
+            .py(px(2.))
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(ink.ink3)
+            .cursor_pointer()
+            .hover(|s| s.bg(ink.hover2).text_color(ink.ink2))
+            .on_click(click(cx, move |this, _, _| {
+                if let Some(Turn::Compacted { open, .. }) = this.chat_mut().turns.get_mut(turn) {
+                    *open = !*open;
+                }
+            }))
+            .child("Earlier conversation summarized")
+            .child(turned("caret", 12., ink.ink3, chevron));
+        let text = summary.trim().to_string();
+        let unfolded = reveal(("compacted-summary", turn), open, Transition::ms(400, mantis_ui::Ease::OUT), window, cx, move |_, _| {
+            div().flex().flex_col().w_full().pt(px(8.)).text_size(px(12.5)).line_height(px(20.3)).font_weight(FontWeight::NORMAL).text_color(ink.ink2).child(ChatText::new(text)).into_any_element()
+        });
+        div().flex().flex_col().w_full().child(div().flex().items_center().gap(px(10.)).child(rule()).child(label).child(rule())).child(unfolded).into_any_element()
+    }
+
+    /// The messages written while a turn runs: those handed to it, which the model reads at
+    /// its next step, and those waiting for it to end. Each waiting one can be handed over
+    /// or taken back.
+    fn waiting(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ink = Ink::of(cx);
+        let busy = self.busy();
+        let row = |icon: &'static str, text: &str| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .h(px(30.))
+                .rounded(px(10.))
+                .bg(ink.card)
+                .border_1()
+                .border_color(ink.line)
+                .pl(px(8.))
+                .pr(px(4.))
+                .text_size(px(12.5))
+                .line_height(px(18.75))
+                .child(Icon::new(icon).size(px(13.)).color(ink.ink3))
+                .child(div().flex().flex_col().flex_1().min_w_0().text_color(ink.ink2).child(ChatText::new(text.to_string()).truncate()))
+        };
+        let mut list = div().flex().flex_col().gap(px(4.)).px(px(10.)).pt(px(10.));
+        for text in &self.chat().steering {
+            list = list.child(row("arrow-forward-up", text).child(div().flex_none().pr(px(6.)).text_size(px(11.5)).text_color(ink.ink3).child("at the next step")));
+        }
+        for (i, text) in self.chat().queue.iter().enumerate() {
+            let hand_over = div()
+                .id(("steer", i))
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(22.))
+                .px(px(8.))
+                .rounded_full()
+                .text_size(px(11.5))
+                .text_color(ink.ink2)
+                .cursor_pointer()
+                .hover(|s| s.bg(ink.hover).text_color(ink.ink))
+                .tooltip(mantis_ui::tooltip(if busy { "Give it to the turn that is running" } else { "Send it now" }))
+                .on_click(click(cx, move |this, _, cx| this.steer(i, cx)))
+                .child(if busy { "Steer" } else { "Send" });
+            let take_back = div()
+                .id(("unqueue", i))
+                .flex()
+                .flex_none()
+                .size(px(22.))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .text_color(ink.ink3)
+                .cursor_pointer()
+                .hover(|s| s.bg(ink.hover).text_color(ink.ink))
+                .tooltip(mantis_ui::tooltip("Remove"))
+                .on_click(click(cx, move |this, _, _| {
+                    if i < this.chat().queue.len() {
+                        this.chat_mut().queue.remove(i);
+                    }
+                }))
+                .child(Icon::new("x").size(px(12.)));
+            list = list.child(row("clock", text).child(hand_over).child(take_back));
+        }
+        list.into_any_element()
+    }
+
     /// What stands in the middle of an empty conversation.
     fn empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
         let ink = Ink::of(cx);
@@ -506,6 +606,7 @@ impl Workspace {
                 Turn::Assistant { parts, error } => self.assistant_turn(i, parts, error.as_deref(), Some(i) == newest, window, cx),
                 Turn::Exported { dir, zip, files } => self.exported_turn(i, dir, zip, *files, cx),
                 Turn::Link(url) => self.link_turn(i, url, cx),
+                Turn::Compacted { summary, open } => self.compacted_turn(i, summary, *open, window, cx),
             };
             list = list.item(MessageScrollerItem::new(centred(content)).message_id(format!("turn-{i}")));
         }
@@ -582,7 +683,7 @@ impl Workspace {
             .text_color(gpui::white())
             .when(!typed, |d| d.opacity(0.3))
             .when(typed, |d| d.cursor_pointer().hover(|s| s.opacity(0.9)))
-            .when(self.busy(), |d| d.tooltip(mantis_ui::tooltip("Send now and stop the current answer")))
+            .when(self.busy(), |d| d.tooltip(mantis_ui::tooltip("Add to the queue")))
             .on_click(click(cx, |this, _, cx| {
                 let text = this.input.read(cx).text().to_string();
                 this.submit(text, cx);
@@ -617,6 +718,7 @@ impl Workspace {
             .border_color(mantis_ui::blend(ink.line, ink.ring, focus))
             // What the turn under way is doing, at the top of the box it was asked in.
             .when(self.busy(), |d| d.child(div().flex().px(px(14.)).pt(px(12.)).child(loading(self.chat().activity(), window, cx))))
+            .when(!self.chat().queue.is_empty() || !self.chat().steering.is_empty(), |d| d.child(self.waiting(cx)))
             .when_some(selection, |d, (label, _, _)| {
                 // The selection travels with the next message; pressing its mark lets go of it.
                 d.child(

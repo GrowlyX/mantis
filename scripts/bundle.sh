@@ -6,8 +6,10 @@ OUT="${1:-target}"
 cargo build --release -p mantis-app
 APP="$OUT/Mantis.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/mantis "$APP/Contents/MacOS/mantis"
+# The icon is made from the brand kit's tile by scripts/make-icon.sh.
+cp assets/Mantis.icns "$APP/Contents/Resources/Mantis.icns"
 VERSION=$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"name":"mantis-app","version":"\([^"]*\)".*/\1/p')
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -18,6 +20,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Mantis</string>
   <key>CFBundleIdentifier</key><string>com.growlyx.mantis</string>
   <key>CFBundleExecutable</key><string>mantis</string>
+  <key>CFBundleIconFile</key><string>Mantis</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION:-0.1.0}</string>
   <key>CFBundleVersion</key><string>${VERSION:-0.1.0}</string>

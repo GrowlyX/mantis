@@ -23,7 +23,8 @@ Mantis is a native Mac app built entirely in Rust on [GPUI](https://www.gpui.rs)
 ```sh
 cargo run --release -p mantis-app            # opens the project that was open last
 cargo run --release -p mantis-app -- my.mantis   # brings a .mantis folder in as a project and opens it
-scripts/bundle.sh                            # builds target/Mantis.app
+scripts/bundle.sh                            # builds target/Mantis.app, with its icon
+scripts/make-icon.sh <tile.png>              # remakes assets/Mantis.icns from the brand kit's icon tile
 scripts/install-remote.sh <ssh host>         # installs it on another Mac
 ```
 
@@ -60,6 +61,15 @@ What a project holds:
 
 Firmware is not built yet. The workspace is where its sources will live, so a firmware toolchain can be added as tools over the same files.
 
+## While a turn runs
+
+A message written while a turn runs is not lost and does not stop the turn. It joins a queue shown in the chat box, where each waiting message can be removed or steered:
+
+- **Left in the queue**, it is sent as a turn of its own when the running one ends. A turn stopped by hand does not start the next by itself; the queued message shows Send instead.
+- **Steered**, it is handed to the turn that is running. The model reads it at the start of its next step, between one round of tool calls and the next, and it takes its place in the conversation there. If the turn ends before another step, it goes back to the head of the queue.
+
+A conversation that has grown past 180,000 tokens (`MANTIS_COMPACT_AT` changes that) is summarized by the model before the next turn, and the agent carries on from the summary and the board. The transcript keeps everything and marks where it happened; typing `/compact` does it at once.
+
 ## Looking at the app without sitting at it
 
 A snapshot run opens the app in a given state, optionally presses things, writes a picture and quits. Its window stays behind whatever is in use and does not take the keyboard.
@@ -69,7 +79,7 @@ MANTIS_SNAPSHOT=out.png MANTIS_STATE=theme=light,tab=parts,chat=sample mantis bo
 MANTIS_SNAPSHOT=out.png MANTIS_DO='rclick@SW4;item@2' MANTIS_SIZE=900x600 mantis board.mantis
 ```
 
-`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model|files|memory`, `select=REF`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N`, `mode=copper`, `sidebar=collapsed`, `board=hidden|wide|<width>`, `search=<text>`, `rename=1`, `delete=1`, `draft=<text>` and `chat=` one of `sample`, `open`, `empty`, `failed`, or a turn under way: `waiting`, `thinking`, `calling`, `writing`. A run with `MANTIS_STATE` or `MANTIS_SNAPSHOT` set does not save the window's layout or rename a project, but `ask=` does run a real turn and keep it. To keep a test run away from real projects altogether, give it a home folder of its own (`HOME=/tmp/somewhere mantis ...`): the store, the project folders it brings in and the saved key are all found under it. `MANTIS_STATE` is split at commas, so an `ask=` cannot contain one. `hold=<ms>` holds the design for that long, a second in, as a slow tool would.
+`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model|files|memory`, `select=REF`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N`, `mode=copper`, `sidebar=collapsed`, `board=hidden|wide|<width>`, `search=<text>`, `rename=1`, `delete=1`, `draft=<text>`, `queue=<first>|<second>` and `chat=` one of `sample`, `open`, `empty`, `failed`, `compacted`, or a turn under way: `waiting`, `thinking`, `calling`, `writing`. A run with `MANTIS_STATE` or `MANTIS_SNAPSHOT` set does not save the window's layout or rename a project, but `ask=` does run a real turn and keep it. To keep a test run away from real projects altogether, give it a home folder of its own (`HOME=/tmp/somewhere mantis ...`): the store, the project folders it brings in and the saved key are all found under it. `MANTIS_STATE` is split at commas, so an `ask=` cannot contain one. `hold=<ms>` holds the design for that long, a second in, as a slow tool would.
 
 A snapshot run also prints how the interface thread fared: its longest stall, how many frames were built and the slowest of them. A stall of about a second with nothing else slow is macOS making a hidden window wait for a drawable, not the app.
 

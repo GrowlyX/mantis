@@ -1,6 +1,6 @@
 # Vendored aisdk 0.6.14
 
-This is aisdk 0.6.14 from crates.io (MIT), with two sets of changes. Search for
+This is aisdk 0.6.14 from crates.io (MIT), with three sets of changes. Search for
 "Mantis patch" to find each one.
 
 **Tool results can carry pictures.** A tool result of the form
@@ -21,6 +21,10 @@ Anthropic tools; Mantis streams every turn, so three faults are fixed:
 - `src/core/language_model/stream_text.rs`: a reply that ended with nothing in
   it left the loop with no stop reason, and the request was sent again without
   end. It is now reported as a failure.
+
+**A step hook can add a user message.** `LanguageModelOptions::push_user_message`
+in `src/core/language_model/mod.rs`, which is how something said while a turn
+runs reaches the model at its next step.
 
 Example and test targets were removed from `Cargo.toml` because their files are
 not vendored.

@@ -122,6 +122,13 @@ pub enum Turn {
     Exported { dir: PathBuf, zip: PathBuf, files: usize },
     /// The order page a package was uploaded to.
     Link(String),
+    /// Everything above here was replaced, for the agent, by this summary of it.
+    Compacted {
+        summary: String,
+        /// Whether the summary is unfolded.
+        #[serde(skip)]
+        open: bool,
+    },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -133,6 +140,18 @@ pub struct Chat {
     /// Something arrived while another project was open.
     #[serde(skip)]
     pub unseen: bool,
+    /// Messages written while a turn ran, waiting for it to end. Each becomes a turn of its own.
+    #[serde(skip)]
+    pub queue: Vec<String>,
+    /// Messages handed to the running turn, which the model reads at its next step.
+    #[serde(skip)]
+    pub steering: Vec<String>,
+    /// The conversation is being summarized.
+    #[serde(skip)]
+    pub compacting: bool,
+    /// The last turn was stopped by hand, so what is queued waits to be sent by hand too.
+    #[serde(skip)]
+    pub stopped: bool,
 }
 
 impl Chat {
@@ -155,7 +174,10 @@ impl Chat {
     pub fn spoken(&self) -> Vec<(bool, String)> {
         self.turns
             .iter()
+            // After a summary, the agent starts from it; what came before is in it.
+            .skip(self.turns.iter().rposition(|t| matches!(t, Turn::Compacted { .. })).unwrap_or(0))
             .filter_map(|turn| match turn {
+                Turn::Compacted { summary, .. } => Some((true, format!("[The conversation up to here was summarized to save room. The summary:]\n\n{summary}"))),
                 Turn::User(text) => Some((true, text.clone())),
                 Turn::Assistant { parts, .. } => {
                     let said: Vec<&str> = parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.trim()) } else { None }).filter(|t| !t.is_empty()).collect();
@@ -258,6 +280,24 @@ impl Chat {
                     *error = Some(message);
                 }
             }
+            AgentEvent::Steered(text) => {
+                // What was said mid-turn takes its place in the conversation where the model read it.
+                self.settle_thinking();
+                if let Some(at) = self.steering.iter().position(|waiting| *waiting == text) {
+                    self.steering.remove(at);
+                }
+                self.turns.push(Turn::User(text));
+            }
+            AgentEvent::Compacting => self.compacting = true,
+            AgentEvent::Compacted { summary } => {
+                self.compacting = false;
+                // The summary stands for everything before the message that is being answered.
+                let at = match self.turns.last() {
+                    Some(Turn::User(_)) if self.busy => self.turns.len() - 1,
+                    _ => self.turns.len(),
+                };
+                self.turns.insert(at, Turn::Compacted { summary, open: false });
+            }
             AgentEvent::BoardChanged | AgentEvent::Done => {}
         }
     }
@@ -265,6 +305,7 @@ impl Chat {
     /// The turn is over: nothing in it is still thinking or running.
     pub fn finish(&mut self) {
         self.busy = false;
+        self.compacting = false;
         self.settle_thinking();
         for turn in &mut self.turns {
             if let Turn::Assistant { parts, .. } = turn {
@@ -290,6 +331,9 @@ impl Chat {
 
     /// What the newest turn is doing, in a few words.
     pub fn activity(&self) -> String {
+        if self.compacting {
+            return "Summarizing the conversation".into();
+        }
         let Some(parts) = self.last_reply() else { return "Thinking…".into() };
         let running = parts.iter().filter_map(|p| if let Part::Working(w) = p { Some(w) } else { None }).flat_map(Working::calls).find(|c| c.state == CallState::Running);
         match (running, parts.last()) {
@@ -528,6 +572,34 @@ mod tests {
         chat.apply(AgentEvent::Text("Looking at U2.".into()));
         chat.apply(AgentEvent::ToolStart { id: "b".into(), name: "inspect".into() });
         assert!(matches!(parts(&chat), [Part::Working(_), Part::Text(_), Part::Working(_)]));
+    }
+
+    #[test]
+    fn what_is_said_mid_turn_and_a_summary_take_their_places() {
+        let mut chat = Chat { turns: vec![Turn::User("first".into())], busy: true, ..Default::default() };
+        chat.apply(AgentEvent::Text("Working on it.".into()));
+        chat.steering.push("make it blue".into());
+        chat.apply(AgentEvent::ToolStart { id: "a".into(), name: "cad".into() });
+        chat.apply(done("cad", true, "case"));
+        chat.apply(AgentEvent::Steered("make it blue".into()));
+        chat.apply(AgentEvent::Text("Blue it is.".into()));
+        // The steered message sits between the two replies, and is no longer waiting.
+        assert!(matches!(chat.turns.as_slice(), [Turn::User(_), Turn::Assistant { .. }, Turn::User(said), Turn::Assistant { .. }] if said == "make it blue"));
+        assert!(chat.steering.is_empty());
+        chat.finish();
+
+        // A summary made as the next turn starts goes above the message being answered.
+        chat.turns.push(Turn::User("second".into()));
+        chat.busy = true;
+        chat.apply(AgentEvent::Compacting);
+        assert_eq!(chat.activity(), "Summarizing the conversation");
+        chat.apply(AgentEvent::Compacted { summary: "A blue case was made.".into() });
+        chat.apply(AgentEvent::Text("Done.".into()));
+        assert!(matches!(&chat.turns[4], Turn::Compacted { .. }) && matches!(&chat.turns[5], Turn::User(t) if t == "second"));
+        // An agent picking this up starts from the summary.
+        let spoken = chat.spoken();
+        assert!(spoken[0].0 && spoken[0].1.contains("A blue case was made."));
+        assert_eq!(spoken[1..], [(true, "second".to_string()), (false, "Done.".to_string())]);
     }
 
     #[test]

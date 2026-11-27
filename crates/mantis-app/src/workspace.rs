@@ -10,7 +10,7 @@ use gpui::{
     App, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent,
     Subscription, Window, actions, prelude::*, px,
 };
-use mantis_agent::{Agent, AgentEvent, ModelChoice, Published, Session, Snapshot};
+use mantis_agent::{Agent, AgentEvent, ModelChoice, Published, Session, Snapshot, Steering};
 use mantis_core::board::Layer;
 use mantis_core::check::{Severity, TIERS};
 use mantis_core::geom::to_mm;
@@ -81,6 +81,8 @@ struct Loaded {
     agent: Arc<Mutex<Option<Agent>>>,
     /// Set to end the running turn.
     stop: Arc<AtomicBool>,
+    /// The way to speak to the running turn.
+    steering: Steering,
 }
 
 pub struct Workspace {
@@ -125,8 +127,6 @@ pub struct Workspace {
     key_input: Entity<TextInput>,
     search_input: Entity<TextInput>,
     rename_input: Entity<TextInput>,
-    /// A message typed while a turn was running, sent once it has stopped.
-    queued: Option<(String, String)>,
     effort: Effort,
     view: Rc<RefCell<Viewport>>,
     tab: Tab,
@@ -219,6 +219,9 @@ fn traced(turn: u32, events: &[AgentEvent]) -> Vec<TraceEvent> {
             AgentEvent::ToolInput { name, input } => ("tool_input", serde_json::json!({"name": name, "input": input})),
             AgentEvent::ToolDone { name, ok, summary, detail } => ("tool_done", serde_json::json!({"name": name, "ok": ok, "summary": summary, "detail": detail})),
             AgentEvent::Error(e) => ("error", serde_json::json!(e)),
+            AgentEvent::Steered(t) => ("steered", serde_json::json!(t)),
+            AgentEvent::Compacting => ("compacting", serde_json::Value::Null),
+            AgentEvent::Compacted { summary } => ("compacted", serde_json::json!(summary)),
             AgentEvent::BoardChanged => ("board_changed", serde_json::Value::Null),
             AgentEvent::Done => ("done", serde_json::Value::Null),
         };
@@ -326,12 +329,13 @@ impl Workspace {
         ];
         let path = project.id;
         let session = Session::at(board, store.place(&path));
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, steering) = (Arc::new(AtomicBool::new(false)), Steering::default());
         let first = Loaded {
             published: session.published(),
             session: Arc::new(Mutex::new(session)),
-            agent: Arc::new(Mutex::new(key.map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_transcript(chat.spoken())))),
+            agent: Arc::new(Mutex::new(key.map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_steering(steering.clone()).with_transcript(chat.spoken())))),
             stop,
+            steering,
         };
         let mut ws = Workspace {
             store,
@@ -359,7 +363,6 @@ impl Workspace {
             key_input,
             search_input,
             rename_input,
-            queued: None,
             effort: Effort::Standard,
             view: Rc::new(RefCell::new(Viewport::new())),
             tab: Tab::Checks,
@@ -709,10 +712,10 @@ impl Workspace {
     /// Take a project fetched from the store into the window, ready to be shown.
     fn take_in(&mut self, id: &str, board: Board, chat: Chat) {
         let session = Session::at(board, self.store.place(id));
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, steering) = (Arc::new(AtomicBool::new(false)), Steering::default());
         // The agent picks the conversation up from what was said, without the working behind it.
-        let agent = mantis_agent::anthropic_key().map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_transcript(chat.spoken()));
-        let loaded = Loaded { published: session.published(), session: Arc::new(Mutex::new(session)), agent: Arc::new(Mutex::new(agent)), stop };
+        let agent = mantis_agent::anthropic_key().map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_steering(steering.clone()).with_transcript(chat.spoken()));
+        let loaded = Loaded { published: session.published(), session: Arc::new(Mutex::new(session)), agent: Arc::new(Mutex::new(agent)), stop, steering };
         self.loaded.insert(id.to_string(), loaded);
         self.chats.insert(id.to_string(), chat);
     }
@@ -1003,6 +1006,15 @@ impl Workspace {
                         drop(held);
                     });
                 }
+                // Messages waiting behind a running turn, the first of them handed to it.
+                Some(("queue", texts)) => {
+                    let chat = self.chat_mut();
+                    chat.queue = texts.split('|').map(String::from).collect();
+                    if chat.queue.len() > 1 {
+                        let steered = chat.queue.remove(0);
+                        chat.steering.push(steered);
+                    }
+                }
                 Some(("draft", text)) => self.input.update(cx, |input, cx| input.set_text(&text.replace("\\n", "\n"), cx)),
                 // The conversation in each state it passes through. `sample` has been read; the
                 // others are a turn under way: nothing back yet, thinking, calling tools, writing.
@@ -1013,6 +1025,10 @@ impl Workspace {
                     let chat = self.chat_mut();
                     match state {
                         "empty" => turns.clear(),
+                        "compacted" => {
+                            turns.insert(0, Turn::Compacted { summary: "The user is building a handheld Pong console round an ESP32-C3 with a 2.8 inch ILI9341 display. The case is printed PETG with an acrylic lid, and two arcade buttons sit to the right of the screen.".into(), open: false });
+                            turns.truncate(3);
+                        }
                         "open" => {
                             if let Some(Turn::Assistant { parts, .. }) = turns.get_mut(1)
                                 && let Some(Part::Working(work)) = parts.first_mut()
@@ -1306,7 +1322,7 @@ impl Workspace {
                 for (path, loaded) in &self.loaded {
                     let spoken = self.chats.get(path).map(Chat::spoken).unwrap_or_default();
                     if let Ok(mut agent) = loaded.agent.try_lock() {
-                        *agent = Some(Agent::new(ModelChoice::default(), text.clone()).with_cancel(loaded.stop.clone()).with_transcript(spoken));
+                        *agent = Some(Agent::new(ModelChoice::default(), text.clone()).with_cancel(loaded.stop.clone()).with_steering(loaded.steering.clone()).with_transcript(spoken));
                     }
                 }
                 self.has_key = true;
@@ -1324,13 +1340,22 @@ impl Workspace {
             return;
         }
         self.input.update(cx, |i, cx| i.clear(cx));
-        if self.busy() {
-            // Sending while an answer is being written stops it and asks this instead.
-            self.stop.store(true, Ordering::SeqCst);
-            self.queued = Some((self.project.clone(), text));
-            cx.notify();
+        if text == "/compact" {
+            self.compact(cx);
             return;
         }
+        if self.busy() {
+            // Written while a turn runs, a message waits its turn. From the queue it can be
+            // handed to the running turn instead, or taken back.
+            self.chat_mut().queue.push(text);
+            self.touch(Column::Conversation, cx);
+            return;
+        }
+        self.ask(text, cx);
+    }
+
+    /// Start a turn in the open project with what the person wrote.
+    fn ask(&mut self, text: String, cx: &mut Context<Self>) {
         // A project still called Untitled takes its name from what is first asked of it.
         if self.title().starts_with("Untitled") && self.chat().turns.is_empty() && !scripted() {
             let title = projects::safe_title(&text);
@@ -1347,12 +1372,44 @@ impl Workspace {
         self.start_turn(path, text, sent, cx);
     }
 
+    /// Hand a queued message to the turn that is running: the model reads it at its next step.
+    /// With no turn running, it is simply sent.
+    fn steer(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.chat().queue.len() {
+            return;
+        }
+        let text = self.chat_mut().queue.remove(index);
+        if self.busy() {
+            if let Some(loaded) = self.loaded.get(&self.project) {
+                loaded.steering.say(text.clone());
+            }
+            self.chat_mut().steering.push(text);
+            self.touch(Column::Conversation, cx);
+        } else {
+            self.ask(text, cx);
+        }
+    }
+
+    /// Have the agent replace the conversation so far with a summary of it.
+    fn compact(&mut self, cx: &mut Context<Self>) {
+        if self.busy() || self.chat().turns.is_empty() {
+            return;
+        }
+        let path = self.project.clone();
+        self.chat_mut().busy = true;
+        self.chat_mut().compacting = true;
+        self.run_agent(path, |agent, _, emit| agent.compact(&emit), cx);
+    }
+
     /// Run one turn in a project, which need not stay the open one while it runs.
     fn start_turn(&mut self, path: String, shown: String, sent: String, cx: &mut Context<Self>) {
-        let Some(loaded) = self.loaded.get(&path).cloned() else { return };
+        if !self.loaded.contains_key(&path) {
+            return;
+        }
         let chat = self.chats.entry(path.clone()).or_default();
         chat.turns.push(Turn::User(shown));
         chat.busy = true;
+        chat.stopped = false;
         let turn = chat.turns.len() as u32;
         // What was asked is kept at once, and opens the turn's trace exactly as it was sent.
         self.keep_chat(&path);
@@ -1360,15 +1417,26 @@ impl Workspace {
         if path == self.project {
             self.scroller.scroll_to_end(true);
         }
-
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<AgentEvent>();
         let effort = self.effort.level();
+        self.run_agent(
+            path,
+            move |agent, session, emit| {
+                agent.effort = effort.to_string();
+                agent.run_turn(&sent, session, emit)
+            },
+            cx,
+        );
+    }
+
+    /// Give a project's agent a job on a thread of its own, and take in what it reports until it is done.
+    fn run_agent(&mut self, path: String, job: impl FnOnce(&mut Agent, &Arc<Mutex<Session>>, mantis_agent::Emit) -> anyhow::Result<()> + Send + 'static, cx: &mut Context<Self>) {
+        let Some(loaded) = self.loaded.get(&path).cloned() else { return };
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<AgentEvent>();
         std::thread::spawn(move || {
             let Ok(mut guard) = loaded.agent.lock() else { return };
             let Some(a) = guard.as_mut() else { return };
-            a.effort = effort.to_string();
             let events = tx.clone();
-            if let Err(e) = a.run_turn(&sent, &loaded.session, Arc::new(move |ev| drop(events.unbounded_send(ev)))) {
+            if let Err(e) = job(a, &loaded.session, Arc::new(move |ev| drop(events.unbounded_send(ev)))) {
                 let _ = tx.unbounded_send(AgentEvent::Error(format!("{e:#}")));
             }
             if let Ok(s) = loaded.session.lock() {
@@ -1402,7 +1470,9 @@ impl Workspace {
                 board |= matches!(ev, AgentEvent::BoardChanged | AgentEvent::ToolDone { .. });
                 workspace |= matches!(&ev, AgentEvent::ToolDone { name, .. } if mantis_agent::tools::is_workspace_tool(name));
                 // Being stopped is how a turn ends when asked to, not something that went wrong with it.
-                if !matches!(&ev, AgentEvent::Error(e) if e.starts_with("Stopped")) {
+                if matches!(&ev, AgentEvent::Error(e) if e.starts_with("Stopped")) {
+                    chat.stopped = true;
+                } else {
                     chat.apply(ev);
                 }
             }
@@ -1437,12 +1507,20 @@ impl Workspace {
         if !elsewhere {
             self.refresh_workspace(cx);
         }
-        if let Some((project, text)) = self.queued.take_if(|(project, _)| *project == path) {
+        // What was handed to the turn and never read goes back to the head of the queue.
+        let unread = self.loaded.get(&path).map(|l| l.steering.take()).unwrap_or_default();
+        let next = self.chats.get_mut(&path).and_then(|chat| {
+            chat.steering.clear();
+            chat.queue.splice(0..0, unread);
+            // A turn that was stopped by hand does not start the next one by itself.
+            (!chat.stopped && !chat.queue.is_empty()).then(|| chat.queue.remove(0))
+        });
+        if let Some(text) = next {
             let sent = match self.selection_context().filter(|_| !elsewhere) {
                 Some(ctx) => format!("{ctx}\n{text}"),
                 None => text.clone(),
             };
-            self.start_turn(project, text, sent, cx);
+            self.start_turn(path, text, sent, cx);
         }
         cx.notify();
     }

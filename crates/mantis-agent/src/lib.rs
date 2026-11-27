@@ -13,7 +13,7 @@ pub mod tools;
 pub use session::{Place, Published, Session, Snapshot};
 
 use aisdk::core::capabilities::{TextInputSupport, ToolCallSupport};
-use aisdk::core::language_model::{LanguageModel, LanguageModelStreamChunkType as Chunk};
+use aisdk::core::language_model::{LanguageModel, LanguageModelResponseContentType as Content, LanguageModelStreamChunkType as Chunk};
 use aisdk::core::tools::{Tool, ToolExecute};
 use aisdk::core::{DynamicModel, LanguageModelRequest, Message};
 use aisdk::providers::Anthropic;
@@ -73,6 +73,12 @@ pub enum AgentEvent {
     ToolInput { name: String, input: Value },
     /// The call finished. `detail` is what it returned, as text to show.
     ToolDone { name: String, ok: bool, summary: String, detail: String },
+    /// Something said while the turn ran has been given to the model, at the start of a step.
+    Steered(String),
+    /// The conversation has grown long and is being summarized before the turn goes on.
+    Compacting,
+    /// The conversation so far was replaced by this summary of it.
+    Compacted { summary: String },
     /// The board changed; redraw.
     BoardChanged,
     Done,
@@ -80,6 +86,32 @@ pub enum AgentEvent {
 }
 
 pub type Emit = Arc<dyn Fn(AgentEvent) + Send + Sync>;
+
+/// What is said to a turn while it runs. The model is given it as a user message at the
+/// start of its next step, between one round of tool calls and the next.
+#[derive(Clone, Default)]
+pub struct Steering(Arc<Mutex<Vec<String>>>);
+
+impl Steering {
+    pub fn say(&self, text: impl Into<String>) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(text.into());
+    }
+
+    /// Everything said and not yet passed on, taken out.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
+/// How full the context may get, in tokens, before the conversation is summarized.
+/// Well under the model's limit: a long conversation costs its whole length on every step.
+pub const COMPACT_AT: usize = 180_000;
+
+const COMPACT_SYSTEM: &str = "You compact a conversation between a user and the design engineer inside Mantis, an app that designs circuit boards and the products round them. The engineer will continue the work from your summary alone, with the board itself still there to read.
+
+Keep, in this order: what the user is making and why; how they want things done; every decision made and the reason for it; the parts chosen, by designator and value, where the choice mattered; what was tried and did not work; what is unfinished, and what was promised next. Leave out what the board already records (positions, the full parts list, routing) and anything that was only said in passing.
+
+Write plain prose and short lists, 600 words at most. Do not address the user and do not add a preamble.";
 
 /// Which model runs the loop. Add a provider by adding a variant and an arm in [`Agent::run_turn`].
 #[derive(Clone, Debug, PartialEq)]
@@ -233,11 +265,17 @@ pub struct Agent {
     /// The conversation so far, exactly as aisdk recorded it.
     history: Vec<Message>,
     cancel: Arc<AtomicBool>,
+    steering: Steering,
+    /// The context size at which the conversation is summarized. [`COMPACT_AT`] unless set.
+    pub compact_at: usize,
+    /// How many tokens the last request filled the context with.
+    context: usize,
 }
 
 impl Agent {
     pub fn new(model: ModelChoice, api_key: String) -> Agent {
-        Agent { model, api_key, effort: "high".into(), base_url: None, history: Vec::new(), cancel: Arc::new(AtomicBool::new(false)) }
+        let compact_at = std::env::var("MANTIS_COMPACT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(COMPACT_AT);
+        Agent { model, api_key, effort: "high".into(), base_url: None, history: Vec::new(), cancel: Arc::new(AtomicBool::new(false)), steering: Steering::default(), compact_at, context: 0 }
     }
 
     pub fn with_base_url(mut self, url: &str) -> Agent {
@@ -250,6 +288,53 @@ impl Agent {
     pub fn with_cancel(mut self, flag: Arc<AtomicBool>) -> Agent {
         self.cancel = flag;
         self
+    }
+
+    /// Share the way to speak to a running turn with the caller.
+    pub fn with_steering(mut self, steering: Steering) -> Agent {
+        self.steering = steering;
+        self
+    }
+
+    /// How many tokens the conversation takes, as the provider last counted it, or by its
+    /// length where it has not said.
+    pub fn context_tokens(&self) -> usize {
+        self.context.max(plain(&self.history).len() / 4)
+    }
+
+    /// Replace the conversation so far with a summary of it, written by the model. The
+    /// board is untouched; the next turn starts from the summary.
+    pub fn compact(&mut self, emit: &Emit) -> Result<()> {
+        if self.history.is_empty() {
+            bail!("There is nothing to summarize yet");
+        }
+        emit(AgentEvent::Compacting);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let said = format!("The conversation to compact:\n\n{}", plain(&self.history));
+        let summary = match self.model.clone() {
+            ModelChoice::Anthropic { model } => {
+                let mut b = Anthropic::<DynamicModel>::builder().model_name(model).api_key(self.api_key.clone());
+                if let Some(url) = &self.base_url {
+                    b = b.base_url(url.clone());
+                }
+                let model = b.build().map_err(|e| anyhow!("{e}"))?;
+                let body = json!({"max_tokens": 8_000, "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}});
+                runtime.block_on(ask(model, COMPACT_SYSTEM, said, body))?
+            }
+        };
+        let summary = summary.trim().to_string();
+        if summary.is_empty() {
+            bail!("The summary came back empty, so the conversation was left as it was");
+        }
+        // Two plain messages: no tool calls and no reasoning from before survive, so nothing
+        // in what follows refers to something that is no longer there.
+        self.history = vec![
+            Message::User(format!("[The conversation up to here was summarized to save room. The summary:]\n\n{summary}").into()),
+            Message::Assistant("Understood. I have the summary and can read the board, so I will carry on from here.".to_string().into()),
+        ];
+        self.context = 0;
+        emit(AgentEvent::Compacted { summary });
+        Ok(())
     }
 
     /// Start from a conversation that was saved as text: what was asked and what was
@@ -271,6 +356,13 @@ impl Agent {
     /// Run one user turn to completion, executing tools against `session`.
     pub fn run_turn(&mut self, user_text: &str, session: &Arc<Mutex<Session>>, emit: Emit) -> Result<()> {
         self.cancel.store(false, Ordering::SeqCst);
+        // A conversation that has grown long is summarized first. If that fails the turn
+        // still runs, on the conversation as it is.
+        if self.context_tokens() >= self.compact_at
+            && let Err(e) = self.compact(&emit)
+        {
+            eprintln!("mantis: could not compact the conversation: {e:#}");
+        }
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let mut messages = self.history.clone();
         messages.push(Message::User(user_text.to_string().into()));
@@ -295,13 +387,15 @@ impl Agent {
                     "output_config": {"effort": self.effort},
                     "cache_control": {"type": "ephemeral"},
                 });
-                runtime.block_on(run(model, system, messages, tools, body, emit.clone(), self.cancel.clone()))
+                runtime.block_on(run(model, system, messages, tools, body, emit.clone(), self.cancel.clone(), self.steering.clone()))
             }
         };
         // Keep what was done even when stopped or cut short, so "continue" picks up from here.
         let before = self.history.len() + 1;
         if result.history.len() > before || result.failure.is_none() {
             self.history = result.history;
+            // The last reply says how much of the context the conversation now takes.
+            self.context = self.history.iter().rev().find_map(|m| if let Message::Assistant(a) = m { a.usage.as_ref() } else { None }).map_or(0, |u| u.input_tokens.unwrap_or(0) + u.cached_tokens.unwrap_or(0) + u.output_tokens.unwrap_or(0));
         }
         if let Some(e) = result.failure {
             bail!(e);
@@ -323,7 +417,7 @@ struct Outcome {
 }
 
 /// Provider-independent loop: one streamed request per step until the model stops calling tools.
-async fn run<M>(model: M, system: String, messages: Vec<Message>, tools: Vec<Tool>, body: Value, emit: Emit, cancel: Arc<AtomicBool>) -> Outcome
+async fn run<M>(model: M, system: String, messages: Vec<Message>, tools: Vec<Tool>, body: Value, emit: Emit, cancel: Arc<AtomicBool>, steering: Steering) -> Outcome
 where
     M: LanguageModel + ToolCallSupport + TextInputSupport,
 {
@@ -336,7 +430,15 @@ where
     for t in tools {
         builder = builder.with_tool(t);
     }
+    let said = emit.clone();
     let mut request = builder
+        // What was said while the last step ran goes to the model with this one.
+        .on_step_start(move |options| {
+            for text in steering.take() {
+                options.push_user_message(text.clone());
+                said(AgentEvent::Steered(text));
+            }
+        })
         .on_step_finish(move |options| {
             if let Ok(mut kept) = keep.lock() {
                 *kept = options.messages();
@@ -371,6 +473,54 @@ where
     let stopped = cancel.load(Ordering::SeqCst);
     // Being stopped is not a failure, whatever the dropped request reported on its way out.
     Outcome { history, stopped, failure: failure.filter(|_| !stopped) }
+}
+
+/// One question with no tools, answered in full: for work on a conversation rather than in it.
+async fn ask<M>(model: M, system: &str, question: String, body: Value) -> Result<String>
+where
+    M: LanguageModel + ToolCallSupport + TextInputSupport,
+{
+    let mut request = LanguageModelRequest::builder().model(model).system(system).messages(vec![Message::User(question.into())]).body(body).build();
+    let mut response = request.stream_text().await.map_err(|e| anyhow!(friendly(&e.to_string())))?;
+    let mut answer = String::new();
+    while let Some(chunk) = response.stream.next().await {
+        match chunk {
+            Chunk::TextDelta(text) => answer.push_str(&text),
+            Chunk::Failed(e) => bail!(friendly(&e)),
+            _ => {}
+        }
+    }
+    Ok(answer)
+}
+
+/// A conversation as text: who said what, which tools were called with what, and what came
+/// back, each cut to a length that keeps the whole readable. The reasoning is left out.
+fn plain(history: &[Message]) -> String {
+    let cut = |text: &str, most: usize| {
+        let end = (0..=most.min(text.len())).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+        if end < text.len() { format!("{}…", &text[..end]) } else { text.to_string() }
+    };
+    let mut out = String::new();
+    for message in history {
+        match message {
+            Message::User(m) => out.push_str(&format!("User: {}\n\n", m.content.trim())),
+            Message::Assistant(m) => match &m.content {
+                Content::Text(text) if !text.trim().is_empty() => out.push_str(&format!("Engineer: {}\n\n", text.trim())),
+                Content::ToolCall(call) => out.push_str(&format!("Engineer called {} with {}\n", call.tool.name, cut(&call.input.to_string(), 500))),
+                _ => {}
+            },
+            Message::Tool(result) => {
+                let returned = match &result.output {
+                    Ok(Value::String(text)) => text.clone(),
+                    Ok(other) => other.to_string(),
+                    Err(e) => format!("error: {e}"),
+                };
+                out.push_str(&format!("{} returned {}\n\n", result.tool.name, cut(&returned, 700)));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn friendly(raw: &str) -> String {
@@ -570,6 +720,79 @@ mod tests {
         let seen = seen.lock().unwrap();
         let sent = seen[1]["messages"].to_string();
         assert!(sent.contains("rename it") && sent.contains("set_board") && sent.contains("continue"), "{sent}");
+    }
+
+    #[test]
+    fn something_said_mid_turn_reaches_the_model_at_its_next_step() {
+        let (url, seen) = fake_api(vec![
+            reply(json!([tool_use("t1", "set_board", json!({"name": "First"}))]), "tool_use"),
+            reply(json!([tool_use("t2", "set_board", json!({"name": "Second"}))]), "tool_use"),
+            reply(json!([{"type": "text", "text": "Renamed twice."}]), "end_turn"),
+        ]);
+        let session = Arc::new(Mutex::new(Session::new(Board::new("t", 34.0, 50.0), None)));
+        let steering = Steering::default();
+        let mut agent = Agent::new(ModelChoice::default(), "test-key".into()).with_base_url(&url).with_steering(steering.clone());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (sink, say) = (events.clone(), steering.clone());
+        agent
+            .run_turn("rename it", &session, Arc::new(move |e| {
+                // Speak once, while the first tool call is being answered.
+                if matches!(&e, AgentEvent::ToolDone { .. }) && !sink.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::ToolDone { .. })) {
+                    say.say("Call it Second instead");
+                }
+                sink.lock().unwrap().push(e);
+            }))
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        // The second request ends with the tool's result and then what was said; the first never saw it.
+        assert!(!seen[0]["messages"].to_string().contains("Second instead"));
+        let second = seen[1]["messages"].to_string();
+        assert!(second.find("tool_result").unwrap() < second.find("Call it Second instead").unwrap(), "{second}");
+        let events = events.lock().unwrap();
+        let order: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolDone { .. } => Some("tool"),
+                AgentEvent::Steered(_) => Some("steered"),
+                AgentEvent::Text(_) => Some("text"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order[..3], ["tool", "steered", "tool"]);
+        assert!(steering.take().is_empty());
+        assert_eq!(session.lock().unwrap().board.name, "Second");
+    }
+
+    #[test]
+    fn a_long_conversation_is_summarized_before_the_next_turn() {
+        let (url, seen) = fake_api(vec![
+            reply(json!([tool_use("t1", "set_board", json!({"name": "Sensor node"}))]), "tool_use"),
+            reply(json!([{"type": "text", "text": "Renamed to Sensor node."}]), "end_turn"),
+            // The request to compact, then the turn that follows it.
+            reply(json!([{"type": "text", "text": "The user is building a sensor node and had the board renamed."}]), "end_turn"),
+            reply(json!([{"type": "text", "text": "It is called Sensor node."}]), "end_turn"),
+        ]);
+        let session = Arc::new(Mutex::new(Session::new(Board::new("t", 34.0, 50.0), None)));
+        let mut agent = Agent::new(ModelChoice::default(), "test-key".into()).with_base_url(&url);
+        agent.run_turn("call it Sensor node", &session, Arc::new(|_| {})).unwrap();
+        assert!(agent.context_tokens() > 0);
+        // Any conversation at all is now too long.
+        agent.compact_at = 1;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        agent.run_turn("what is it called?", &session, Arc::new(move |e| sink.lock().unwrap().push(e))).unwrap();
+
+        let seen = seen.lock().unwrap();
+        // The request to compact carries the conversation as text, and no tools.
+        let asked = seen[2]["messages"].to_string();
+        assert!(seen[2]["tools"].is_null() && asked.contains("User: call it Sensor node") && asked.contains("Engineer called set_board") && asked.contains("Engineer: Renamed to Sensor node."), "{asked}");
+        // The turn after it starts from the summary, with nothing from before.
+        let after = seen[3]["messages"].to_string();
+        assert!(after.contains("building a sensor node") && after.contains("what is it called?") && !after.contains("tool_use") && !after.contains("call it Sensor node"), "{after}");
+        let events = events.lock().unwrap();
+        assert!(matches!(&events[0], AgentEvent::Compacting));
+        assert!(matches!(&events[1], AgentEvent::Compacted { summary } if summary.contains("sensor node")));
+        assert_eq!(agent.turns(), 2);
     }
 
     #[test]
