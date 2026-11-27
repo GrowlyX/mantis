@@ -4,15 +4,13 @@
 use super::markdown::{markdown, plain};
 use super::ui::{Ink, Shimmer, arrival, loading, reveal, spinner, turned};
 use super::*;
-use crate::transcript::{Call, CallState, Loader, Part, Step, Turn, Working, label_of_thought, thinking_time, tool_icon};
+use crate::transcript::{Call, CallState, Part, Step, Turn, Working, label_of_thought, thinking_time, tool_icon};
 use gpui::{AnyElement, ClipboardItem, Edges, FontWeight, SharedString, canvas, div, linear_color_stop, linear_gradient, px, relative};
 use mantis_ui::{AlertDialog, ChatText, DropdownMenu, FONT_MONO, Icon, MenuAlign, MenuContent, MenuItem, MenuSide, MessageScroller, MessageScrollerItem, Transition, alert_dialog_action, alert_dialog_cancel, mix};
 
 /// The width of the conversation's column, and the space either side of it.
 const COLUMN: f32 = 768.;
 const GUTTER: f32 = 16.;
-/// How tall the line under a growing reply is, with its padding.
-const FOOTER: f32 = 40.;
 
 /// How hard the model works on a turn.
 #[derive(Clone, Copy, PartialEq)]
@@ -317,10 +315,6 @@ impl Workspace {
         let ink = Ink::of(cx);
         let busy = self.busy() && newest;
         let mut reply = div().flex().flex_col().w_full().gap(px(8.));
-        if busy && parts.is_empty() {
-            // The reply has begun but shows nothing yet.
-            reply = reply.child(loading(self.chat().activity(), window, cx));
-        }
         for (p, part) in parts.iter().enumerate() {
             let live = busy && p + 1 == parts.len();
             reply = reply.child(match part {
@@ -494,9 +488,8 @@ impl Workspace {
         if chat.turns.is_empty() && !chat.busy {
             return self.empty_state(cx);
         }
-        let loader = chat.loader();
-        // Room under the last turn for the composer, and for the line under a growing reply.
-        let below = 24. + self.dock_height.get() + if loader == Some(Loader::Footer) { FOOTER } else { 0. };
+        // Room under the last turn for the composer.
+        let below = 24. + self.dock_height.get();
         let mut list = MessageScroller::new("transcript", &self.scroller)
             // Follow a reply while it grows. Once it is done, opening a block of working must
             // not drag the view down to the end.
@@ -515,10 +508,6 @@ impl Workspace {
                 Turn::Link(url) => self.link_turn(i, url, cx),
             };
             list = list.item(MessageScrollerItem::new(centred(content)).message_id(format!("turn-{i}")));
-        }
-        if loader == Some(Loader::Row) {
-            // Nothing of the reply exists yet: the line stands where it will.
-            list = list.item(MessageScrollerItem::new(centred(loading(chat.activity(), window, cx))).message_id("loader"));
         }
         list.into_any_element()
     }
@@ -626,6 +615,8 @@ impl Workspace {
             .bg(ink.field)
             .border_1()
             .border_color(mantis_ui::blend(ink.line, ink.ring, focus))
+            // What the turn under way is doing, at the top of the box it was asked in.
+            .when(self.busy(), |d| d.child(div().flex().px(px(14.)).pt(px(12.)).child(loading(self.chat().activity(), window, cx))))
             .when_some(selection, |d, (label, _, _)| {
                 // The selection travels with the next message; pressing its mark lets go of it.
                 d.child(
@@ -739,14 +730,6 @@ impl Workspace {
         .top_0()
         .left_0()
         .size_full();
-        let footer = (self.chat().loader() == Some(Loader::Footer)).then(|| {
-            // Held at the bottom of the view while the answer grows, whatever is scrolled to.
-            div()
-                .flex()
-                .w_full()
-                .justify_center()
-                .child(column().h(px(FOOTER)).justify_center().pt(px(4.)).bg(linear_gradient(0., linear_color_stop(ink.canvas, 0.62), linear_color_stop(clear, 1.))).child(loading(self.chat().activity(), window, cx)))
-        });
         div()
             .absolute()
             .bottom_0()
@@ -754,7 +737,6 @@ impl Workspace {
             .right_0()
             .flex()
             .flex_col()
-            .children(footer)
             .child(
                 div().relative().flex().w_full().justify_center().child(measure).child(
                     column()
@@ -763,7 +745,7 @@ impl Workspace {
                         .pt(px(4.))
                         .pb(px(12.))
                         // The transcript fades out behind the top of the dock.
-                        .when(self.chat().loader() != Some(Loader::Footer), |d| d.child(div().absolute().left_0().right_0().top(px(-24.)).h(px(24.)).bg(linear_gradient(0., linear_color_stop(ink.canvas, 0.), linear_color_stop(clear, 1.)))))
+                        .child(div().absolute().left_0().right_0().top(px(-24.)).h(px(24.)).bg(linear_gradient(0., linear_color_stop(ink.canvas, 0.), linear_color_stop(clear, 1.))))
                         .child(field),
                 ),
             )

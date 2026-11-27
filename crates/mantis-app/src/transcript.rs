@@ -124,17 +124,6 @@ pub enum Turn {
     Link(String),
 }
 
-/// Where the "working" line goes while a turn runs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Loader {
-    /// Nothing of the reply exists yet: it stands where the reply will.
-    Row,
-    /// The reply has begun but shows nothing yet: it stands in for it.
-    Inline,
-    /// Under the reply as it grows.
-    Footer,
-}
-
 #[derive(Default, Serialize, Deserialize)]
 pub struct Chat {
     pub turns: Vec<Turn>,
@@ -296,17 +285,6 @@ impl Chat {
             Some(Turn::Assistant { parts, .. }) => Some(parts),
             _ => None,
         }
-    }
-
-    pub fn loader(&self) -> Option<Loader> {
-        if !self.busy {
-            return None;
-        }
-        Some(match self.last_reply() {
-            None => Loader::Row,
-            Some([]) => Loader::Inline,
-            Some(_) => Loader::Footer,
-        })
     }
 
     /// What the newest turn is doing, in a few words.
@@ -504,7 +482,7 @@ mod tests {
     #[test]
     fn a_stream_folds_into_working_then_text() {
         let mut chat = Chat { turns: vec![Turn::User("make a supply".into())], busy: true, ..Default::default() };
-        assert_eq!(chat.loader(), Some(Loader::Row));
+        assert_eq!(chat.activity(), "Thinking…");
         for event in [
             AgentEvent::Thinking("A supply needs ".into()),
             AgentEvent::Thinking("an input.".into()),
@@ -513,7 +491,6 @@ mod tests {
         ] {
             chat.apply(event);
         }
-        assert_eq!(chat.loader(), Some(Loader::Footer));
         assert_eq!(chat.activity(), "Adding a block");
         // The calls run in order: each takes its arguments, then its result.
         chat.apply(AgentEvent::ToolInput { name: "add_block".into(), input: json!({"kind": "usb_c_power"}) });
@@ -539,7 +516,7 @@ mod tests {
         chat.finish();
         let [Part::Working(w), _] = parts(&chat) else { panic!() };
         assert_eq!(w.calls().last().map(|c| (c.state, c.label())), Some((CallState::Stopped, "Stopped before this finished".into())));
-        assert!(!w.thinking() && chat.loader().is_none());
+        assert!(!w.thinking() && !chat.busy);
     }
 
     #[test]
