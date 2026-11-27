@@ -5,6 +5,7 @@ use mantis_core::board::{Board, Component, Layer, MechKind, Owner, ScrewHead};
 use mantis_core::model3d::ModelStore;
 use mantis_core::footprint::{Footprint, PadKind};
 use mantis_core::geom::{Pt, Shape};
+use mantis_core::mech::Member;
 use mantis_core::parts::{BodyStyle, Part};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -59,6 +60,8 @@ pub struct Scene {
     pub tris: Vec<Tri>,
     /// Inside of the enclosure, kept so wires can be re-solved without rebuilding it.
     pub cavity: Option<[f64; 6]>,
+    /// Which triangles belong to each separately moving thing. Whatever is in no range belongs to the board.
+    pub members: Vec<(Member, std::ops::Range<usize>)>,
 }
 
 type Rgb = [u8; 3];
@@ -542,25 +545,33 @@ fn build(board: &Board, opts: &SceneOptions, models: &ModelStore, only: Option<P
             }
             let dz = piece.explode * opts.explode;
             let id = Pick::Piece(pi).encode();
+            let start = s.tris.len();
             for tri in piece.mesh() {
                 let p = tri.map(|v| [v[0], v[1], v[2] + dz]);
                 s.tris.push(Tri { p, color: rgb, id, lit: true, alpha });
             }
+            s.members.push((Member::Piece(pi), start..s.tris.len()));
         }
         let ghost = opts.case == CaseView::Ghost;
-        for sp in &asm.spacers {
+        for (si, sp) in asm.spacers.iter().enumerate() {
             let dz = sp.explode * opts.explode;
             let before = s.tris.len();
             s.frustum(sp.pos[0] as f32, sp.pos[1] as f32, sp.radius as f32, sp.z0 as f32 + dz, sp.radius as f32, sp.z1 as f32 + dz, [206, 176, 96], board_id);
+            if sp.stud > 0.0 {
+                s.frustum(sp.pos[0] as f32, sp.pos[1] as f32, sp.bore as f32 / 2.0, sp.z1 as f32 + dz, sp.bore as f32 / 2.0, (sp.z1 + sp.stud) as f32 + dz, [206, 176, 96], board_id);
+            }
             if ghost {
                 s.tris[before..].iter_mut().for_each(|t| t.alpha = 120);
             }
+            s.members.push((Member::Spacer(si), before..s.tris.len()));
         }
-        for fa in &asm.fasteners {
+        for (fi, fa) in asm.fasteners.iter().enumerate() {
             let Some(spec) = mantis_core::board::screw_spec(&fa.thread, fa.head) else { continue };
+            let start = s.tris.len();
             let f = |v: i64| (v as f64 * NM) as f32;
             let dz = fa.explode * opts.explode;
             screw(&mut s, fa.pos[0] as f32, fa.pos[1] as f32, f(spec.thread) / 2.0, f(spec.head_dia) / 2.0, f(spec.head_height), fa.length as f32, fa.seat as f32 + dz, if fa.down { 1.0 } else { -1.0 }, fa.head, board_id);
+            s.members.push((Member::Fastener(fi), start..s.tris.len()));
         }
     }
     // Loose wires, each a tube along its settled path.
@@ -574,6 +585,12 @@ fn build(board: &Board, opts: &SceneOptions, models: &ModelStore, only: Option<P
         if !shown(Pick::Mechanical(mi)) {
             continue;
         }
+        // Open this item's range; it is closed where the next one opens, or at the end.
+        let here = s.tris.len();
+        if let Some(last) = s.members.last_mut().filter(|m| matches!(m.0, Member::Item(_))) {
+            last.1.end = here;
+        }
+        s.members.push((Member::Item(mi), here..here));
         let id = Pick::Mechanical(mi).encode();
         let r = m.rect();
         let (x0, y0, x1, y1) = ((r.min.x as f64 * NM) as f32, (r.min.y as f64 * NM) as f32, (r.max.x as f64 * NM) as f32, (r.max.y as f64 * NM) as f32);
@@ -609,5 +626,32 @@ fn build(board: &Board, opts: &SceneOptions, models: &ModelStore, only: Option<P
             MechKind::Generic => slab(x0, y0, x1, y1, gap, gap + thick, [120, 124, 132]),
         }
     }
+    let end = s.tris.len();
+    if let Some(last) = s.members.last_mut().filter(|m| matches!(m.0, Member::Item(_))) {
+        last.1.end = end;
+    }
     s
+}
+
+/// A copy of a scene with every point moved by `place`, which is told what the point belongs
+/// to. This is how a simulation is replayed: the scene is built once and re-posed each frame.
+pub fn posed(base: &Scene, place: &dyn Fn(Member, V3) -> V3) -> Scene {
+    let mut out = Scene { tris: base.tris.clone(), cavity: base.cavity, members: base.members.clone() };
+    let mut owner = vec![Member::Board; base.tris.len()];
+    for (m, range) in &base.members {
+        owner[range.clone()].fill(*m);
+    }
+    for (t, m) in out.tris.iter_mut().zip(owner) {
+        t.p = t.p.map(|v| place(m, v));
+    }
+    out
+}
+
+/// A flat square surface, such as a table for things to land on.
+pub fn slab_under(scene: &mut Scene, centre: V3, half: f32, color: [u8; 3]) {
+    let [x, y, z] = centre;
+    let v = [[x - half, y - half, z], [x + half, y - half, z], [x + half, y + half, z], [x - half, y + half, z]];
+    let id = Pick::None.encode();
+    scene.tris.push(Tri { p: [v[0], v[1], v[2]], color, id, lit: false, alpha: 255 });
+    scene.tris.push(Tri { p: [v[0], v[2], v[3]], color, id, lit: false, alpha: 255 });
 }

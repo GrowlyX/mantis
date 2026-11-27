@@ -3,9 +3,10 @@
 //! The app and the agent share one `Session` behind a mutex. Every change goes
 //! through it, so the view only ever has to watch `version`.
 
-use mantis_core::check::{self, Report};
+use mantis_core::check::Report;
 use mantis_core::{Board, Library};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub struct Session {
     pub board: Board,
@@ -19,11 +20,12 @@ pub struct Session {
     pub wire_version: u64,
     undo: Vec<Board>,
     report: Option<(u64, Report)>,
+    gravity: Option<Arc<mantis_sim::Report>>,
 }
 
 impl Session {
     pub fn new(board: Board, path: Option<PathBuf>) -> Session {
-        Session { board, lib: Library::builtin(), version: 1, path, live: false, wire_version: 0, undo: Vec::new(), report: None }
+        Session { board, lib: Library::builtin(), version: 1, path, live: false, wire_version: 0, undo: Vec::new(), report: None, gravity: None }
     }
 
     /// Run `f` as one undoable change. A failed change leaves the board untouched.
@@ -79,9 +81,18 @@ impl Session {
     /// `live` is set (mid-drag) the last results are reused, so the view keeps up.
     pub fn report(&mut self) -> &Report {
         if self.report.as_ref().is_none_or(|(v, _)| *v != self.version && !self.live) {
-            self.report = Some((self.version, check::run(&self.board)));
+            let (report, gravity) = mantis_sim::check(&self.board);
+            self.report = Some((self.version, report));
+            self.gravity = gravity.map(Arc::new);
         }
         &self.report.as_ref().unwrap().1
+    }
+
+    /// The gravity test behind the fastening checks, for the current board. `None` when
+    /// there is nothing that could come loose.
+    pub fn gravity(&mut self) -> Option<Arc<mantis_sim::Report>> {
+        self.report();
+        self.gravity.clone()
     }
 
     pub fn save(&self) -> anyhow::Result<()> {

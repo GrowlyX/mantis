@@ -211,6 +211,8 @@ impl Workspace {
                     }
                 }
                 Some(("tab", "parts")) => self.tab = Tab::Parts,
+                // Replay the gravity test: `gravity=worst` or `gravity=4` for one way up.
+                Some(("gravity", way)) => self.gravity(way.parse().ok(), cx),
                 // Take hold of a wire and pull it toward a point, as a drag would,
                 // once the first frame has been drawn.
                 Some(("pull", spec)) => {
@@ -551,6 +553,18 @@ impl Workspace {
         }
     }
 
+    /// Replay the gravity test in the view, starting with the way up that shows the most.
+    fn gravity(&mut self, way: Option<usize>, cx: &mut Context<Self>) {
+        self.menu = None;
+        if let Ok(mut s) = self.session.lock()
+            && let Some(report) = s.gravity()
+        {
+            let run = way.unwrap_or_else(|| report.worst_run());
+            self.view.borrow_mut().start_play(&s.board, s.version, report, run);
+        }
+        cx.notify();
+    }
+
     // Pointer ----------------------------------------------------------------------
 
     fn stage_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -562,8 +576,10 @@ impl Workspace {
         let left = ev.button == MouseButton::Left;
         // Dragging what is already selected moves it; anything else moves the camera.
         let under = Self::subject(self.view.borrow().pick_at(ev.position));
-        let grab = if left && !ev.modifiers.shift { self.begin_grab(ev.position, under) } else { None };
-        let wire = if left && !flat && grab.is_none() { self.grab_wire(ev.position) } else { None };
+        // A replay is for looking at: the pointer only moves the camera.
+        let replaying = self.view.borrow().play.is_some();
+        let grab = if left && !ev.modifiers.shift && !replaying { self.begin_grab(ev.position, under) } else { None };
+        let wire = if left && !flat && grab.is_none() && !replaying { self.grab_wire(ev.position) } else { None };
         self.drag = Some(Drag { last: ev.position, moved: false, pan: flat || ev.modifiers.shift || !left, wire, grab });
     }
 
@@ -649,7 +665,7 @@ impl Workspace {
             self.end_grab(g, cx);
         }
         // A right-click that did not turn into a pan opens the menu for what is under it.
-        if ev.button == MouseButton::Right && d.as_ref().is_some_and(|d| !d.moved) {
+        if ev.button == MouseButton::Right && d.as_ref().is_some_and(|d| !d.moved) && self.view.borrow().play.is_none() {
             let target = Self::subject(self.view.borrow().pick_at(ev.position));
             if target != Pick::None {
                 self.view.borrow_mut().selected = target;
@@ -918,7 +934,8 @@ impl Workspace {
         let paint_view = self.view.clone();
         let mode = self.view.borrow().mode;
         let (case, exploded) = (self.view.borrow().case, self.view.borrow().exploded);
-        let has_case = self.session.lock().map(|s| s.board.enclosure.is_some()).unwrap_or(false);
+        let (has_case, testable) = self.session.lock().map(|s| (s.board.enclosure.is_some(), s.board.enclosure.is_some() || !s.board.mechanicals.is_empty())).unwrap_or((false, false));
+        let way = self.view.borrow().play.as_ref().map(|p| p.run);
         let selection = self.describe(self.view.borrow().selected);
         let stop = |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
 
@@ -946,6 +963,7 @@ impl Workspace {
             }))
             .on_action(cx.listener(|this, _: &Deselect, _, cx| {
                 this.menu = None;
+                this.view.borrow_mut().stop_play();
                 this.select(Pick::None, cx);
             }))
             .on_action(cx.listener(|this, _: &NudgeLeft, _, cx| this.nudge(-0.25, 0.0, cx)))
@@ -967,8 +985,15 @@ impl Workspace {
                     .flex()
                     .gap(px(8.))
                     .on_mouse_down(MouseButton::Left, stop)
-                    .child(self.segment("mode", &[(ViewMode::Realistic, "3D"), (ViewMode::Layout, "Copper")], mode, |this, m, _| this.view.borrow_mut().set_mode(m), cx))
-                    .when(has_case && mode == ViewMode::Realistic, |d| {
+                    .when_some(way, |d, way| {
+                        // While a gravity test is replayed, the toolbar picks which way up to watch.
+                        let ways = [(0usize, "Upright"), (1, "Upside down"), (2, "Front"), (3, "Back"), (4, "Left"), (5, "Right")];
+                        d.child(self.segment("way", &ways, way, |this, w, _| this.view.borrow_mut().show_way(w), cx)).when(has_case, |d| {
+                            d.child(self.segment("see", &[(CaseView::Closed, "Case"), (CaseView::Ghost, "Ghost")], if case == CaseView::Closed { CaseView::Closed } else { CaseView::Ghost }, |this, c, _| this.view.borrow_mut().case = c, cx))
+                        })
+                    })
+                    .when(way.is_none(), |d| d.child(self.segment("mode", &[(ViewMode::Realistic, "3D"), (ViewMode::Layout, "Copper")], mode, |this, m, _| this.view.borrow_mut().set_mode(m), cx)))
+                    .when(way.is_none() && has_case && mode == ViewMode::Realistic, |d| {
                         d.child(self.segment("case", &[(CaseView::Closed, "Case"), (CaseView::Ghost, "Ghost"), (CaseView::Hidden, "Board")], case, |this, c, _| this.view.borrow_mut().case = c, cx))
                             .child(self.segment("explode", &[(false, "Assembled"), (true, "Exploded")], exploded, |this, e, _| this.view.borrow_mut().exploded = e, cx))
                     }),
@@ -981,12 +1006,25 @@ impl Workspace {
                     .flex()
                     .gap(px(8.))
                     .on_mouse_down(MouseButton::Left, stop)
-                    .child(self.button("fit", "Fit", t.neutral).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.view.borrow_mut().refit();
-                        cx.notify();
-                    })))
-                    .child(self.button("route", "Route", t.neutral).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.route(cx))))
-                    .child(self.button("export", "Export", t.green).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export(cx)))),
+                    .when_some(way, |d, way| {
+                        d.child(self.button("replay", "Replay", t.neutral).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.view.borrow_mut().show_way(way);
+                            cx.notify();
+                        })))
+                        .child(self.button("done", "Done", t.accent).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.view.borrow_mut().stop_play();
+                            cx.notify();
+                        })))
+                    })
+                    .when(way.is_none(), |d| {
+                        d.when(testable, |d| d.child(self.button("gravity", "Gravity", t.neutral).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.gravity(None, cx)))))
+                            .child(self.button("fit", "Fit", t.neutral).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.view.borrow_mut().refit();
+                                cx.notify();
+                            })))
+                            .child(self.button("route", "Route", t.neutral).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.route(cx))))
+                            .child(self.button("export", "Export", t.green).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export(cx))))
+                    }),
             )
             .children(self.render_menu(cx))
             .when_some(selection, |d, (label, detail, why)| {

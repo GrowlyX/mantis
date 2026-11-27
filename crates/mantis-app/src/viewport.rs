@@ -42,6 +42,22 @@ pub struct LiveWire {
 }
 
 /// Everything the view remembers between frames.
+/// A gravity test being replayed in place of the live board.
+pub struct Play {
+    pub report: Arc<mantis_sim::Report>,
+    /// Which way up is showing.
+    pub run: usize,
+    started: std::time::Instant,
+    replay: mantis_render::replay::Replay,
+    /// The board version the test was run on. A change to the board ends the replay.
+    version: u64,
+    see_through: bool,
+    /// The camera and case view to go back to.
+    before: (Option<Camera>, CaseView),
+    /// True once the last frame has been drawn, so no more are asked for.
+    settled: bool,
+}
+
 pub struct Viewport {
     pub mode: ViewMode,
     /// How the enclosure is drawn, and whether its pieces are pulled apart.
@@ -53,6 +69,7 @@ pub struct Viewport {
     /// The object being dragged. It is drawn in the overlay so the scene stays put.
     pub dragging: Pick,
     pub live: Option<LiveWire>,
+    pub play: Option<Play>,
     /// Counts simulated frames, so each one is drawn.
     tick: u64,
     /// Where the view sits in the window, in logical pixels.
@@ -86,6 +103,7 @@ impl Viewport {
             hovered: Pick::None,
             dragging: Pick::None,
             live: None,
+            play: None,
             tick: 0,
             bounds: Bounds::default(),
             scale: 2.0,
@@ -106,6 +124,46 @@ impl Viewport {
         if self.mode != mode {
             self.mode = mode;
             self.camera = None;
+        }
+    }
+
+    /// Replay a gravity test, starting with one way up. The case is drawn see-through when
+    /// something moves inside it, since a closed case would hide exactly that.
+    pub fn start_play(&mut self, board: &mantis_core::Board, version: u64, report: Arc<mantis_sim::Report>, run: usize) {
+        let before = self.play.take().map(|p| p.before).unwrap_or((self.camera, self.case));
+        if report.moves_inside() || self.case == CaseView::Hidden {
+            self.case = CaseView::Ghost;
+        }
+        self.mode = ViewMode::Realistic;
+        self.exploded = false;
+        self.live = None;
+        self.selected = Pick::None;
+        let see_through = self.case == CaseView::Ghost;
+        let replay = mantis_render::replay::Replay::new(board, &self.models, &report, see_through);
+        self.play = Some(Play { report, run, started: std::time::Instant::now(), replay, version, see_through, before, settled: false });
+        self.show_way(run);
+    }
+
+    /// Show another way up, or the same one again from the start.
+    pub fn show_way(&mut self, run: usize) {
+        let (w, h) = self.device_size();
+        let from = self.camera.unwrap_or_else(|| Camera::fit(100.0, 60.0, w as f32 / h as f32, false));
+        if let Some(play) = self.play.as_mut() {
+            play.run = run.min(5);
+            play.started = std::time::Instant::now();
+            play.settled = false;
+            self.camera = Some(play.replay.camera(&play.report, play.run, from, w as f32 / h as f32));
+            self.tick += 1;
+        }
+    }
+
+    /// Go back to the live board.
+    pub fn stop_play(&mut self) {
+        if let Some(play) = self.play.take() {
+            (self.camera, self.case) = play.before;
+            self.scene = None;
+            self.wires = None;
+            self.key = None;
         }
     }
 
@@ -158,6 +216,10 @@ impl Viewport {
         self.scale = scale;
         let (w, h) = self.device_size();
         let Ok(s) = session.lock() else { return };
+        // A replay shows the board as it was tested; once the board changes it is out of date.
+        if self.play.as_ref().is_some_and(|p| p.version != s.version) {
+            self.stop_play();
+        }
         let (bw, bh) = (to_mm(s.board.outline.w) as f32, to_mm(s.board.outline.h) as f32);
         let camera = *self.camera.get_or_insert_with(|| Camera::fit(bw, bh, w as f32 / h as f32, self.mode == ViewMode::Layout));
         // Models already on disk load here; anything else is fetched in the background.
@@ -182,7 +244,26 @@ impl Viewport {
         }
         // The scene is rebuilt and uploaded only when the board or the view of it changes.
         let opts = SceneOptions { mode: self.mode, case: self.case, explode: if self.exploded { 16.0 } else { 0.0 }, wires: false, hide: self.dragging };
-        if self.scene.as_ref().is_none_or(|(v, o, n, _)| *v != s.version || *o != opts || *n != self.models.len()) {
+        if let Some(play) = self.play.as_mut() {
+            let see_through = self.case != CaseView::Closed;
+            if play.see_through != see_through {
+                play.replay = mantis_render::replay::Replay::new(&s.board, &self.models, &play.report, see_through);
+                play.see_through = see_through;
+            }
+            let moment = play.report.runs[play.run].at(play.started.elapsed().as_secs_f32());
+            // The table is a shade off the background, lighter on dark and darker on light.
+            let table = stage.map(|c| if stage[1] > 128 { c.saturating_sub(16) } else { c.saturating_add(12) });
+            let scene = play.replay.frame(&play.report, play.run, &moment, table);
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.set_scene(&scene);
+                gpu.set_overlay(&Scene::default());
+            }
+            play.settled = moment.done;
+            // Marked with versions no board has, so the live scene is rebuilt when the replay ends.
+            self.scene = Some((u64::MAX, opts, usize::MAX, scene));
+            self.wires = Some((u64::MAX, u64::MAX, Pick::None, Scene::default()));
+        }
+        if self.play.is_none() && self.scene.as_ref().is_none_or(|(v, o, n, _)| *v != s.version || *o != opts || *n != self.models.len()) {
             let scene = build_scene(&s.board, &opts, &self.models);
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.set_scene(&scene);
@@ -210,7 +291,7 @@ impl Viewport {
             self.wires = Some((u64::MAX, u64::MAX, Pick::None, overlay));
         }
         // Wires are re-solved whenever one moves; that is all a drag has to redo.
-        if self.live.is_none() && self.wires.as_ref().is_none_or(|(v, wv, d, _)| *v != s.version || *wv != s.wire_version || *d != self.dragging) {
+        if self.play.is_none() && self.live.is_none() && self.wires.as_ref().is_none_or(|(v, wv, d, _)| *v != s.version || *wv != s.wire_version || *d != self.dragging) {
             let cavity = self.scene.as_ref().and_then(|x| x.3.cavity);
             let mut wires = if self.mode == ViewMode::Realistic { build_wires(&s.board, cavity) } else { Scene::default() };
             // Whatever is being dragged is drawn here too, at its current position.
@@ -292,7 +373,7 @@ impl Viewport {
 
     /// Ask for another frame while something is in motion.
     pub fn animating(&mut self) -> bool {
-        if self.live.is_some() {
+        if self.live.is_some() || self.play.as_ref().is_some_and(|p| !p.settled) {
             self.tick += 1;
             true
         } else {

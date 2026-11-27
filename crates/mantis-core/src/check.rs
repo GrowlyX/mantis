@@ -31,7 +31,7 @@ pub struct Diagnostic {
     pub waived: Option<String>,
 }
 
-pub const TIERS: [(u8, &str, &str); 7] = [
+pub const TIERS: [(u8, &str, &str); 8] = [
     (1, "Integrity", "exact check of the board data"),
     (2, "Part data", "compared against the stored vendor data"),
     (3, "Hardware contract", "rule-based"),
@@ -39,6 +39,7 @@ pub const TIERS: [(u8, &str, &str); 7] = [
     (5, "Power", "calculated, not simulated"),
     (6, "Manufacturing", "geometry checked against the fab's published limits"),
     (7, "Enclosure and wiring", "fit and process rules, not a tolerance analysis"),
+    (8, "Fastening", "simulated under gravity six ways up, not shock or vibration"),
 ];
 
 /// Hard manufacturing limits for one fab service.
@@ -114,6 +115,13 @@ impl Report {
     pub fn tier(&self, t: u8) -> impl Iterator<Item = &Diagnostic> {
         self.diagnostics.iter().filter(move |d| d.tier == t)
     }
+    /// Add a finding from a check that runs outside this module, honouring the board's waivers.
+    pub fn add(&mut self, board: &Board, tier: u8, check: &'static str, severity: Severity, subject: &str, message: String) {
+        let waived = board.waivers.iter().find(|w| w.check == check && (w.subject == subject || w.subject == "*")).map(|w| w.reason.clone());
+        self.diagnostics.push(Diagnostic { tier, check, severity, message, subject: subject.to_string(), at: None, waived });
+        self.diagnostics.sort_by(|a, b| (a.tier, a.severity, &a.subject).cmp(&(b.tier, b.severity, &b.subject)));
+    }
+
     pub fn tier_worst(&self, t: u8) -> Option<Severity> {
         self.tier(t).filter(|d| d.waived.is_none()).map(|d| d.severity).min()
     }

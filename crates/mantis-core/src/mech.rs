@@ -242,6 +242,9 @@ pub struct CasePart {
     pub datum: Datum,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fab: Option<Fabrication>,
+    /// What fixes a separate piece in place when its shape alone does not: glue, a press fit, tape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::board::Hold>,
     pub solids: Vec<Solid>,
     pub why: String,
 }
@@ -323,7 +326,26 @@ pub struct Spacer {
     pub z0: f64,
     pub z1: f64,
     pub radius: f64,
+    /// Diameter of the hole through it.
+    pub bore: f64,
+    /// True when the hole is tapped, so a screw holds in it.
+    pub threaded: bool,
+    /// Length of the threaded stud standing up from its top; zero for none.
+    pub stud: f64,
     pub explode: f32,
+}
+
+/// One separately moving thing in the assembled product.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Member {
+    /// The board with everything soldered to it.
+    Board,
+    /// An enclosure piece, by its index in [`Assembly::pieces`].
+    Piece(usize),
+    Fastener(usize),
+    Spacer(usize),
+    /// An off-board item, by its index in the board's list.
+    Item(usize),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -906,7 +928,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
                 let ring = posts.iter().fold(empty(), |acc, p| acc.union(&circle(p[0], p[1], post_r).difference(&circle(p[0], p[1], through / 2.0))));
                 if spec.bottom.process == Process::LaserCut {
                     for p in &posts {
-                        asm.spacers.push(Spacer { pos: *p, z0: 0.0, z1: ceiling, radius: thread / 2.0 + 1.2, explode: 0.5 });
+                        asm.spacers.push(Spacer { pos: *p, z0: 0.0, z1: ceiling, radius: thread / 2.0 + 1.2, bore: through, threaded: false, stud: 0.0, explode: 0.5 });
                     }
                     asm.hardware.push(Hardware { item: format!("{thread_name} clearance spacer, {ceiling:.1} mm, unthreaded"), qty: posts.len() });
                 } else {
@@ -925,7 +947,13 @@ pub fn build(board: &Board) -> Option<Assembly> {
         CaseStyle::Sandwich => {
             // Standard spacer lengths decide the gaps.
             let below = SPACER_LENGTHS.iter().find(|l| **l >= standoff - 0.01).copied().unwrap_or(standoff);
-            let above = SPACER_LENGTHS.iter().find(|l| **l >= ceiling - 0.01).copied().unwrap_or(ceiling);
+            // The lower standoff has a stud that passes through the board into the upper one, which
+            // is what clamps the board. The upper one must be long enough for that stud and for the
+            // top screw coming the other way.
+            const STUD: f64 = 6.0;
+            let (top_len, bot_len) = (SCREW_LENGTHS.iter().find(|l| **l >= lid + 3.0).copied().unwrap_or(6.0), SCREW_LENGTHS.iter().find(|l| **l >= floor + 3.0).copied().unwrap_or(6.0));
+            let room = (STUD - t) + (top_len - lid) + 0.3;
+            let above = SPACER_LENGTHS.iter().find(|l| **l >= (ceiling - 0.01).max(room)).copied().unwrap_or(ceiling.max(room));
             if above - ceiling > 0.3 {
                 asm.notes.push(format!("Top plate sits on {above:.0} mm spacers, {:.1} mm above the ideal height", above - ceiling));
             }
@@ -953,15 +981,14 @@ pub fn build(board: &Board) -> Option<Assembly> {
             if spec.lid_head == ScrewHead::Countersunk {
                 asm.notes.push("Flat sheet cannot take a countersink, so the plates use pan head screws".into());
             }
-            let (top_len, bot_len) = (SCREW_LENGTHS.iter().find(|l| **l >= lid + 3.0).copied().unwrap_or(6.0), SCREW_LENGTHS.iter().find(|l| **l >= floor + 3.0).copied().unwrap_or(6.0));
             for p in &posts {
-                asm.spacers.push(Spacer { pos: *p, z0: -t - standoff, z1: -t, radius: thread / 2.0 + 1.4, explode: -0.5 });
-                asm.spacers.push(Spacer { pos: *p, z0: 0.0, z1: ceiling, radius: thread / 2.0 + 1.4, explode: 0.5 });
+                asm.spacers.push(Spacer { pos: *p, z0: -t - standoff, z1: -t, radius: thread / 2.0 + 1.4, bore: thread, threaded: true, stud: STUD, explode: -0.5 });
+                asm.spacers.push(Spacer { pos: *p, z0: 0.0, z1: ceiling, radius: thread / 2.0 + 1.4, bore: thread, threaded: true, stud: 0.0, explode: 0.5 });
                 asm.fasteners.push(Fastener { pos: *p, thread: thread_name.clone(), head, seat: ceiling + lid, down: true, length: top_len, explode: 2.0 });
                 asm.fasteners.push(Fastener { pos: *p, thread: thread_name.clone(), head, seat: -t - standoff - floor, down: false, length: bot_len, explode: -2.0 });
             }
             if !posts.is_empty() {
-                asm.hardware.push(Hardware { item: format!("{thread_name} threaded hex standoff, female-female, {below:.0} mm"), qty: posts.len() });
+                asm.hardware.push(Hardware { item: format!("{thread_name} threaded hex standoff, male-female, {below:.0} mm with a {STUD:.0} mm stud"), qty: posts.len() });
                 asm.hardware.push(Hardware { item: format!("{thread_name} threaded hex standoff, female-female, {above:.0} mm"), qty: posts.len() });
                 if (top_len - bot_len).abs() < 0.01 {
                     asm.hardware.push(Hardware { item: screw_name(top_len, head), qty: posts.len() * 2 });
@@ -1340,12 +1367,12 @@ mod tests {
         let lid_volume = plain.pieces[1].volume_mm3();
         // A vent slot through the lid.
         let slot = Solid { cut: true, profile: Profile::Rect { w: mm(8.0), l: mm(1.5), r: mm(0.7) }, at: Pt::mm(17.0, 40.0), rot: 0, z: [mm(-3.0), mm(0.0)] };
-        s.parts.push(CasePart { name: "Vent".into(), part_of: PartOf::Top, anchor: None, datum: Datum::LidTop, fab: None, solids: vec![slot], why: String::new() });
+        s.parts.push(CasePart { name: "Vent".into(), part_of: PartOf::Top, anchor: None, datum: Datum::LidTop, fab: None, held: None, solids: vec![slot], why: String::new() });
         // A foot stuck under the tray, and a block that wrongly sits inside the lid.
         let disc = |z: [f64; 2]| Solid { cut: false, profile: Profile::Circle { d: mm(6.0) }, at: Pt::mm(17.0, 25.0), rot: 0, z: [mm(z[0]), mm(z[1])] };
-        s.parts.push(CasePart { name: "Foot".into(), part_of: PartOf::New, anchor: None, datum: Datum::Floor, fab: None, solids: vec![disc([-4.0, -2.0])], why: String::new() });
-        s.parts.push(CasePart { name: "Plug".into(), part_of: PartOf::New, anchor: None, datum: Datum::LidTop, fab: None, solids: vec![disc([-2.0, 1.0])], why: String::new() });
-        s.parts.push(CasePart { name: "Lost".into(), part_of: PartOf::New, anchor: Some("U99".into()), datum: Datum::LidTop, fab: None, solids: vec![disc([0.0, 1.0])], why: String::new() });
+        s.parts.push(CasePart { name: "Foot".into(), part_of: PartOf::New, anchor: None, datum: Datum::Floor, fab: None, held: None, solids: vec![disc([-4.0, -2.0])], why: String::new() });
+        s.parts.push(CasePart { name: "Plug".into(), part_of: PartOf::New, anchor: None, datum: Datum::LidTop, fab: None, held: None, solids: vec![disc([-2.0, 1.0])], why: String::new() });
+        s.parts.push(CasePart { name: "Lost".into(), part_of: PartOf::New, anchor: Some("U99".into()), datum: Datum::LidTop, fab: None, held: None, solids: vec![disc([0.0, 1.0])], why: String::new() });
         b.enclosure = Some(s);
         let a = build(&b).unwrap();
         assert_eq!(a.pieces.len(), 4);

@@ -600,7 +600,7 @@ mod tests {
 
     fn board() -> Board {
         let mut b = crate::blocks::demo_board(&crate::parts::Library::builtin()).unwrap();
-        b.mechanicals.push(Mechanical { name: "Battery".into(), kind: MechKind::Battery, pos: Pt::mm(17.0, 25.0), rot: 0, size: [mm(20.0), mm(12.0), mm(5.0)], side: Layer::Bottom, gap: mm(0.5), attached_to: None, part: String::new(), why: String::new() });
+        b.mechanicals.push(Mechanical { name: "Battery".into(), kind: MechKind::Battery, pos: Pt::mm(17.0, 25.0), rot: 0, size: [mm(20.0), mm(12.0), mm(5.0)], side: Layer::Bottom, gap: mm(0.5), attached_to: None, held: None, part: String::new(), why: String::new() });
         b
     }
 

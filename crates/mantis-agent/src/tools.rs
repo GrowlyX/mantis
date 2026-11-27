@@ -5,7 +5,7 @@
 
 use crate::session::Session;
 use anyhow::{Context, Result, anyhow, bail};
-use mantis_core::board::{Layer, MechKind, Mechanical, MountHole, NetKind, ScrewHead, Waiver};
+use mantis_core::board::{Hold, Layer, MechKind, Mechanical, MountHole, NetKind, ScrewHead, Waiver};
 use mantis_core::check::Severity;
 use mantis_core::geom::{Pt, mm, to_mm};
 use mantis_core::mech::{self, ButtonCap, CasePart, CaseStyle, Datum, EnclosureSpec, Fabrication, LidHole, PartOf, Process, Profile, Solid, WallOpening};
@@ -84,6 +84,7 @@ pub fn definitions() -> Vec<Value> {
                 "side": {"type": "string", "enum": ["top", "bottom"]},
                 "rotation": {"type": "integer", "description": "Degrees; multiples of 90"},
                 "attached_to": text("Reference designator of the header or connector it plugs into, if any"),
+                "held_by": {"type": "object", "description": "What fixes it in place when it is not plugged into a connector, e.g. a battery stuck to the tray floor. It must touch what it is held to (within 1 mm).", "properties": {"to": text("`board`, or an enclosure piece by name: Tray, Lid, or a custom part"), "with": text("The means, e.g. double-sided foam tape, VHB tape, hot glue, a cable tie, two M2 screws")}, "required": ["to", "with"], "additionalProperties": false},
                 "part": text("What to buy: part number, LCSC code, or a precise description with its dimensions source"),
                 "why": text("One sentence on its role and where the dimensions come from"),
             }),
@@ -179,6 +180,7 @@ pub fn definitions() -> Vec<Value> {
                         "additionalProperties": false,
                     },
                 },
+                "held_by": {"type": "object", "description": "For a new piece that its shape alone does not keep in place, e.g. a stick-on foot or a glued bezel: what fixes it. It must touch what it is held to.", "properties": {"to": text("`board`, or an enclosure piece by name: Tray, Lid, or another custom part"), "with": text("The means, e.g. adhesive, a press fit, double-sided tape")}, "required": ["to", "with"], "additionalProperties": false},
                 "process": {"type": "string", "enum": ["3d_print", "laser_cut", "cnc"], "description": "For a new piece. Default: as the lid or tray it sits nearest"},
                 "material": text("Material for a new piece"),
                 "color": text("Colour for a new piece"),
@@ -266,7 +268,13 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool("inspect", "Explain one component or net in detail: the part, its pins and nets, why it is there, where its data came from, price and stock.", json!({"target": text("A reference designator such as U2, or a net name such as +3V3")}), &["target"]),
         tool("autoroute", "Route every net on two layers. Returns what routed and what did not. Always run the checks afterwards.", json!({}), &[]),
-        tool("run_checks", "Run every verification tier and return the diagnostics. Export is blocked while any error is unwaived.", json!({}), &[]),
+        tool("run_checks", "Run every verification tier and return the diagnostics. Export is blocked while any error is unwaived. Tier 8, fastening, is the gravity test; call gravity_test for its detail.", json!({}), &[]),
+        tool(
+            "gravity_test",
+            "Simulate the assembled product under gravity to find anything that is not fastened. Every piece is a rigid body with its real shape: the board with its soldered parts, each enclosure piece, each screw and spacer, each off-board item, each cap and custom part. Things are joined only where something joins them: a screw to the piece or standoff its thread holds in, whatever that screw's head clamps, an item to the connector it is plugged into (attached_to) or to what it is stuck to (held_by). Everything else is held by shape alone or not at all. The board is held still and the product is turned six ways up; what is free to move, moves. Returns, for each body, how far it moved each way up and a verdict: held, rattles (captive with a little play, normal for a button cap), shifts (moves out of place inside the product) or falls_out. Fix anything that shifts or falls out, then run it again. It is a rigid-body simulation of gravity only: it says nothing about shock, vibration, or whether a press fit or adhesive is strong enough.",
+            json!({}),
+            &[],
+        ),
         tool(
             "waive_check",
             "Record a decision to accept a failing check. Only do this when the user has agreed and given a reason.",
@@ -287,6 +295,42 @@ pub fn definitions() -> Vec<Value> {
 
 fn need_str<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v.get(k).and_then(Value::as_str).with_context(|| format!("missing string field `{k}`"))
+}
+
+/// What an item or part is fixed to, when the call says.
+fn hold_from(v: &Value) -> Result<Option<Hold>> {
+    match v.get("held_by") {
+        Some(h) if h.is_object() => {
+            let (to, with) = (need_str(h, "to")?.trim().to_string(), need_str(h, "with")?.trim().to_string());
+            if to.is_empty() || with.is_empty() {
+                bail!("held_by needs both what it is held to and what holds it");
+            }
+            Ok(Some(Hold { to, with }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The gravity test, as Claude needs to read it.
+pub fn gravity_summary(s: &mut Session) -> Value {
+    let Some(r) = s.gravity() else { return json!({"tested": false, "reason": "There is no enclosure and no off-board item, so nothing can come loose: everything is soldered to the board."}) };
+    let ways: Vec<&str> = mantis_sim::WAYS.iter().map(|w| w.0).collect();
+    let bodies: Vec<Value> = r
+        .bodies
+        .iter()
+        .map(|b| {
+            let moved: serde_json::Map<String, Value> = ways.iter().zip(b.moved).map(|(w, d)| (w.to_string(), json!((d as f64 * 10.0).round() / 10.0))).collect();
+            json!({
+                "body": b.name,
+                "moves_with_it": b.with,
+                "verdict": if b.anchor { "held still for the test" } else { match b.verdict { mantis_sim::Verdict::Held => "held", mantis_sim::Verdict::Rattles => "rattles", mantis_sim::Verdict::Shifts => "shifts", mantis_sim::Verdict::FallsOut => "falls_out" } },
+                "moved_mm": moved,
+                "finding": b.finding,
+            })
+        })
+        .collect();
+    let loose: Vec<&str> = r.loose().iter().map(|b| b.name.as_str()).collect();
+    json!({"tested": true, "loose": loose, "bodies": bodies, "notes": r.notes, "limits": "Gravity only, rigid bodies, six orientations. Not shock, vibration, or the strength of tape, glue or a press fit."})
 }
 
 /// A list of names, given as an array or as one string.
@@ -682,6 +726,7 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
                 side: if input.get("side").and_then(Value::as_str) == Some("bottom") { Layer::Bottom } else { Layer::Top },
                 gap,
                 attached_to: input.get("attached_to").and_then(Value::as_str).filter(|v| !v.is_empty()).map(String::from),
+                held: hold_from(input)?,
                 part: need_str(input, "part")?.to_string(),
                 why: need_str(input, "why")?.to_string(),
             };
@@ -939,7 +984,7 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
             if part_of == PartOf::New && solids.iter().all(|x| x.cut) {
                 bail!("a new piece needs at least one `add` solid; to cut the lid or tray, use part_of lid or tray");
             }
-            let part = CasePart { name: name.clone(), part_of, anchor, datum, fab: fab_override(input, &["3d_print", "laser_cut", "cnc"])?, solids, why: need_str(input, "why")?.to_string() };
+            let part = CasePart { name: name.clone(), part_of, anchor, datum, fab: fab_override(input, &["3d_print", "laser_cut", "cnc"])?, held: hold_from(input)?, solids, why: need_str(input, "why")?.to_string() };
             s.edit(|b, _| {
                 let spec = b.enclosure.as_mut().context("no enclosure")?;
                 spec.parts.retain(|p| p.name != part.name);
@@ -1245,6 +1290,7 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
             Ok(json!({"routing": report, "checks": check_summary(s)}))
         }
         "run_checks" => Ok(diagnostics(s)),
+        "gravity_test" => Ok(gravity_summary(s)),
         "waive_check" => {
             let w = Waiver { check: need_str(input, "check")?.to_string(), subject: need_str(input, "subject")?.to_string(), reason: need_str(input, "reason")?.to_string() };
             if w.reason.trim().len() < 8 {
@@ -1305,5 +1351,5 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
 
 /// True for tools that can change the board, so the view knows to redraw.
 pub fn mutates(name: &str) -> bool {
-    !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "read_datasheet" | "get_enclosure" | "inspect" | "run_checks" | "quote" | "export_pcbway")
+    !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "read_datasheet" | "get_enclosure" | "inspect" | "run_checks" | "gravity_test" | "quote" | "export_pcbway")
 }

@@ -8,8 +8,9 @@
 #[cfg(target_os = "macos")]
 pub mod gpu;
 mod scene;
+pub mod replay;
 
-pub use scene::{CaseView, Scene, SceneOptions, Tri, ViewMode, build_object, build_scene, build_wires, build_wires_except, wire_tube};
+pub use scene::{CaseView, Scene, SceneOptions, Tri, ViewMode, build_object, build_scene, build_wires, build_wires_except, posed, slab_under, wire_tube};
 
 /// What a pixel belongs to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

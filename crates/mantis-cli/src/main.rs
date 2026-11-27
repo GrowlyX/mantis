@@ -1,7 +1,7 @@
 //! Headless Mantis: build, route, check and export without the app.
 
 use anyhow::{Result, bail};
-use mantis_core::check::{self, Severity, TIERS};
+use mantis_core::check::{Severity, TIERS};
 use mantis_core::{Board, Library, blocks, route};
 use mantis_fab::{ExportOptions, export_pcbway, pricing};
 use mantis_agent::{Agent, AgentEvent, ModelChoice, Session};
@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli add <board.mantis> <LCSC code> <x> <y> [rot]\n                                          place a part\n  mantis-cli tool <board.mantis> <tool> <json>\n                                          run one agent tool by hand\n  mantis-cli pull <board.mantis> <wire> <x,y,z>\n                                          drag a wire toward a point, as the app does\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli upgrade <board.mantis>       attach 3D models and datasheets to parts that lack them\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
+        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli add <board.mantis> <LCSC code> <x> <y> [rot]\n                                          place a part\n  mantis-cli tool <board.mantis> <tool> <json>\n                                          run one agent tool by hand\n  mantis-cli pull <board.mantis> <wire> <x,y,z>\n                                          drag a wire toward a point, as the app does\n  mantis-cli gravity <board.mantis>       turn the product each way up and list what comes loose\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli upgrade <board.mantis>       attach 3D models and datasheets to parts that lack them\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
     );
     std::process::exit(2)
 }
 
 fn print_report(board: &Board) -> usize {
-    let report = check::run(board);
+    let report = mantis_sim::check(board).0;
     for (tier, name, method) in TIERS {
         let worst = report.tier_worst(tier);
         let mark = match worst {
@@ -139,6 +139,44 @@ fn main() -> Result<()> {
             w.waypoints = holds.iter().map(|h| h.1).collect();
             w.shape = rope.pts.clone();
             b.save(path)?;
+        }
+        "gravity" => {
+            // Turn the product each way up and report what does not stay put.
+            let b = Board::load(path)?;
+            let r = mantis_sim::gravity_test(&b);
+            println!("{:<30} {:<12} {}", "", "", mantis_sim::WAYS.map(|w| format!("{:>12}", w.0)).join(""));
+            for body in &r.bodies {
+                let name = if body.with.is_empty() { body.name.clone() } else { format!("{} (+ {})", body.name, body.with) };
+                println!("{:<30.30} {:<12} {}", name, if body.anchor { "held still".to_string() } else { format!("{:?}", body.verdict) }, body.moved.map(|d| format!("{d:>9.1} mm")).join(""));
+            }
+            for body in r.bodies.iter().filter(|b| !b.finding.is_empty()) {
+                println!("- {}", body.finding);
+            }
+            for n in &r.notes {
+                println!("note: {n}");
+            }
+            println!("{} bodies, {} loose, computed in {:.2} s", r.bodies.len(), r.loose().len(), r.seconds);
+            // --frame out.png [--way N] [--at seconds]: draw one instant of the replay.
+            if let Some(i) = args.iter().position(|a| a == "--frame") {
+                let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
+                let run = value("--way").map(|v| v as usize).unwrap_or_else(|| r.worst_run()).min(5);
+                let mut models = mantis_fab::models::ModelStore::new();
+                mantis_fab::models::load_for_board(&b, &mut models, true);
+                let replay = mantis_render::replay::Replay::new(&b, &models, &r, r.moves_inside());
+                let (w, h) = (1400usize, 1000usize);
+                let moment = r.runs[run].at(value("--at").unwrap_or(60.0));
+                let scene = replay.frame(&r, run, &moment, [38, 40, 46]);
+                let cam = replay.camera(&r, run, Camera::fit(to_mm(b.outline.w) as f32, to_mm(b.outline.h) as f32, w as f32 / h as f32, false), w as f32 / h as f32);
+                let frame = match mantis_render::gpu::GpuRenderer::new() {
+                    Some(mut gpu) => {
+                        gpu.set_scene(&scene);
+                        gpu.render(&cam, w, h, &RenderOptions::default())
+                    }
+                    None => render(&scene, &cam, w, h, &RenderOptions::default()),
+                };
+                frame.save_png(Path::new(&args[i + 1]))?;
+                println!("drew {} at frame {} of {}", mantis_sim::WAYS[run].0, moment.frame, r.runs[run].frames.len() - 1);
+            }
         }
         "route" => {
             let mut b = Board::load(path)?;

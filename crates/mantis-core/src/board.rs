@@ -246,13 +246,31 @@ pub struct Mechanical {
     /// The component it plugs into, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_to: Option<String>,
+    /// What fixes it in place, when it is not just plugged in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Hold>,
     /// What to buy: a part number, an LCSC code or a description.
     #[serde(default)]
     pub part: String,
     pub why: String,
 }
 
+/// How an off-board item is fixed: stuck, clipped or screwed to something.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Hold {
+    /// `board`, or the name of an enclosure piece such as `Tray` or `Lid`.
+    pub to: String,
+    /// The means: double-sided foam tape, adhesive, a cable tie, two M2 screws.
+    pub with: String,
+}
+
 impl Mechanical {
+    /// Bottom and top of the item, millimetres from the board's top face.
+    pub fn span(&self, board_thickness: Nm) -> (f64, f64) {
+        let (lo, hi) = (crate::geom::to_mm(self.gap), crate::geom::to_mm(self.gap + self.size[2]));
+        if self.side == Layer::Top { (lo, hi) } else { (-crate::geom::to_mm(board_thickness) - hi, -crate::geom::to_mm(board_thickness) - lo) }
+    }
+
     pub fn rect(&self) -> Rect {
         let (w, h) = if self.rot.rem_euclid(180) == 90 { (self.size[1], self.size[0]) } else { (self.size[0], self.size[1]) };
         Rect::new(Pt::new(self.pos.x - w / 2, self.pos.y - h / 2), Pt::new(self.pos.x + w / 2, self.pos.y + h / 2))

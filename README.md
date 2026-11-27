@@ -10,6 +10,7 @@ Mantis is a native Mac app built entirely in Rust on [GPUI](https://www.gpui.rs)
 | --- | --- |
 | `mantis-core` | Board IR in integer nanometres, KiCad and EasyEDA footprint importers, part library, circuit blocks, auto-placer, two-layer autorouter, enclosures derived from the board (case, button caps, custom parts drawn as stacked prisms), wire physics, verification tiers |
 | `mantis-fab` | Gerber X2, Excellon, PCBWay BOM and centroid files, order sheet, live LCSC price and stock, any-part import |
+| `mantis-sim` | Gravity test: every piece, screw and off-board item as a rigid body, joined only where a thread, a plug or a stated fixing joins them |
 | `mantis-render` | 3D renderer with per-pixel picking: Metal on macOS, with a CPU rasteriser as fallback and reference; runs headless |
 | `mantis-agent` | Claude Opus 5.5 design agent through `aisdk`, with typed board tools |
 | `mantis-app` | The GPUI app |
@@ -36,7 +37,9 @@ mantis-cli chat board.mantis "add a status LED on IO10"
 
 ## What the checks mean
 
-Six tiers run on every change, and export is blocked while any error is unwaived. Tiers 1 and 2 are exact checks of stored data. Tiers 3 to 6 are rules and arithmetic against part data and PCBWay's published limits. Nothing is simulated, so a passing board is manufacturable as drawn, not proven to work.
+Eight tiers run on every change, and export is blocked while any error is unwaived. Tiers 1 and 2 are exact checks of stored data. Tiers 3 to 7 are rules and arithmetic against part data, PCBWay's published limits and the enclosure's fit. No circuit is simulated, so a passing board is manufacturable as drawn, not proven to work.
+
+Tier 8, fastening, is a rigid-body simulation: the assembled product is turned six ways up under gravity and anything that moves out of place is reported. It covers gravity only, not shock, vibration or the strength of tape and glue.
 
 ## Parts and prices
 
