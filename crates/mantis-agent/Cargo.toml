@@ -15,3 +15,6 @@ schemars = "1"
 mantis-core.workspace = true
 mantis-sim.workspace = true
 mantis-fab.workspace = true
+mantis-cad.workspace = true
+mantis-render.workspace = true
+base64 = "0.22"

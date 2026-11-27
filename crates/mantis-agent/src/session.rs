@@ -25,6 +25,8 @@ pub struct Session {
 
 impl Session {
     pub fn new(board: Board, path: Option<PathBuf>) -> Session {
+        // Boards with a CAD program draw their parts through the CAD crate.
+        mantis_cad::install();
         Session { board, lib: Library::builtin(), version: 1, path, live: false, wire_version: 0, undo: Vec::new(), report: None, gravity: None }
     }
 

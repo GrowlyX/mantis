@@ -296,6 +296,23 @@ pub enum Source {
     Cap(String),
     /// The custom part of this name.
     Part(String),
+    /// Drawn by the board's CAD program.
+    Program,
+}
+
+/// A piece as a true solid from the CAD kernel, already turned into what the rest of
+/// the app needs: triangles to draw and print, its measured volume, and a STEP file.
+#[derive(Clone, Debug, Default)]
+pub struct SolidData {
+    /// Outward-facing triangles, fine enough to print from.
+    pub tris: Vec<[[f32; 3]; 3]>,
+    /// A coarser skin of the same solid, for collision.
+    pub coarse: Vec<[[f32; 3]; 3]>,
+    pub volume: f64,
+    /// `[x0, y0, z0, x1, y1, z1]`.
+    pub bounds: [f64; 6],
+    /// The exact geometry as a STEP file, for machining and for other CAD tools.
+    pub step: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -304,6 +321,8 @@ pub struct Piece {
     pub source: Source,
     pub fab: Fabrication,
     pub slabs: Vec<Slab>,
+    /// Set when the piece is a kernel solid, in which case `slabs` is empty.
+    pub solid: Option<std::sync::Arc<SolidData>>,
     /// Which way it moves in an exploded view: -1 down, +1 up.
     pub explode: f32,
 }
@@ -375,6 +394,17 @@ pub struct Assembly {
     pub size: [f64; 3],
     /// The space inside a closed case: `[x0, y0, z0, x1, y1, z1]`.
     pub cavity: Option<[f64; 6]>,
+    /// Things known to be fixed to one another: a screw to the piece its thread holds in, a
+    /// piece to what it is glued to. Found by whatever generated the assembly.
+    pub joins: Vec<(Member, Member)>,
+}
+
+/// Runs a board's CAD program. Set once by the CAD crate, which this crate cannot depend on.
+pub type Generator = fn(&Board) -> Option<Assembly>;
+static GENERATOR: std::sync::OnceLock<Generator> = std::sync::OnceLock::new();
+
+pub fn set_generator(g: Generator) {
+    let _ = GENERATOR.set(g);
 }
 
 // Shapes -----------------------------------------------------------------------
@@ -538,11 +568,17 @@ fn slabs(features: &[Feature]) -> Vec<Slab> {
 
 impl Piece {
     pub fn volume_mm3(&self) -> f64 {
+        if let Some(s) = &self.solid {
+            return s.volume;
+        }
         self.slabs.iter().map(|s| s.region.unsigned_area() * (s.z1 - s.z0)).sum()
     }
 
     /// Lowest point, highest point and plan bounds: `[x0, y0, z0, x1, y1, z1]`.
     pub fn bounds(&self) -> [f64; 6] {
+        if let Some(s) = &self.solid {
+            return s.bounds;
+        }
         let mut b = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
         for s in &self.slabs {
             b[2] = b[2].min(s.z0);
@@ -559,12 +595,15 @@ impl Piece {
 
     /// True when the piece is one flat sheet, so it can be cut from stock.
     pub fn is_flat(&self) -> bool {
-        self.slabs.len() == 1
+        self.solid.is_none() && self.slabs.len() == 1
     }
 
     /// The outer skin as triangles with outward normals. Faces buried between
     /// two slabs are left out, so the result is a closed shell.
     pub fn mesh(&self) -> Vec<[[f32; 3]; 3]> {
+        if let Some(s) = &self.solid {
+            return s.tris.clone();
+        }
         let mut tris = Vec::new();
         let mut flat = |region: &Region, z: f64, up: bool| {
             for p in region.iter() {
@@ -613,7 +652,7 @@ const SPACER_LENGTHS: [f64; 13] = [3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 18
 const SHEET_THICKNESSES: [f64; 7] = [1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0];
 
 /// Drill size for cutting a thread, by thread diameter in millimetres.
-fn tap_drill(thread: f64) -> f64 {
+pub fn tap_drill(thread: f64) -> f64 {
     match (thread * 10.0).round() as i32 {
         16 => 1.25,
         20 => 1.6,
@@ -636,6 +675,10 @@ fn head_name(h: ScrewHead) -> &'static str {
 
 /// Build the enclosure for a board, or `None` when it has no enclosure spec.
 pub fn build(board: &Board) -> Option<Assembly> {
+    // A CAD program, when the board has one, is the whole of the mechanical design.
+    if board.cad.is_some() {
+        return GENERATOR.get().and_then(|g| g(board));
+    }
     let spec = board.enclosure.as_ref()?;
     let mut asm = Assembly::default();
     let mm = to_mm;
@@ -876,7 +919,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
                 tray.push(Feature { add: false, z0, z1, region: cut });
             }
             tray.extend(custom(PartOf::Bottom, &lv));
-            asm.pieces.push(Piece { name: "Tray".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: slabs(&tray), explode: -1.0 });
+            asm.pieces.push(Piece { name: "Tray".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: slabs(&tray), solid: None, explode: -1.0 });
 
             // Lid: a plate, with a post down to the board at each mounting hole when the process can make one.
             let integral_posts = spec.top.process != Process::LaserCut && ceiling > 0.8;
@@ -909,7 +952,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
                 problem(Severity::Warning, "case-countersink", "Lid", format!("The lid is too thin or the process cannot cut a countersink for {thread_name}; the heads will stand proud. Use a thicker lid or a pan head."));
             }
             top.extend(custom(PartOf::Top, &lv));
-            asm.pieces.push(Piece { name: "Lid".into(), source: Source::Case, fab: spec.top.clone(), slabs: slabs(&top), explode: 1.0 });
+            asm.pieces.push(Piece { name: "Lid".into(), source: Source::Case, fab: spec.top.clone(), slabs: slabs(&top), solid: None, explode: 1.0 });
 
             // One screw per hole clamps lid, board and tray together.
             match length {
@@ -932,7 +975,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
                     }
                     asm.hardware.push(Hardware { item: format!("{thread_name} clearance spacer, {ceiling:.1} mm, unthreaded"), qty: posts.len() });
                 } else {
-                    asm.pieces.push(Piece { name: "Lid spacers".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: vec![Slab { z0: 0.0, z1: ceiling, region: ring }], explode: 0.5 });
+                    asm.pieces.push(Piece { name: "Lid spacers".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: vec![Slab { z0: 0.0, z1: ceiling, region: ring }], solid: None, explode: 0.5 });
                     asm.notes.push(format!("The flat lid rests on {} spacers, {ceiling:.1} mm tall, made with the tray", posts.len()));
                 }
             }
@@ -975,8 +1018,8 @@ pub fn build(board: &Board) -> Option<Assembly> {
             levels = lv;
             bottom.extend(custom(PartOf::Bottom, &lv));
             top.extend(custom(PartOf::Top, &lv));
-            asm.pieces.push(Piece { name: "Bottom plate".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: slabs(&bottom), explode: -1.0 });
-            asm.pieces.push(Piece { name: "Top plate".into(), source: Source::Case, fab: spec.top.clone(), slabs: slabs(&top), explode: 1.0 });
+            asm.pieces.push(Piece { name: "Bottom plate".into(), source: Source::Case, fab: spec.bottom.clone(), slabs: slabs(&bottom), solid: None, explode: -1.0 });
+            asm.pieces.push(Piece { name: "Top plate".into(), source: Source::Case, fab: spec.top.clone(), slabs: slabs(&top), solid: None, explode: 1.0 });
             let head = if spec.lid_head == ScrewHead::Countersunk { ScrewHead::Pan } else { spec.lid_head };
             if spec.lid_head == ScrewHead::Countersunk {
                 asm.notes.push("Flat sheet cannot take a countersink, so the plates use pan head screws".into());
@@ -1053,7 +1096,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
             "sits flush with the lid".to_string()
         };
         asm.notes.push(format!("{name} rests on the actuator {:.1} mm above the board, {stands} and is kept in by a {flange_t:.1} mm flange under the lid with {CAP_PLAY} mm of play", c.seat));
-        asm.pieces.push(Piece { name, source: Source::Cap(cap.refdes.clone()), fab, slabs: slabs(&f), explode: 0.5 });
+        asm.pieces.push(Piece { name, source: Source::Cap(cap.refdes.clone()), fab, slabs: slabs(&f), solid: None, explode: 0.5 });
     }
     if !caps.is_empty() {
         asm.notes.push("Print caps top face down, so the face that is pressed comes off the bed smooth".into());
@@ -1078,7 +1121,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
             -0.5
         };
         let fab = part.fab.clone().unwrap_or_else(|| printed(if explode > 0.0 { &spec.top } else { &spec.bottom }));
-        asm.pieces.push(Piece { name: part.name.clone(), source: Source::Part(part.name.clone()), fab, slabs: stack, explode });
+        asm.pieces.push(Piece { name: part.name.clone(), source: Source::Part(part.name.clone()), fab, slabs: stack, solid: None, explode });
     }
 
     // Fitted parts must not occupy the same space as the case, each other, or what is on the board.
@@ -1097,7 +1140,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
         let own = match &piece.source {
             Source::Cap(r) => Some(r.clone()),
             Source::Part(n) => spec.parts.iter().find(|p| &p.name == n).and_then(|p| p.anchor.clone()),
-            Source::Case => None,
+            Source::Case | Source::Program => None,
         };
         let bb = piece.bounds();
         let apart = |o: [f64; 6]| o[0] >= bb[3] || o[3] <= bb[0] || o[1] >= bb[4] || o[4] <= bb[1] || o[2] >= bb[5] || o[5] <= bb[2];

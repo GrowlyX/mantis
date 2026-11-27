@@ -318,6 +318,30 @@ fn slab_hulls(region: &Region, z0: f64, z1: f64, out: &mut Vec<Hull>) {
     }
 }
 
+/// The surface of a solid as a skin of thin wedges, one under each triangle. Bodies meet at
+/// their surfaces, so a skin collides as the solid would, whatever its shape, holes included.
+fn skin_hulls(tris: &[[[f32; 3]; 3]], out: &mut Vec<Hull>) {
+    const DEPTH: f32 = 0.6;
+    for t in tris {
+        let (a, b, c) = (t[0], t[1], t[2]);
+        let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let twice_area = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let edge = |p: [f32; 3], q: [f32; 3]| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+        let longest = edge(a, b).max(edge(b, c)).max(edge(c, a));
+        if longest < 1e-6 || twice_area / longest < 0.02 {
+            continue;
+        }
+        let inward = n.map(|x| -x / twice_area * DEPTH);
+        let mut h = Vec::with_capacity(6);
+        for p in [a, b, c] {
+            h.push(p);
+            h.push([p[0] + inward[0], p[1] + inward[1], p[2] + inward[2]]);
+        }
+        out.push(h);
+    }
+}
+
 /// Smallest gap between a box and any solid of a part, measured between bounding boxes.
 fn gap_to(part: &Part, b: [f32; 6]) -> f32 {
     part.hulls
@@ -414,10 +438,13 @@ fn setup(board: &Board, asm: Option<&Assembly>) -> Setup {
             for s in &piece.slabs {
                 slab_hulls(&s.region, s.z0, s.z1, &mut hulls);
             }
+            if let Some(solid) = &piece.solid {
+                skin_hulls(&solid.coarse, &mut hulls);
+            }
             let kind = match piece.source {
                 Source::Case => Kind::Case,
                 Source::Cap(_) => Kind::Cap,
-                Source::Part(_) => Kind::CustomPart,
+                Source::Part(_) | Source::Program => Kind::CustomPart,
             };
             parts.push(Part { member: Member::Piece(i), kind, name: piece.name.clone(), hulls });
         }
@@ -528,6 +555,16 @@ fn setup(board: &Board, asm: Option<&Assembly>) -> Setup {
                         joins.push((me, piece_at + pi));
                     }
                 }
+            }
+        }
+    }
+
+    // Joins the assembly already knows of: what a CAD program's screws hold, and what its parts are stuck to.
+    if let Some(asm) = asm {
+        let at = |m: Member| parts.iter().position(|p| p.member == m);
+        for (a, b) in &asm.joins {
+            if let (Some(a), Some(b)) = (at(*a), at(*b)) {
+                joins.push((a, b));
             }
         }
     }
@@ -724,7 +761,7 @@ pub fn gravity_test(board: &Board) -> Report {
         let fix = match lead.kind {
             Kind::Item => "Nothing holds it. Plug it into a connector, fix it to the board, the lid or the tray, or build a cradle around it.",
             Kind::Cap => "Give it a flange wider than its hole so the lid keeps it in.",
-            Kind::CustomPart => "It is a separate piece with nothing holding it. Make it part of the lid or tray, trap it between other pieces, or say what fixes it.",
+            Kind::CustomPart => "Nothing holds it. Clamp it under a screw's head, thread a screw into it, trap it between other parts, or say what fixes it (heldBy).",
             Kind::Case => "No screw clamps it. A screw has to pass through it and thread into another piece, or into a standoff.",
             Kind::Screw => "Its thread holds in nothing. It needs a tapped or pilot hole in the piece below it, a threaded standoff, or a nut.",
             Kind::Spacer => "It is loose. A screw has to pass through it or thread into it.",

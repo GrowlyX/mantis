@@ -33,7 +33,6 @@ pub(super) enum Command {
     Reroute,
     Release,
     Refit,
-    Cap,
     Delete,
     Fit,
     RouteAll,
@@ -136,6 +135,8 @@ impl Workspace {
             return g.started;
         }
         if !g.started {
+            // The CAD program is not re-run for every step of a drag; the parts catch up when it ends.
+            mantis_cad::hold(true);
             // One undo step for the whole drag, taken when it first moves.
             let name = Self::name_of(&s.board, g.subject);
             let _ = s.edit(|b, _| {
@@ -172,7 +173,45 @@ impl Workspace {
             });
             let _ = s.save();
         }
+        self.refresh_cad(cx);
+        mantis_cad::hold(false);
         cx.notify();
+    }
+
+    /// Re-run the board's CAD program in the background after a change made by hand, showing
+    /// the previous parts until the new ones are ready, so the kernel never stalls the window.
+    pub(super) fn refresh_cad(&mut self, cx: &mut Context<Self>) {
+        let board = match self.session.lock() {
+            Ok(s) if s.board.cad.is_some() => s.board.clone(),
+            _ => return,
+        };
+        mantis_cad::hold(true);
+        let task = cx.background_executor().spawn(async move { mantis_cad::warm(&board) });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            mantis_cad::hold(false);
+            let _ = this.update(cx, |this, cx| {
+                // Checks and the scene were made from the previous parts; make them again.
+                if let Ok(mut s) = this.session.lock() {
+                    s.touch(|_| {});
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Change one of the CAD program's parameters, or clear it back to the program's default.
+    pub(super) fn set_param(&mut self, name: String, value: Option<f64>, cx: &mut Context<Self>) {
+        self.change(cx, move |b| {
+            let Some(cad) = b.cad.as_mut() else { return Ok(()) };
+            match value {
+                Some(v) => drop(cad.params.insert(name.clone(), v)),
+                None => drop(cad.params.remove(&name)),
+            }
+            b.record("user", "cad", serde_json::json!({"action": "set_params", "name": name, "value": value}));
+            Ok(())
+        });
     }
 
     /// Move an object to a position exactly as a finished drag would: one
@@ -202,36 +241,15 @@ impl Workspace {
             }
             let _ = s.save();
         }
+        self.refresh_cad(cx);
         cx.notify();
-    }
-
-    /// A push button on top of the board, under an enclosure, that has no cap yet.
-    fn wants_cap(b: &Board, target: Pick) -> bool {
-        let Pick::Component(i) = target else { return false };
-        let (Some(c), Some(spec)) = (b.components.get(i), b.enclosure.as_ref()) else { return false };
-        c.side == mantis_core::board::Layer::Top && b.part_of(c).is_some_and(|p| p.prefix == "SW") && !spec.caps.iter().any(|k| k.refdes == c.refdes)
     }
 
     /// The cap or custom part a picked enclosure piece stands for; `None` for the case itself.
     fn fitted(b: &Board, target: Pick) -> Option<mantis_core::mech::Source> {
         let Pick::Piece(i) = target else { return None };
         let source = mantis_core::mech::build(b)?.pieces.get(i)?.source.clone();
-        (source != mantis_core::mech::Source::Case).then_some(source)
-    }
-
-    fn add_cap(&mut self, target: Pick, cx: &mut Context<Self>) {
-        self.change(cx, |b| {
-            if !Self::wants_cap(b, target) {
-                return Ok(());
-            }
-            let Pick::Component(i) = target else { return Ok(()) };
-            let refdes = b.components[i].refdes.clone();
-            let mut cap = mantis_core::mech::ButtonCap::sized_for(b, &refdes).ok_or_else(|| anyhow::anyhow!("{refdes} has no footprint to size a cap from"))?;
-            cap.why = "Added by hand".into();
-            b.enclosure.as_mut().unwrap().caps.push(cap);
-            b.record("user", "add_button_cap", serde_json::json!({"buttons": [refdes]}));
-            Ok(())
-        });
+        matches!(source, mantis_core::mech::Source::Cap(_) | mantis_core::mech::Source::Part(_)).then_some(source)
     }
 
     pub(super) fn delete(&mut self, target: Pick, cx: &mut Context<Self>) {
@@ -254,7 +272,7 @@ impl Workspace {
                         spec.parts.retain(|p| &p.name != n);
                         n.clone()
                     }
-                    mantis_core::mech::Source::Case => return Ok(()),
+                    mantis_core::mech::Source::Case | mantis_core::mech::Source::Program => return Ok(()),
                 };
                 b.record("user", "delete", serde_json::json!({"object": name}));
                 Ok(())
@@ -354,13 +372,10 @@ impl Workspace {
         let ask = (Command::Ask, "Ask", "Attach it to your next message", false);
         let suggest = (Command::Suggest, "Suggest", "Have Claude review it and propose changes", false);
         let delete = (Command::Delete, "Delete", "Remove it from the board", true);
-        let (wants_cap, fitted) = self.session.lock().map(|s| (Self::wants_cap(&s.board, target), Self::fitted(&s.board, target).is_some())).unwrap_or((false, false));
+        let fitted = self.session.lock().map(|s| Self::fitted(&s.board, target).is_some()).unwrap_or(false);
         match target {
             Pick::Component(_) => {
                 let mut items = vec![ask, suggest, (Command::Rotate, "Rotate", "Turn it a quarter turn", false), (Command::Flip, "Flip", "Move it to the other face of the board", false), (Command::Reroute, "Reroute", "Route its nets again", false)];
-                if wants_cap {
-                    items.push((Command::Cap, "Add cap", "Make a cover that presses it through the lid", false));
-                }
                 items.push(delete);
                 items
             }
@@ -407,7 +422,6 @@ impl Workspace {
                 }
                 Ok(())
             }),
-            Command::Cap => self.add_cap(target, cx),
             Command::Delete => self.delete(target, cx),
             Command::Fit => self.view.borrow_mut().refit(),
             Command::RouteAll => self.route(cx),

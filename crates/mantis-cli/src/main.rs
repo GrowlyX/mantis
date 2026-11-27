@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli add <board.mantis> <LCSC code> <x> <y> [rot]\n                                          place a part\n  mantis-cli tool <board.mantis> <tool> <json>\n                                          run one agent tool by hand\n  mantis-cli pull <board.mantis> <wire> <x,y,z>\n                                          drag a wire toward a point, as the app does\n  mantis-cli gravity <board.mantis>       turn the product each way up and list what comes loose\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli upgrade <board.mantis>       attach 3D models and datasheets to parts that lack them\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
+        "usage:\n  mantis-cli demo <board.mantis>          build and route the reference board\n  mantis-cli new <board.mantis> [w] [h]   start an empty board, size in mm\n  mantis-cli part <LCSC code>             import a part and print its pins and pads\n  mantis-cli add <board.mantis> <LCSC code> <x> <y> [rot]\n                                          place a part\n  mantis-cli tool <board.mantis> <tool> <json>\n                                          run one agent tool by hand\n  mantis-cli pull <board.mantis> <wire> <x,y,z>\n                                          drag a wire toward a point, as the app does\n  mantis-cli cad <board.mantis> <program.js> [--views dir]\n                                          run a CAD program and save pictures of the result\n  mantis-cli gravity <board.mantis>       turn the product each way up and list what comes loose\n  mantis-cli route <board.mantis>         autoroute\n  mantis-cli check <board.mantis>         run every verification tier\n  mantis-cli upgrade <board.mantis>       attach 3D models and datasheets to parts that lack them\n  mantis-cli prices <board.mantis>        refresh part prices and stock from LCSC\n  mantis-cli chat <board.mantis> <message>    one turn with the design agent\n  mantis-cli render <board.mantis> <out.png> [--2d] [--yaw R] [--pitch R]\n                                          draw the board\n  mantis-cli export <board.mantis> <dir> [--boards N] [--force]\n                                          write the PCBWay order package"
     );
     std::process::exit(2)
 }
@@ -41,7 +41,30 @@ fn print_report(board: &Board) -> usize {
     report.errors()
 }
 
+/// Print a tool result without its pictures, which are saved to `views` when that is given.
+fn show(out: &serde_json::Value, views: Option<&Path>) -> Result<()> {
+    let mut text = out.clone();
+    if let Some(blocks) = text.as_object_mut().and_then(|o| o.remove("$content")) {
+        let mut label = String::new();
+        for b in blocks.as_array().into_iter().flatten() {
+            if b["type"] == "text" {
+                label = b["text"].as_str().unwrap_or("").to_string();
+            } else if let (Some(dir), Some(data)) = (views, b["source"]["data"].as_str()) {
+                use base64::Engine;
+                std::fs::create_dir_all(dir)?;
+                let name = label.split('`').nth(1).unwrap_or("view");
+                std::fs::write(dir.join(format!("{name}.png")), base64::engine::general_purpose::STANDARD.decode(data)?)?;
+            }
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&text)?);
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    // A CAD program runs in a child copy of this executable, which is this call.
+    mantis_cad::run_worker_if_asked();
+    mantis_cad::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (Some(cmd), Some(path)) = (args.first(), args.get(1)) else { usage() };
     let path = Path::new(path);
@@ -110,8 +133,16 @@ fn main() -> Result<()> {
                 mantis_agent::tools::ensure_part(&session, key)?;
             }
             let out = if name == "read_datasheet" { mantis_agent::tools::read_datasheet(&session, &input)? } else { mantis_agent::tools::call(&mut session.lock().unwrap(), name, &input)? };
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            show(&out, args.iter().position(|a| a == "--views").and_then(|i| args.get(i + 1)).map(Path::new))?;
             session.lock().unwrap().save()?;
+        }
+        "cad" => {
+            // Run a CAD program from a file as the agent would: mantis-cli cad <board> <program.js> [--views dir]
+            let Some(file) = args.get(2) else { usage() };
+            let mut session = Session::new(Board::load(path)?, Some(path.to_path_buf()));
+            let out = mantis_agent::tools::call(&mut session, "cad", &serde_json::json!({"action": "run", "code": std::fs::read_to_string(file)?, "views": ["iso", "iso_back", "below", "top"]}))?;
+            show(&out, args.iter().position(|a| a == "--views").and_then(|i| args.get(i + 1)).map(Path::new))?;
+            session.save()?;
         }
         "pull" => {
             // Drag a wire's middle toward a point, frame by frame, then keep the result as a drag would.

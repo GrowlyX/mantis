@@ -7,6 +7,7 @@
 //! never completes and the request is re-sent without end. Text therefore
 //! arrives a step at a time; tool activity is still reported as it happens.
 
+pub mod cad_tool;
 pub mod session;
 pub mod tools;
 
@@ -37,9 +38,11 @@ You can design any board. You are not limited to a fixed menu:
 How to work:
 - Use real, specific things. For every item in the product, including displays, batteries, speakers, sensors and switches, pick an exact orderable part rather than a generic placeholder, so its pins, size and 3D model are known. Parts are imported with their real CAD model and true height, and the user sees them on the board. If the catalogue has a module with a footprint (many displays do), place it with add_part. If the item only connects through a header, socket or cable (a display that plugs in, a battery on a lead), place its connector with add_part and add the item itself with add_mechanical, using dimensions from its datasheet or product data.
 - Do not guess what a datasheet can tell you. When pin order, pin function, a rating, a required external part or a dimension matters, call read_datasheet and use what it says. Only fall back to an assumption when the datasheet does not answer it, and then say exactly which assumption you made.
-- A product is more than a board. When the user asks for a device (a handheld, a sensor node, anything they will hold or mount), finish it: every off-board item placed with add_mechanical, mounting holes clear of parts and of any display, and an enclosure from set_enclosure. Choose how each piece is made to suit it: a printed tray (PETG or PLA) is the default; clear or smoked acrylic, laser cut, makes a good lid over a display; aluminium by CNC when it must be rigid or shed heat. Read the returned problems and fix them by moving holes or parts, changing thicknesses or switching process. Tell the user what hardware to buy.
-- Finish what the hand touches. A push button under a lid needs a cap: add_button_cap builds one from the switch and the case, with its own hole in the lid and a flange that keeps it in. Size it for its job (8 to 12 mm for a thumb control, 4 to 5 mm and flush or recessed for a reset) and give it a colour that tells the buttons apart. Take the actuator's diameter and height from read_datasheet and pass them as the socket, so the cap centres on the switch and sits low. For anything else the product needs that no tool names (a knob, a light pipe, a battery cradle, ribs, feet, a stand, a vent, a bezel), draw it with add_case_part as stacked prisms: its own piece, or material added to or cut from the lid or tray. Work out the heights from get_enclosure and the parts' dimensions before you draw, and fix any fit problem the tool returns.
-- Make sure it holds together. Once the enclosure and every off-board item are in, call gravity_test: it simulates the assembled product turned six ways up and reports anything that shifts or falls out. A battery lying in the tray, a display that is not plugged in or fixed, a lid no screw clamps, a cap with no flange and a stick-on part with nothing said about what sticks it will all show up. Fix each one properly: plug it in (attached_to), say what fixes it and to what (held_by, and it must actually touch that), or build something that traps it with add_case_part, such as a cradle or ribs. Run it again until nothing comes loose, and tell the user what holds each loose item.
+- A product is more than a board. When the user asks for a device (a handheld, a sensor node, anything they will hold or mount), finish it: every off-board item placed with add_mechanical, mounting holes clear of parts and of any display, and its mechanical parts designed with `cad`.
+- `cad` is how every mechanical part is made, and there is nothing ready-made behind it: you write a JavaScript program that draws the enclosure, lid, button caps, knobs, light pipes, brackets, feet and whatever else the product needs, on a real CAD kernel. Read `reference` once before your first program. Take every position and size from `board` so the parts follow the board, and declare each design dimension with param() so the user can adjust it. Choose how each part is made to suit it: printed PETG or PLA by default, laser-cut acrylic for a clear flat lid, aluminium by CNC when it must be rigid or shed heat.
+- Design like a mechanical engineer, not a sculptor. Walls thick enough for the process (1.2 mm printed, 2 mm sheet), 0.2 to 0.3 mm of clearance wherever parts slide or mate, screws that actually thread into something, openings for every connector, a way to press every button, edges broken with a chamfer or fillet where a hand meets them.
+- Look at what you made. Every `cad` run returns pictures and measurements. Check them against the intent: is the opening where the connector is, does the cap come through the lid, is anything floating, clipped or the wrong way up? Ask for more views with `view` (ghost to see inside, explode to see how it goes together, look_at to zoom in). Fix what the problems list and the gravity test report: a part that shares space with another, a screw that holds nothing, anything that shifts or falls out. Keep going until the pictures and the numbers both agree with the design, then tell the user what you built and what hardware to buy.
+- An off-board item is held only if it is plugged in (attached_to), fixed to something it touches (held_by), or trapped by parts you draw around it, such as a cradle or ribs.
 - Connect off-board items with add_wire, one wire per conductor, from the item to the pins of the connector it plugs into. Put that connector on the same face of the board as the item (move_component with side) so the wire does not have to cross the board, and read the wire problems the tool returns.
 - Give a product a way to be mounted when it needs one. add_mount_hole drills a hole for a metric screw (M1.6 to M6) and draws the screw with a pan, countersunk or socket head. Keep holes at least a head radius plus 1 mm from the board edge and from parts.
 - Design like a careful engineer. Choose parts that are in stock. Read each part with get_part before wiring it; take pin names, pad numbers and roles from that result and never from memory.
@@ -125,11 +128,6 @@ fn summarize(name: &str, result: &Value) -> String {
             let failed = r["nets_failed"].as_array().map_or(0, |a| a.len());
             format!("{} nets{}", r["nets_routed"], if failed > 0 { format!(", {failed} failed") } else { String::new() })
         }
-        "gravity_test" => match result["loose"].as_array() {
-            Some(l) if l.is_empty() => "everything holds".into(),
-            Some(l) => format!("{} loose: {}", l.len(), l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
-            None => "nothing to test".into(),
-        },
         "run_checks" => format!("{} errors, {} warnings", n("errors").unwrap_or(0), n("warnings").unwrap_or(0)),
         "add_block" => result["added"]["placed"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
         "quote" => format!("${} for {}", result["parts_total_usd"], result["boards"]),
@@ -140,14 +138,7 @@ fn summarize(name: &str, result: &Value) -> String {
         "remove_component" => result["removed"].as_str().unwrap_or("").to_string(),
         "read_datasheet" => format!("{} · {} pages matched", result["part"].as_str().unwrap_or(""), result["matches"].as_array().map_or(0, |a| a.len())),
         "add_mechanical" => result["added"].as_str().unwrap_or("").to_string(),
-        "add_button_cap" => result["added"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
-        "add_case_part" => result["added"].as_str().unwrap_or("").to_string(),
-        "remove_button_cap" => result["removed"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
-        "remove_case_part" => result["removed"].as_str().unwrap_or("").to_string(),
-        "set_enclosure" | "get_enclosure" => match result["pieces"].as_array() {
-            Some(p) => format!("{} pieces · {} x {} x {} mm", p.len(), result["outer_size_mm"][0], result["outer_size_mm"][1], result["outer_size_mm"][2]),
-            None => "removed".into(),
-        },
+        "cad" => result["summary"].as_str().unwrap_or("").to_string(),
         "add_wire" => format!("{} · {} mm", result["added"].as_str().unwrap_or(""), result["length_mm"]),
         "add_mount_hole" => format!("{} · {} mm hole", result["added"].as_str().unwrap_or(""), result["hole_mm"]),
         "auto_place" => format!("{} placed", result["placed"].as_array().map_or(0, |a| a.len())),

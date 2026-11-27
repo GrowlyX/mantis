@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use mantis_core::board::{Hold, Layer, MechKind, Mechanical, MountHole, NetKind, ScrewHead, Waiver};
 use mantis_core::check::Severity;
 use mantis_core::geom::{Pt, mm, to_mm};
-use mantis_core::mech::{self, ButtonCap, CasePart, CaseStyle, Datum, EnclosureSpec, Fabrication, LidHole, PartOf, Process, Profile, Solid, WallOpening};
+use mantis_core::mech;
 use mantis_core::parts::PinKind;
 use mantis_core::wires::{Wire, WireEnd};
 use mantis_core::{blocks, place, route};
@@ -104,92 +104,6 @@ pub fn definitions() -> Vec<Value> {
             &["name", "x_mm", "y_mm", "screw", "head"],
         ),
         tool(
-            "set_enclosure",
-            "Declare the product's enclosure. You state the design intent here (style, wall, materials, fasteners, openings) and the pieces are generated from the board, so they always fit it: the cavity follows the board outline, the lid height follows the tallest part or the display face, bosses and posts land on the mounting holes, wall openings follow connectors at the board edge, and a window is cut over any display. Call it again to change anything; the pieces regenerate. Requires mounting holes in the board (add_mount_hole) because the case screws pass through them. Returns the generated pieces, the hardware to buy, and any fit or process problems.",
-            json!({
-                "style": {"type": "string", "enum": ["shell", "sandwich", "none"], "description": "shell: tray with walls plus a lid, fully enclosed. sandwich: two flat plates on threaded spacers, sides open. none: remove the enclosure."},
-                "wall_mm": num("Wall thickness (shell). Default 2"),
-                "floor_mm": num("Floor or bottom plate thickness. Default 2"),
-                "lid_mm": num("Lid or top plate thickness. Default 3"),
-                "clearance_mm": num("Gap between board edge and inner wall. Default 0.5"),
-                "standoff_mm": num("Least space under the board; grows by itself to fit a battery or parts underneath. Default 4"),
-                "headroom_mm": num("Space above the tallest part when no display sets the lid height. Default 1"),
-                "lid_screw_head": {"type": "string", "enum": ["socket", "pan", "countersunk"]},
-                "bottom": {"type": "object", "description": "How the tray or bottom plate is made", "properties": {"process": {"type": "string", "enum": ["3d_print", "laser_cut", "cnc"]}, "material": text("e.g. PETG, PLA, resin, acrylic, plywood, aluminium 6061"), "color": text("e.g. black, white, clear, smoke, natural")}, "required": ["process", "material", "color"], "additionalProperties": false},
-                "top": {"type": "object", "description": "How the lid or top plate is made. A laser-cut clear acrylic lid over a printed tray is a common mix.", "properties": {"process": {"type": "string", "enum": ["3d_print", "laser_cut", "cnc"]}, "material": text("Material"), "color": text("Colour")}, "required": ["process", "material", "color"], "additionalProperties": false},
-                "window_inset_mm": num("How far the lid overlaps each edge of a display. Default 1.5"),
-                "auto_openings": {"type": "boolean", "description": "Open the wall for every connector at the board edge. Default true"},
-                "openings": {"type": "array", "description": "Extra wall openings for parts near an edge, e.g. a slide switch", "items": {"type": "object", "properties": {"refdes": text("Component"), "margin_mm": num("Clearance around it")}, "required": ["refdes"], "additionalProperties": false}},
-                "lid_holes": {"type": "array", "description": "Holes through the lid: button caps, vents, light pipes. Buttons tall enough to reach the lid get one automatically.", "items": {"type": "object", "properties": {"refdes": text("Centre on this component"), "x_mm": num("Or a position"), "y_mm": num("Or a position"), "diameter_mm": num("Round hole"), "width_mm": num("Rectangular hole"), "length_mm": num("Rectangular hole")}, "additionalProperties": false}},
-                "why": text("One or two sentences on the design intent"),
-            }),
-            &["style", "why"],
-        ),
-        tool("get_enclosure", "Read the generated enclosure: each piece with its size, volume, process and material, the declared button caps and custom parts, the hardware list, generator notes and problems.", json!({}), &[]),
-        tool(
-            "add_button_cap",
-            "Make a pressable cap for one or more push buttons under the lid. Each cap is generated from its switch and the case, so it always fits: it rests on the actuator, comes up through its own hole in the lid (cut for you, with clearance), and a flange under the lid keeps it from falling out. Moving the button or changing the lid regenerates it. Call again for the same button to change its cap. If there is not enough height between the actuator and the lid for the flange, the lid is raised and a note says so; a socket lets the cap sit lower. Returns the regenerated pieces and any fit problems (a cap that runs into a lid post, the display or a neighbouring part).",
-            json!({
-                "buttons": {"type": "array", "items": {"type": "string"}, "description": "Reference designators of the buttons, e.g. [\"SW4\", \"SW5\"]"},
-                "shape": {"type": "string", "enum": ["round", "rectangle"], "description": "Default round"},
-                "diameter_mm": num("Round cap diameter. Default is sized from the switch body. 8 to 12 suits a thumb; 4 to 5 a recessed reset"),
-                "width_mm": num("Rectangular cap width (along the board's X before the button's rotation)"),
-                "length_mm": num("Rectangular cap length"),
-                "corner_mm": num("Corner radius of a rectangular cap. Default 1"),
-                "proud_mm": num("How far the top stands above the lid. Default 1. Use 0 for flush, negative to recess a button that must not be pressed by accident"),
-                "flange_mm": num("How far the retaining flange reaches past the cap all round. Default 1"),
-                "clearance_mm": num("Gap between cap and hole all round. Default 0.25, right for a printed cap"),
-                "chamfer_mm": num("Bevel on the top edge. Default 0.4"),
-                "socket_diameter_mm": num("Diameter of the switch's actuator, from its datasheet. With socket_depth_mm, cuts a socket under the cap that fits over the actuator so the cap stays centred"),
-                "socket_depth_mm": num("How far the socket slips down over the actuator"),
-                "actuator_height_mm": num("Height of the actuator's top above the board, from the datasheet, when it differs from the part's overall height"),
-                "process": {"type": "string", "enum": ["3d_print", "cnc"], "description": "Default: as the lid, or 3D print when the lid is flat sheet"},
-                "material": text("e.g. PETG, PLA, resin, aluminium 6061"),
-                "color": text("e.g. red, white, black"),
-                "why": text("What the button does for the user"),
-            }),
-            &["buttons", "why"],
-        ),
-        tool("remove_button_cap", "Remove the caps from these buttons. Each is left with a bare hole or none.", json!({"buttons": {"type": "array", "items": {"type": "string"}, "description": "Reference designators"}}), &["buttons"]),
-        tool(
-            "add_case_part",
-            "Draw any mechanical part the product needs that no other tool makes: a knob, a light pipe, a battery cradle, a stand, feet, ribs, a bezel, a vent, a logo recess, a cable clip. A part is a stack of prisms: each solid is a 2D profile carried between two heights, either added or cut away (cuts always win over adds at the same height). With part_of `new` it becomes its own piece with its own STL; with `lid` or `tray` its solids are added to or cut from that piece, which is how you make a vent, a pocket, a rib or the hole a new part passes through. Positions are measured from `measured_from` (a component, off-board item or mounting hole, so the part follows it when it moves) or from the board's bottom-left corner. Heights are measured up from `z_from`; negative is below it. Call again with the same name to replace the part. Returns the regenerated pieces and reports any part that shares space with the case, another part, a component or an off-board item.",
-            json!({
-                "name": text("Short unique name, e.g. Volume knob"),
-                "part_of": {"type": "string", "enum": ["new", "lid", "tray"], "description": "new: a separate piece. lid / tray: change that piece (the top or bottom plate in a sandwich case)"},
-                "measured_from": text("Component, off-board item or mounting hole whose centre is the origin. Omit for the board's bottom-left corner"),
-                "z_from": {"type": "string", "enum": ["board_top", "board_bottom", "lid_top", "lid_underside", "floor"], "description": "The height that z_mm is measured up from. floor is the inside face of the tray floor"},
-                "solids": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "op": {"type": "string", "enum": ["add", "cut"]},
-                            "shape": {"type": "string", "enum": ["circle", "rectangle", "polygon"]},
-                            "diameter_mm": num("Circle diameter"),
-                            "width_mm": num("Rectangle size along X"),
-                            "length_mm": num("Rectangle size along Y"),
-                            "corner_mm": num("Rectangle corner radius"),
-                            "points_mm": {"type": "array", "description": "Polygon outline as [x, y] points, relative to this solid's centre", "items": {"type": "array", "items": {"type": "number"}}},
-                            "x_mm": num("Centre, from the origin. Default 0"),
-                            "y_mm": num("Centre, from the origin. Default 0"),
-                            "rotation": num("Degrees counter-clockwise. Default 0"),
-                            "z_mm": {"type": "array", "items": {"type": "number"}, "description": "[bottom, top] measured up from z_from"},
-                        },
-                        "required": ["op", "shape", "z_mm"],
-                        "additionalProperties": false,
-                    },
-                },
-                "held_by": {"type": "object", "description": "For a new piece that its shape alone does not keep in place, e.g. a stick-on foot or a glued bezel: what fixes it. It must touch what it is held to.", "properties": {"to": text("`board`, or an enclosure piece by name: Tray, Lid, or another custom part"), "with": text("The means, e.g. adhesive, a press fit, double-sided tape")}, "required": ["to", "with"], "additionalProperties": false},
-                "process": {"type": "string", "enum": ["3d_print", "laser_cut", "cnc"], "description": "For a new piece. Default: as the lid or tray it sits nearest"},
-                "material": text("Material for a new piece"),
-                "color": text("Colour for a new piece"),
-                "why": text("What the part is for"),
-            }),
-            &["name", "part_of", "z_from", "solids", "why"],
-        ),
-        tool("remove_case_part", "Remove a custom case part by name, including the material it added to or cut from the lid or tray.", json!({"name": text("Name given in add_case_part")}), &["name"]),
-        tool(
             "add_wire",
             "Run a loose wire between two ends: a connector pin, an off-board item, or a fixed point. Its shape is found by physics: it drapes over parts, rests on the board or the case floor and stays inside the enclosure. Use one wire per conductor (for a battery, a red and a black). The checks report a wire that is pinched, too short, or would have to pass through the board; fix those by moving an end to the same side (move_component with side), adding waypoints, or making room.",
             json!({
@@ -268,13 +182,8 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool("inspect", "Explain one component or net in detail: the part, its pins and nets, why it is there, where its data came from, price and stock.", json!({"target": text("A reference designator such as U2, or a net name such as +3V3")}), &["target"]),
         tool("autoroute", "Route every net on two layers. Returns what routed and what did not. Always run the checks afterwards.", json!({}), &[]),
-        tool("run_checks", "Run every verification tier and return the diagnostics. Export is blocked while any error is unwaived. Tier 8, fastening, is the gravity test; call gravity_test for its detail.", json!({}), &[]),
-        tool(
-            "gravity_test",
-            "Simulate the assembled product under gravity to find anything that is not fastened. Every piece is a rigid body with its real shape: the board with its soldered parts, each enclosure piece, each screw and spacer, each off-board item, each cap and custom part. Things are joined only where something joins them: a screw to the piece or standoff its thread holds in, whatever that screw's head clamps, an item to the connector it is plugged into (attached_to) or to what it is stuck to (held_by). Everything else is held by shape alone or not at all. The board is held still and the product is turned six ways up; what is free to move, moves. Returns, for each body, how far it moved each way up and a verdict: held, rattles (captive with a little play, normal for a button cap), shifts (moves out of place inside the product) or falls_out. Fix anything that shifts or falls out, then run it again. It is a rigid-body simulation of gravity only: it says nothing about shock, vibration, or whether a press fit or adhesive is strong enough.",
-            json!({}),
-            &[],
-        ),
+        tool("run_checks", "Run every verification tier and return the diagnostics. Export is blocked while any error is unwaived. Tier 7 covers the fit of the CAD parts and tier 8, fastening, is the gravity test; `cad` with action `test` gives its detail.", json!({}), &[]),
+        crate::cad_tool::definition(),
         tool(
             "waive_check",
             "Record a decision to accept a failing check. Only do this when the user has agreed and given a reason.",
@@ -331,35 +240,6 @@ pub fn gravity_summary(s: &mut Session) -> Value {
         .collect();
     let loose: Vec<&str> = r.loose().iter().map(|b| b.name.as_str()).collect();
     json!({"tested": true, "loose": loose, "bodies": bodies, "notes": r.notes, "limits": "Gravity only, rigid bodies, six orientations. Not shock, vibration, or the strength of tape, glue or a press fit."})
-}
-
-/// A list of names, given as an array or as one string.
-fn string_list(v: &Value, k: &str) -> Result<Vec<String>> {
-    let list: Vec<String> = match v.get(k) {
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
-        Some(Value::String(x)) => x.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
-        _ => vec![],
-    };
-    if list.is_empty() {
-        bail!("`{k}` must name at least one");
-    }
-    Ok(list)
-}
-
-/// How a fitted piece is made, when the call says; `None` leaves it to follow the case.
-fn fab_override(v: &Value, allowed: &[&str]) -> Result<Option<Fabrication>> {
-    let (process, material, color) = (v.get("process").and_then(Value::as_str), v.get("material").and_then(Value::as_str), v.get("color").and_then(Value::as_str));
-    if process.is_none() && material.is_none() && color.is_none() {
-        return Ok(None);
-    }
-    let process = match process.unwrap_or("3d_print") {
-        p if !allowed.contains(&p) => bail!("process `{p}` does not suit this piece; use one of {}", allowed.join(", ")),
-        "laser_cut" => Process::LaserCut,
-        "cnc" => Process::Cnc,
-        _ => Process::Print3d,
-    };
-    let material = material.map(String::from).unwrap_or_else(|| if process == Process::Cnc { "aluminium 6061" } else if process == Process::LaserCut { "acrylic" } else { "PETG" }.into());
-    Ok(Some(Fabrication { process, material, color: color.unwrap_or("black").to_string() }))
 }
 
 fn need_num(v: &Value, k: &str) -> Result<f64> {
@@ -427,7 +307,7 @@ pub fn board_summary(s: &mut Session) -> Value {
     let (tracks, vias) = (b.tracks.len(), b.vias.len());
     let solved = mantis_core::wires::solve(b, mech::build(b).as_ref()).0;
     let wires: Vec<Value> = b.wires.iter().map(|w| json!({"name": w.name, "from": format!("{:?}", w.from), "to": format!("{:?}", w.to), "awg": w.awg, "color": w.color, "length_mm": solved.iter().find(|p| p.name == w.name).map(|p| r2(p.length))})).collect();
-    let enclosure = b.enclosure.as_ref().map(|e| json!({"style": format!("{:?}", e.style), "bottom": format!("{} {} {}", e.bottom.process.label(), e.bottom.material, e.bottom.color), "top": format!("{} {} {}", e.top.process.label(), e.top.material, e.top.color), "detail": "call get_enclosure"}));
+    let enclosure = b.enclosure.as_ref().map(|e| json!({"style": format!("{:?}", e.style), "bottom": format!("{} {} {}", e.bottom.process.label(), e.bottom.material, e.bottom.color), "top": format!("{} {} {}", e.top.process.label(), e.top.material, e.top.color), "detail": "an older generated case; `cad` with action `get` describes it"}));
     let head = json!({
         "name": b.name,
         "purpose": b.intent.purpose,
@@ -504,49 +384,6 @@ fn export_dir(s: &Session) -> PathBuf {
         Some(p) => p.with_extension("").with_file_name(format!("{}-pcbway", p.file_stem().and_then(|f| f.to_str()).unwrap_or("board"))),
         None => std::env::temp_dir().join("mantis-pcbway"),
     }
-}
-
-/// The generated enclosure, as Claude and the user need to see it.
-pub fn enclosure_summary(s: &Session) -> Value {
-    let Some(asm) = mech::build(&s.board) else { return json!({"enclosure": "none"}) };
-    let pieces: Vec<Value> = asm
-        .pieces
-        .iter()
-        .map(|p| {
-            let b = p.bounds();
-            json!({
-                "piece": p.name, "made_by": match &p.source { mech::Source::Case => "set_enclosure", mech::Source::Cap(_) => "add_button_cap", mech::Source::Part(_) => "add_case_part" }, "process": p.fab.process.label(), "material": p.fab.material, "color": p.fab.color,
-                "size_mm": [r2(b[3] - b[0]), r2(b[4] - b[1]), r2(b[5] - b[2])], "volume_cm3": r2(p.volume_mm3() / 1000.0), "flat_sheet": p.is_flat(),
-            })
-        })
-        .collect();
-    let spec = s.board.enclosure.as_ref();
-    let caps: Vec<Value> = spec
-        .map(|e| {
-            e.caps
-                .iter()
-                .map(|c| {
-                    json!({
-                        "button": c.refdes, "shape": if c.round { "round" } else { "rectangle" }, "size_mm": if c.round { vec![to_mm(c.size[0])] } else { vec![to_mm(c.size[0]), to_mm(c.size[1])] },
-                        "proud_mm": to_mm(c.proud), "flange_mm": to_mm(c.flange), "clearance_mm": to_mm(c.clearance),
-                        "socket_mm": c.socket.map(|v| [to_mm(v[0]), to_mm(v[1])]), "actuator_height_mm": c.seat.map(to_mm), "why": c.why,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let custom: Vec<Value> = spec
-        .map(|e| e.parts.iter().map(|p| json!({"name": p.name, "part_of": match p.part_of { PartOf::New => "new", PartOf::Top => "lid", PartOf::Bottom => "tray" }, "measured_from": p.anchor, "solids": p.solids.len(), "why": p.why})).collect())
-        .unwrap_or_default();
-    json!({
-        "outer_size_mm": asm.size.map(r2),
-        "pieces": pieces,
-        "button_caps": caps,
-        "custom_parts": custom,
-        "hardware": asm.hardware,
-        "notes": asm.notes,
-        "problems": asm.problems.iter().map(|p| json!({"severity": format!("{:?}", p.severity), "check": p.check, "subject": p.subject, "message": p.message})).collect::<Vec<_>>(),
-    })
 }
 
 /// A part by library part number or LCSC code, if it is already loaded.
@@ -773,245 +610,6 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
                 Ok(())
             })?;
             Ok(json!({"added": name, "hole_mm": to_mm(spec.hole), "head_diameter_mm": to_mm(spec.head_dia), "head_height_mm": to_mm(spec.head_height), "routing": "cleared", "checks": check_summary(s)}))
-        }
-        "set_enclosure" => {
-            let style = need_str(input, "style")?;
-            if style == "none" {
-                s.edit(|b, _| {
-                    b.enclosure = None;
-                    b.record("claude", "set_enclosure", json!({"style": "none"}));
-                    Ok(())
-                })?;
-                return Ok(json!({"enclosure": "removed"}));
-            }
-            let prev = s.board.enclosure.clone();
-            let n = |k: &str, prev: Option<i64>, default: f64| input.get(k).and_then(Value::as_f64).map(mm).or(prev).unwrap_or(mm(default));
-            let fab = |k: &str, prev: Option<&Fabrication>, default: (&str, &str)| -> Result<Fabrication> {
-                match input.get(k) {
-                    Some(v) if v.is_object() => Ok(Fabrication {
-                        process: match need_str(v, "process")? {
-                            "3d_print" => Process::Print3d,
-                            "laser_cut" => Process::LaserCut,
-                            "cnc" => Process::Cnc,
-                            other => bail!("unknown process `{other}`"),
-                        },
-                        material: need_str(v, "material")?.to_string(),
-                        color: need_str(v, "color")?.to_string(),
-                    }),
-                    _ => Ok(prev.cloned().unwrap_or(Fabrication { process: Process::Print3d, material: default.0.into(), color: default.1.into() })),
-                }
-            };
-            let p = prev.as_ref();
-            let spec = EnclosureSpec {
-                style: match style {
-                    "shell" => CaseStyle::Shell,
-                    "sandwich" => CaseStyle::Sandwich,
-                    other => bail!("unknown style `{other}`"),
-                },
-                wall: n("wall_mm", p.map(|x| x.wall), 2.0),
-                floor: n("floor_mm", p.map(|x| x.floor), 2.0),
-                lid: n("lid_mm", p.map(|x| x.lid), 3.0),
-                clearance: n("clearance_mm", p.map(|x| x.clearance), 0.5),
-                standoff: n("standoff_mm", p.map(|x| x.standoff), 4.0),
-                headroom: n("headroom_mm", p.map(|x| x.headroom), 1.0),
-                lid_head: match input.get("lid_screw_head").and_then(Value::as_str) {
-                    Some("pan") => ScrewHead::Pan,
-                    Some("countersunk") => ScrewHead::Countersunk,
-                    Some("socket") => ScrewHead::Socket,
-                    _ => p.map_or(ScrewHead::Socket, |x| x.lid_head),
-                },
-                bottom: fab("bottom", p.map(|x| &x.bottom), ("PETG", "black"))?,
-                top: fab("top", p.map(|x| &x.top), ("PETG", "black"))?,
-                window_inset: n("window_inset_mm", p.map(|x| x.window_inset), 1.5),
-                auto_openings: input.get("auto_openings").and_then(Value::as_bool).or(p.map(|x| x.auto_openings)).unwrap_or(true),
-                openings: match input.get("openings").and_then(Value::as_array) {
-                    Some(a) => a.iter().filter_map(|o| Some(WallOpening { refdes: o["refdes"].as_str()?.to_string(), margin: mm(o["margin_mm"].as_f64().unwrap_or(0.6)) })).collect(),
-                    None => p.map(|x| x.openings.clone()).unwrap_or_default(),
-                },
-                caps: p.map(|x| x.caps.clone()).unwrap_or_default(),
-                parts: p.map(|x| x.parts.clone()).unwrap_or_default(),
-                lid_holes: match input.get("lid_holes").and_then(Value::as_array) {
-                    Some(a) => a
-                        .iter()
-                        .map(|h| {
-                            let round = h.get("diameter_mm").is_some();
-                            let size = if round { [mm(h["diameter_mm"].as_f64().unwrap_or(3.0)); 2] } else { [mm(h["width_mm"].as_f64().unwrap_or(3.0)), mm(h["length_mm"].as_f64().unwrap_or(3.0))] };
-                            LidHole { refdes: h["refdes"].as_str().map(String::from), pos: h["x_mm"].as_f64().zip(h["y_mm"].as_f64()).map(|(x, y)| Pt::mm(x, y)), size, round }
-                        })
-                        .collect(),
-                    None => p.map(|x| x.lid_holes.clone()).unwrap_or_default(),
-                },
-                why: need_str(input, "why")?.to_string(),
-            };
-            if [spec.wall, spec.floor, spec.lid].iter().any(|v| *v <= 0) || spec.clearance < 0 {
-                bail!("thicknesses must be positive and clearance zero or more");
-            }
-            s.edit(|b, _| {
-                b.record("claude", "set_enclosure", json!({"style": style, "why": spec.why}));
-                b.enclosure = Some(spec.clone());
-                Ok(())
-            })?;
-            let mut out = enclosure_summary(s);
-            out["checks"] = check_summary(s);
-            Ok(out)
-        }
-        "get_enclosure" => Ok(enclosure_summary(s)),
-        "add_button_cap" => {
-            let buttons = string_list(input, "buttons")?;
-            if s.board.enclosure.is_none() {
-                bail!("there is no enclosure yet; call set_enclosure first, then add the caps");
-            }
-            let size = |k: &str| input.get(k).and_then(Value::as_f64);
-            let round = input.get("shape").and_then(Value::as_str) != Some("rectangle");
-            let fab = fab_override(input, &["3d_print", "cnc"])?;
-            let why = need_str(input, "why")?.to_string();
-            let mut made = Vec::new();
-            for refdes in &buttons {
-                let mut cap = ButtonCap::sized_for(&s.board, refdes).with_context(|| format!("no component {refdes} on the board"))?;
-                cap.round = round;
-                if round {
-                    if let Some(d) = size("diameter_mm") {
-                        cap.size = [mm(d); 2];
-                    }
-                } else {
-                    let d = to_mm(cap.size[0]);
-                    cap.size = [mm(size("width_mm").unwrap_or(d)), mm(size("length_mm").unwrap_or(d))];
-                }
-                for (key, field) in [("corner_mm", &mut cap.corner), ("proud_mm", &mut cap.proud), ("flange_mm", &mut cap.flange), ("clearance_mm", &mut cap.clearance), ("chamfer_mm", &mut cap.chamfer)] {
-                    if let Some(v) = size(key) {
-                        *field = mm(v);
-                    }
-                }
-                if cap.size.iter().any(|v| *v < mm(2.0)) || cap.flange < 0 || cap.clearance < 0 || cap.chamfer < 0 {
-                    bail!("a cap must be at least 2 mm across, and flange, clearance and chamfer cannot be negative");
-                }
-                cap.socket = match (size("socket_diameter_mm"), size("socket_depth_mm")) {
-                    (Some(d), Some(h)) if d > 0.0 && h > 0.0 => Some([mm(d), mm(h)]),
-                    (None, None) => None,
-                    _ => bail!("a socket needs both socket_diameter_mm and socket_depth_mm, each above zero"),
-                };
-                cap.seat = size("actuator_height_mm").filter(|v| *v > 0.0).map(mm);
-                cap.fab = fab.clone();
-                cap.why = why.clone();
-                made.push(cap);
-            }
-            s.edit(|b, _| {
-                let spec = b.enclosure.as_mut().context("no enclosure")?;
-                for cap in &made {
-                    spec.caps.retain(|c| c.refdes != cap.refdes);
-                    spec.caps.push(cap.clone());
-                }
-                b.record("claude", "add_button_cap", json!({"buttons": buttons, "why": why}));
-                Ok(())
-            })?;
-            let mut out = enclosure_summary(s);
-            out["added"] = json!(buttons.iter().map(|r| format!("Cap {r}")).collect::<Vec<_>>());
-            out["checks"] = check_summary(s);
-            Ok(out)
-        }
-        "remove_button_cap" => {
-            let buttons = string_list(input, "buttons")?;
-            s.edit(|b, _| {
-                let spec = b.enclosure.as_mut().context("there is no enclosure")?;
-                let before = spec.caps.len();
-                spec.caps.retain(|c| !buttons.contains(&c.refdes));
-                if spec.caps.len() == before {
-                    bail!("none of {} has a cap", buttons.join(", "));
-                }
-                b.record("claude", "remove_button_cap", json!({"buttons": buttons}));
-                Ok(())
-            })?;
-            let mut out = enclosure_summary(s);
-            out["removed"] = json!(buttons);
-            Ok(out)
-        }
-        "add_case_part" => {
-            let name = need_str(input, "name")?.trim().to_string();
-            let reserved = ["lid", "tray", "top plate", "bottom plate", "lid spacers"];
-            if name.is_empty() || reserved.contains(&name.to_lowercase().as_str()) || name.to_lowercase().starts_with("cap ") {
-                bail!("`{name}` is the name of a generated piece; give the part its own name");
-            }
-            if s.board.enclosure.is_none() {
-                bail!("there is no enclosure yet; call set_enclosure first");
-            }
-            let part_of = match need_str(input, "part_of")? {
-                "new" => PartOf::New,
-                "lid" => PartOf::Top,
-                "tray" => PartOf::Bottom,
-                other => bail!("unknown part_of `{other}`"),
-            };
-            let datum = match need_str(input, "z_from")? {
-                "board_top" => Datum::BoardTop,
-                "board_bottom" => Datum::BoardBottom,
-                "lid_top" => Datum::LidTop,
-                "lid_underside" => Datum::LidUnderside,
-                "floor" => Datum::Floor,
-                other => bail!("unknown z_from `{other}`"),
-            };
-            let anchor = input.get("measured_from").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(String::from);
-            if let Some(a) = &anchor
-                && s.board.comp(a).is_none()
-                && !s.board.mechanicals.iter().any(|m| &m.name == a)
-                && !s.board.mount_holes.iter().any(|m| &m.name == a)
-            {
-                bail!("nothing on the board is called {a}; measured_from takes a component, an off-board item or a mounting hole");
-            }
-            let mut solids = Vec::new();
-            for (i, v) in input.get("solids").and_then(Value::as_array).context("solids must be a list")?.iter().enumerate() {
-                let n = |k: &str| v.get(k).and_then(Value::as_f64);
-                let need = |k: &str| n(k).filter(|x| *x > 0.0).with_context(|| format!("solid {}: {k} is needed and must be above zero", i + 1));
-                let profile = match need_str(v, "shape")? {
-                    "circle" => Profile::Circle { d: mm(need("diameter_mm")?) },
-                    "rectangle" => Profile::Rect { w: mm(need("width_mm")?), l: mm(need("length_mm")?), r: mm(n("corner_mm").unwrap_or(0.0).max(0.0)) },
-                    "polygon" => {
-                        let pts: Vec<Pt> = v.get("points_mm").and_then(Value::as_array).map(|a| a.iter().filter_map(|p| Some(Pt::mm(p.get(0)?.as_f64()?, p.get(1)?.as_f64()?))).collect()).unwrap_or_default();
-                        if pts.len() < 3 {
-                            bail!("solid {}: a polygon needs at least three [x, y] points in points_mm", i + 1);
-                        }
-                        Profile::Polygon { pts }
-                    }
-                    other => bail!("solid {}: unknown shape `{other}`", i + 1),
-                };
-                let z: Vec<f64> = v.get("z_mm").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
-                if z.len() != 2 || z[1] <= z[0] {
-                    bail!("solid {}: z_mm must be [bottom, top] with top above bottom", i + 1);
-                }
-                solids.push(Solid { cut: need_str(v, "op")? == "cut", profile, at: Pt::mm(n("x_mm").unwrap_or(0.0), n("y_mm").unwrap_or(0.0)), rot: n("rotation").unwrap_or(0.0).round() as i32, z: [mm(z[0]), mm(z[1])] });
-            }
-            if solids.is_empty() {
-                bail!("a part needs at least one solid");
-            }
-            if part_of == PartOf::New && solids.iter().all(|x| x.cut) {
-                bail!("a new piece needs at least one `add` solid; to cut the lid or tray, use part_of lid or tray");
-            }
-            let part = CasePart { name: name.clone(), part_of, anchor, datum, fab: fab_override(input, &["3d_print", "laser_cut", "cnc"])?, held: hold_from(input)?, solids, why: need_str(input, "why")?.to_string() };
-            s.edit(|b, _| {
-                let spec = b.enclosure.as_mut().context("no enclosure")?;
-                spec.parts.retain(|p| p.name != part.name);
-                spec.parts.push(part.clone());
-                b.record("claude", "add_case_part", json!({"name": part.name, "why": part.why}));
-                Ok(())
-            })?;
-            let mut out = enclosure_summary(s);
-            out["added"] = json!(name);
-            out["checks"] = check_summary(s);
-            Ok(out)
-        }
-        "remove_case_part" => {
-            let name = need_str(input, "name")?.to_string();
-            s.edit(|b, _| {
-                let spec = b.enclosure.as_mut().context("there is no enclosure")?;
-                let before = spec.parts.len();
-                spec.parts.retain(|p| p.name != name);
-                if spec.parts.len() == before {
-                    bail!("no custom part named {name}");
-                }
-                b.record("claude", "remove_case_part", json!({"name": name}));
-                Ok(())
-            })?;
-            let mut out = enclosure_summary(s);
-            out["removed"] = json!(name);
-            Ok(out)
         }
         "add_wire" => {
             let name = need_str(input, "name")?.trim().to_string();
@@ -1290,7 +888,7 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
             Ok(json!({"routing": report, "checks": check_summary(s)}))
         }
         "run_checks" => Ok(diagnostics(s)),
-        "gravity_test" => Ok(gravity_summary(s)),
+        "cad" => crate::cad_tool::run(s, input),
         "waive_check" => {
             let w = Waiver { check: need_str(input, "check")?.to_string(), subject: need_str(input, "subject")?.to_string(), reason: need_str(input, "reason")?.to_string() };
             if w.reason.trim().len() < 8 {
@@ -1351,5 +949,5 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
 
 /// True for tools that can change the board, so the view knows to redraw.
 pub fn mutates(name: &str) -> bool {
-    !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "read_datasheet" | "get_enclosure" | "inspect" | "run_checks" | "gravity_test" | "quote" | "export_pcbway")
+    !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "read_datasheet" | "get_enclosure" | "inspect" | "run_checks" | "quote" | "export_pcbway")
 }

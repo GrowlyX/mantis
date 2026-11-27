@@ -1,0 +1,4 @@
+# OpenCascade is built once from source by the cadrum crate and kept here, outside
+# `target`, so `cargo clean` does not throw away a build that takes many minutes.
+[env]
+OCCT_ROOT = { value = ".occt", relative = true }

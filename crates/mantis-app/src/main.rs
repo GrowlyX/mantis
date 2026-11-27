@@ -34,6 +34,9 @@ fn open_session() -> anyhow::Result<Session> {
 }
 
 fn main() {
+    // A CAD program runs in a child copy of this executable, which is this call.
+    mantis_cad::run_worker_if_asked();
+    mantis_cad::install();
     let session = match open_session() {
         Ok(s) => s,
         Err(e) => {

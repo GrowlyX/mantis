@@ -1,0 +1,19 @@
+[package]
+name = "mantis-cad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mantis-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+cadrum = { version = "0.9", features = ["source"] }
+rquickjs = "0.14"
+geo = "0.33"
+
+[dev-dependencies]
+mantis-sim.workspace = true
+mantis-fab.workspace = true

@@ -44,6 +44,8 @@ enum Item {
 enum Tab {
     Checks,
     Parts,
+    /// The CAD program's parameters.
+    Model,
 }
 
 struct Drag {
@@ -211,6 +213,7 @@ impl Workspace {
                     }
                 }
                 Some(("tab", "parts")) => self.tab = Tab::Parts,
+                Some(("tab", "model")) => self.tab = Tab::Model,
                 // Replay the gravity test: `gravity=worst` or `gravity=4` for one way up.
                 Some(("gravity", way)) => self.gravity(way.parse().ok(), cx),
                 // Take hold of a wire and pull it toward a point, as a drag would,
@@ -1160,12 +1163,48 @@ impl Workspace {
         rows
     }
 
+    /// The CAD program's parameters: one row each, stepped down or up, or put back to the program's own value.
+    fn render_model(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let t = self.theme;
+        let built = self.session.lock().ok().and_then(|s| mantis_cad::built(&s.board));
+        let Some(built) = built else { return Vec::new() };
+        let small = |id: (&'static str, usize), label: &'static str| div().id(id).w(px(26.)).h(px(22.)).flex().items_center().justify_center().rounded(px(5.)).bg(t.neutral).text_color(rgb(0xffffff)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).cursor_pointer().hover(|s| s.opacity(0.88)).child(label);
+        built
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let step = p.step.unwrap_or(if p.value.abs() >= 20.0 { 1.0 } else { 0.1 });
+                let clamp = move |v: f64, min: Option<f64>, max: Option<f64>| ((v.max(min.unwrap_or(f64::MIN)).min(max.unwrap_or(f64::MAX))) * 1e4).round() / 1e4;
+                let (name, value, min, max) = (p.name.clone(), p.value, p.min, p.max);
+                let (down, up, reset) = (name.clone(), name.clone(), name.clone());
+                let changed = (p.value - p.default).abs() > 1e-9;
+                let shown = if (p.value - p.value.round()).abs() < 1e-9 { format!("{:.0} {}", p.value, p.unit) } else { format!("{} {}", p.value, p.unit) };
+                div()
+                    .h(px(30.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().w(px(280.)).flex_none().truncate().font_weight(FontWeight::MEDIUM).child(SharedString::from(p.label.clone())))
+                    .child(small(("less", i), "−").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_param(down.clone(), Some(clamp(value - step, min, max)), cx))))
+                    .child(div().w(px(84.)).flex_none().flex().justify_center().child(SharedString::from(shown)))
+                    .child(small(("more", i), "+").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_param(up.clone(), Some(clamp(value + step, min, max)), cx))))
+                    .when(changed, |d| d.child(div().id(("reset", i)).h(px(22.)).px(px(8.)).flex().items_center().rounded(px(5.)).bg(t.neutral).text_color(rgb(0xffffff)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).cursor_pointer().hover(|s| s.opacity(0.88)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_param(reset.clone(), None, cx))).child("Reset")))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     fn render_panel(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let rows = match self.tab {
             Tab::Checks => self.render_checks(cx),
             Tab::Parts => self.render_parts(cx),
+            Tab::Model => self.render_model(cx),
         };
+        let has_model = self.session.lock().map(|s| s.board.cad.is_some()).unwrap_or(false);
+        let tabs: &[(Tab, &'static str)] = if has_model { &[(Tab::Checks, "Checks"), (Tab::Parts, "Parts"), (Tab::Model, "Model")] } else { &[(Tab::Checks, "Checks"), (Tab::Parts, "Parts")] };
         div()
             .h(px(260.))
             .flex_none()
@@ -1174,7 +1213,7 @@ impl Workspace {
             .bg(t.panel)
             .border_t_1()
             .border_color(t.border)
-            .child(div().flex_none().px(px(12.)).pt(px(10.)).pb(px(6.)).flex().child(self.segment("tab", &[(Tab::Checks, "Checks"), (Tab::Parts, "Parts")], self.tab, |this, v, _| this.tab = v, cx)))
+            .child(div().flex_none().px(px(12.)).pt(px(10.)).pb(px(6.)).flex().child(self.segment("tab", tabs, self.tab, |this, v, _| this.tab = v, cx)))
             .child(div().id("panel").flex_1().min_h_0().overflow_y_scroll().px(px(16.)).pb(px(12.)).flex().flex_col().children(rows))
     }
 }

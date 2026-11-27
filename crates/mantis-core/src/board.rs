@@ -255,6 +255,17 @@ pub struct Mechanical {
     pub why: String,
 }
 
+/// A CAD program: JavaScript that builds the mechanical parts from the board.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CadProgram {
+    pub code: String,
+    /// Values chosen for the parameters the program declares, where they differ from its defaults.
+    #[serde(default)]
+    pub params: std::collections::BTreeMap<String, f64>,
+    #[serde(default)]
+    pub why: String,
+}
+
 /// How an off-board item is fixed: stuck, clipped or screwed to something.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Hold {
@@ -320,6 +331,10 @@ pub struct Board {
     /// The enclosure as declared; its pieces are derived by `mech::build`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enclosure: Option<crate::mech::EnclosureSpec>,
+    /// The program that draws the product's mechanical parts. Its solids are derived by
+    /// running it against this board, so they follow the board when it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad: Option<CadProgram>,
     pub waivers: Vec<Waiver>,
     pub log: Vec<LogEntry>,
 }
@@ -378,6 +393,7 @@ impl Board {
             mount_holes: vec![],
             wires: vec![],
             enclosure: None,
+            cad: None,
             waivers: vec![],
             log: vec![],
         }

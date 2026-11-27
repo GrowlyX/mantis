@@ -243,7 +243,7 @@ impl Viewport {
             return;
         }
         // The scene is rebuilt and uploaded only when the board or the view of it changes.
-        let opts = SceneOptions { mode: self.mode, case: self.case, explode: if self.exploded { 16.0 } else { 0.0 }, wires: false, hide: self.dragging };
+        let opts = SceneOptions { mode: self.mode, case: self.case, explode: if self.exploded { 15.0 } else { 0.0 }, wires: false, hide: self.dragging };
         if let Some(play) = self.play.as_mut() {
             let see_through = self.case != CaseView::Closed;
             if play.see_through != see_through {

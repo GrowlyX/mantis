@@ -10,6 +10,7 @@ Mantis is a native Mac app built entirely in Rust on [GPUI](https://www.gpui.rs)
 | --- | --- |
 | `mantis-core` | Board IR in integer nanometres, KiCad and EasyEDA footprint importers, part library, circuit blocks, auto-placer, two-layer autorouter, enclosures derived from the board (case, button caps, custom parts drawn as stacked prisms), wire physics, verification tiers |
 | `mantis-fab` | Gerber X2, Excellon, PCBWay BOM and centroid files, order sheet, live LCSC price and stock, any-part import |
+| `mantis-cad` | Programmatic CAD: a JavaScript modelling API on the OpenCascade kernel (booleans, fillets, chamfers, shells, lofts, sweeps, revolves, STEP), run in a worker process |
 | `mantis-sim` | Gravity test: every piece, screw and off-board item as a rigid body, joined only where a thread, a plug or a stated fixing joins them |
 | `mantis-render` | 3D renderer with per-pixel picking: Metal on macOS, with a CPU rasteriser as fallback and reference; runs headless |
 | `mantis-agent` | Claude Opus 5.5 design agent through `aisdk`, with typed board tools |
@@ -25,6 +26,8 @@ scripts/bundle.sh                            # builds target/Mantis.app
 scripts/install-remote.sh <ssh host>         # installs it on another Mac
 ```
 
+Building needs CMake and a C++17 compiler (`brew install cmake`). The first build compiles OpenCascade 8.0.1 from its official sources, which takes a few minutes; the result is kept in `.occt/` so `cargo clean` does not discard it. OpenCascade is LGPL-2.1 with an exception and is linked statically, which matters if the app is ever distributed.
+
 The agent needs `ANTHROPIC_API_KEY`, or paste a key into the composer on first launch.
 
 ```sh
@@ -34,6 +37,19 @@ mantis-cli export board.mantis out/          # write the PCBWay package
 mantis-cli part C25744                       # import any LCSC part and print its pins
 mantis-cli chat board.mantis "add a status LED on IO10"
 ```
+
+## Mechanical parts are programs
+
+Enclosures, lids, button caps, knobs and every other mechanical part are drawn by a JavaScript program stored with the board. The agent writes it through one tool, `cad`, which runs the program, reports what the kernel measured (sizes, volumes, parts that share space, what each screw holds), runs the gravity test, and returns rendered views so the agent can see its own work and revise. The program reads the board, so the parts follow it when it changes, and it declares its design dimensions as parameters that can be changed in the app's Model tab without calling the model.
+
+```sh
+mantis-cli cad board.mantis case.js --views out/   # run a program, save pictures of the result
+mantis-cli tool board.mantis cad '{"action":"reference"}'   # the modelling API and a worked example
+```
+
+`crates/mantis-cad/src/prelude.js` is the whole modelling API and `example.js` a complete, tested case. Each part is exported as STL and STEP.
+
+`vendor/aisdk` is aisdk 0.6.14 with one patch so tool results can carry images; see `vendor/aisdk/MANTIS.md`.
 
 ## What the checks mean
 

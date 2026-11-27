@@ -9,6 +9,7 @@
 pub mod gpu;
 mod scene;
 pub mod replay;
+pub mod shots;
 
 pub use scene::{CaseView, Scene, SceneOptions, Tri, ViewMode, build_object, build_scene, build_wires, build_wires_except, posed, slab_under, wire_tube};
 
@@ -234,6 +235,17 @@ impl Frame {
             return Pick::None;
         }
         Pick::decode(self.ids[y * self.w + x])
+    }
+
+    /// The frame as PNG bytes.
+    pub fn png(&self) -> Vec<u8> {
+        let mut rgba = self.rgba.clone();
+        if self.bgra {
+            rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        let _ = image::write_buffer_with_format(&mut out, &rgba, self.w as u32, self.h as u32, image::ColorType::Rgba8, image::ImageFormat::Png);
+        out.into_inner()
     }
 
     pub fn save_png(&self, path: &std::path::Path) -> image::ImageResult<()> {

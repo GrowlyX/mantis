@@ -73,6 +73,13 @@ pub fn export(board: &Board, dir: &Path) -> Result<Option<(Vec<PathBuf>, String)
         std::fs::write(&stl_path, stl(piece))?;
         let mut names = vec![stl_path.file_name().unwrap().to_string_lossy().into_owned()];
         files.push(stl_path);
+        // A kernel solid also goes out as STEP: exact geometry, which machine shops quote from.
+        if let Some(step) = piece.solid.as_ref().and_then(|x| x.step.as_ref()) {
+            let p = dir.join(file_name(&board.name, &piece.name, "step"));
+            std::fs::write(&p, step)?;
+            names.push(p.file_name().unwrap().to_string_lossy().into_owned());
+            files.push(p);
+        }
         if let Some(text) = dxf(piece) {
             let p = dir.join(file_name(&board.name, &piece.name, "dxf"));
             std::fs::write(&p, text)?;
@@ -92,7 +99,7 @@ pub fn export(board: &Board, dir: &Path) -> Result<Option<(Vec<PathBuf>, String)
             piece.volume_mm3() / 1000.0,
             names.join(", ")
         );
-        if piece.fab.process == mech::Process::Cnc {
+        if piece.fab.process == mech::Process::Cnc && piece.solid.is_none() {
             sheet += "                 Machine shops usually quote from STEP, which Mantis does not write yet; the STL carries the exact geometry.\n";
         }
     }
