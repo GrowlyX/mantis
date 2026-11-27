@@ -7,8 +7,8 @@ use crate::transcript::{Call, Chat, Part, Step, Turn, Working};
 use crate::viewport::Viewport;
 use futures::StreamExt;
 use gpui::{
-    App, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent,
-    Subscription, Window, actions, prelude::*, px,
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent, Subscription,
+    Window, actions, prelude::*, px,
 };
 use mantis_agent::{Agent, AgentEvent, ModelChoice, Published, Session, Snapshot, Steering};
 use mantis_core::board::Layer;
@@ -17,10 +17,10 @@ use mantis_core::geom::to_mm;
 use mantis_core::{Board, route};
 use mantis_fab::{ExportOptions, bom, export_pcbway, pricing};
 use mantis_render::{CaseView, Pick, ViewMode};
+use mantis_store::{ChatInfo, FileInfo, Memory, Project, TraceEvent};
 use mantis_ui::{Changed, MessageScrollerHandle, Mode, Submitted, TextInput, Textarea, Toast, tween};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use mantis_store::{FileInfo, Memory, Project, TraceEvent};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex};
 
 mod browser;
 mod edit;
+mod explorer;
+mod form;
 mod markdown;
 mod panel;
 mod panes;
@@ -74,13 +76,20 @@ struct Drag {
     grab: Option<edit::Grab>,
 }
 
-/// A project that has been opened this run: its design, and the agent working on it.
-/// One stays loaded when another is opened, so a turn can finish in the background.
+/// A project that has been opened this run: its design. One stays loaded when another is
+/// opened, so a turn can finish in the background.
 #[derive(Clone)]
 struct Loaded {
     session: Arc<Mutex<Session>>,
     /// The design as the session last published it, which is what the interface reads.
     published: Published,
+}
+
+/// A conversation that has been opened this run, and the agent that speaks in it. Every
+/// conversation of a project works on that project's one design.
+#[derive(Clone)]
+struct Talk {
+    project: String,
     agent: Arc<Mutex<Option<Agent>>>,
     /// Set to end the running turn.
     stop: Arc<AtomicBool>,
@@ -88,12 +97,41 @@ struct Loaded {
     steering: Steering,
 }
 
+impl Talk {
+    fn new(project: &str, chat: &Chat) -> Talk {
+        let (stop, steering) = (Arc::new(AtomicBool::new(false)), Steering::default());
+        // The agent picks the conversation up from what was said, without the working behind it.
+        let agent = mantis_agent::anthropic_key().map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_steering(steering.clone()).with_transcript(chat.spoken()));
+        Talk { project: project.to_string(), agent: Arc::new(Mutex::new(agent)), stop, steering }
+    }
+}
+
+/// What the window opens on: a project, its design, one of its conversations, and the list
+/// of every project and conversation.
+pub struct First {
+    pub project: Project,
+    pub board: Board,
+    pub chat: ChatInfo,
+    pub turns: Chat,
+    pub projects: Vec<Project>,
+    pub chats: Vec<ChatInfo>,
+}
+
+/// A name being edited in the sidebar.
+#[derive(Clone, PartialEq)]
+enum Naming {
+    Project(String),
+    Chat(String),
+}
+
 pub struct Workspace {
     /// Where everything that outlives the window is kept.
     store: Arc<Store>,
     /// The project that is open, by its id in the store, and what is loaded for it.
     project: String,
-    /// A project being fetched from the store, to be opened when it arrives.
+    /// The conversation that is open, which is one of the open project's.
+    chat_id: String,
+    /// A conversation being fetched from the store, to be opened when it arrives.
     opening: Option<String>,
     /// Counts changes made to the list here, so an answer from the store that set out before
     /// one of them does not undo it.
@@ -114,15 +152,24 @@ pub struct Workspace {
     wants_gravity: Option<Option<usize>>,
     /// What was last said about the selection, and for which selection of which design.
     described: RefCell<Option<Described>>,
-    agent: Arc<Mutex<Option<Agent>>>,
-    stop: Arc<AtomicBool>,
     /// The three columns, each drawn and cached on its own.
     panes: Option<[Entity<Pane>; 3]>,
-    /// Every project opened this run, the open one included, and each one's conversation.
+    /// Every project opened this run, the open one included.
     loaded: HashMap<String, Loaded>,
+    /// Every conversation opened this run, by its id: what has been said and who says it.
+    talks: HashMap<String, Talk>,
     chats: HashMap<String, Chat>,
-    /// What the sidebar lists.
+    /// The conversation last open in each project this run.
+    last_chat: HashMap<String, String>,
+    /// What the sidebar lists: every project, and every project's conversations.
     projects: Vec<Project>,
+    conversations: Vec<ChatInfo>,
+    /// The projects whose conversations are shown under them in the sidebar.
+    expanded: HashSet<String>,
+    /// The dialog that starts a project or changes how one is marked.
+    form: form::ProjectForm,
+    /// The workspace's files as a tree.
+    explorer: explorer::Explorer,
     has_key: bool,
     key_error: Option<String>,
     input: Entity<Textarea>,
@@ -153,10 +200,9 @@ pub struct Workspace {
     // The sidebar.
     sidebar_collapsed: bool,
     searching: bool,
-    renaming: Option<String>,
-    /// The project the right-click menu is about, and the one waiting on "Delete this project?".
-    menu_project: Option<String>,
-    pending_delete: Option<String>,
+    renaming: Option<Naming>,
+    /// The project or conversation waiting on "Delete this …?".
+    pending_delete: Option<Naming>,
     /// The row under the pointer, which the sliding highlight follows.
     hovered_row: Option<(sidebar::Rail, usize)>,
     last_row_top: Cell<f32>,
@@ -238,7 +284,7 @@ fn traced(turn: u32, events: &[AgentEvent]) -> Vec<TraceEvent> {
                     so_far.push_str(more);
                 }
             }
-            _ => out.push(TraceEvent { seq: 0, turn, at, kind: kind.into(), data }),
+            _ => out.push(TraceEvent { seq: 0, chat: None, turn, at, kind: kind.into(), data }),
         }
     }
     out
@@ -254,11 +300,21 @@ fn layout_path() -> Option<PathBuf> {
     Some(mantis_agent::config_path()?.with_file_name("window.json"))
 }
 
-/// The project that was open last time, by its id.
-pub fn last_project() -> Option<String> {
+/// What was saved of the layout last time, under one name.
+fn saved_layout(name: &str) -> Option<String> {
     let text = std::fs::read_to_string(layout_path()?).ok()?;
     let saved: serde_json::Value = serde_json::from_str(&text).ok()?;
-    saved["project"].as_str().map(String::from)
+    saved[name].as_str().map(String::from)
+}
+
+/// The project that was open last time, by its id.
+pub fn last_project() -> Option<String> {
+    saved_layout("project")
+}
+
+/// The conversation that was open last time, by its id.
+pub fn last_chat() -> Option<String> {
+    saved_layout("chat")
 }
 
 /// A colour as the three bytes the board renderer takes.
@@ -293,9 +349,8 @@ fn chosen(cx: &Context<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut 
 
 impl Workspace {
     /// The window on one project, already fetched from the store along with the list of them all.
-    pub fn new(store: Arc<Store>, project: Project, board: Board, chat: Chat, projects: Vec<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let key = mantis_agent::anthropic_key();
-        let has_key = key.is_some();
+    pub fn new(store: Arc<Store>, first: First, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let has_key = mantis_agent::anthropic_key().is_some();
         let bare = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut input = TextInput::new(placeholder, window, cx);
@@ -317,6 +372,11 @@ impl Workspace {
         let rename_input = bare("", window, cx);
         let rename_focus = rename_input.focus_handle(cx);
         let browser = browser::Browser::new(window, cx);
+        let form = form::ProjectForm::new(window, cx);
+        let explorer = explorer::Explorer::new(window, cx);
+        let form_name = form.name.clone();
+        let editor = explorer.editor.clone();
+        let (naming, naming_focus) = (explorer.naming.clone(), explorer.naming.focus_handle(cx));
         let (field, field_focus) = (browser.field.clone(), browser.field.focus_handle(cx));
         let commit = browser.commit.clone();
         let subs = vec![
@@ -335,6 +395,15 @@ impl Workspace {
                 }
             }),
             cx.subscribe(&commit, |this, _, _: &Submitted, cx| this.commit_version(cx)),
+            cx.subscribe_in(&form_name, window, |this, _, _: &Submitted, window, cx| this.submit_form(window, cx)),
+            cx.subscribe(&form_name, |this, _, _: &Changed, cx| this.touch(Column::Rail, cx)),
+            cx.subscribe(&editor, |this, _, _: &Changed, cx| this.edited_file(cx)),
+            cx.subscribe_in(&naming, window, |this, _, _: &Submitted, window, cx| this.create_file(window, cx)),
+            // Leaving the new file's name without pressing Return lets it go.
+            cx.on_blur(&naming_focus, window, |this, _, cx| {
+                this.explorer.creating = false;
+                this.touch(Column::Board, cx);
+            }),
             // Leaving the name keeps it, as pressing Return does.
             cx.on_blur(&rename_focus, window, |this, _, cx| {
                 let text = this.rename_input.read(cx).text().to_string();
@@ -346,36 +415,36 @@ impl Workspace {
                 }
             }),
         ];
+        let First { project, board, chat, turns, projects, chats: conversations } = first;
         let path = project.id;
         let session = Session::at(board, store.place(&path));
-        let (stop, steering) = (Arc::new(AtomicBool::new(false)), Steering::default());
-        let first = Loaded {
-            published: session.published(),
-            session: Arc::new(Mutex::new(session)),
-            agent: Arc::new(Mutex::new(key.map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_steering(steering.clone()).with_transcript(chat.spoken())))),
-            stop,
-            steering,
-        };
+        let loaded = Loaded { published: session.published(), session: Arc::new(Mutex::new(session)) };
+        let talk = Talk::new(&path, &turns);
         let mut ws = Workspace {
             store,
             project: path.clone(),
+            chat_id: chat.id.clone(),
             opening: None,
             list_changes: 0,
             files: Vec::new(),
             notes: Vec::new(),
-            session: first.session.clone(),
-            design: first.published.get(),
-            published: first.published.clone(),
+            session: loaded.session.clone(),
+            design: loaded.published.get(),
+            published: loaded.published.clone(),
             derived: None,
             deriving: None,
             wants_gravity: None,
             described: RefCell::new(None),
-            agent: first.agent.clone(),
-            stop: first.stop.clone(),
             panes: None,
-            loaded: HashMap::from([(path.clone(), first)]),
-            chats: HashMap::from([(path, chat)]),
+            loaded: HashMap::from([(path.clone(), loaded)]),
+            talks: HashMap::from([(chat.id.clone(), talk)]),
+            chats: HashMap::from([(chat.id.clone(), turns)]),
+            last_chat: HashMap::from([(path.clone(), chat.id.clone())]),
             projects,
+            conversations,
+            expanded: HashSet::from([path]),
+            form,
+            explorer,
             has_key,
             key_error: None,
             input,
@@ -399,7 +468,6 @@ impl Workspace {
             sidebar_collapsed: false,
             searching: false,
             renaming: None,
-            menu_project: None,
             pending_delete: None,
             hovered_row: None,
             last_row_top: Cell::new(0.),
@@ -455,7 +523,9 @@ impl Workspace {
     fn upgrade_parts(&self) {
         let (session, done) = (self.session.clone(), self.view.borrow().fetched.clone());
         std::thread::spawn(move || {
-            let Ok(board) = session.lock().map(|s| s.board.clone()) else { return };
+            let Ok(board) = session.lock().map(|s| s.board.clone()) else {
+                return;
+            };
             let upgraded = pricing::upgrade_parts(&board);
             if upgraded.is_empty() {
                 return;
@@ -548,7 +618,9 @@ impl Workspace {
 
     /// Pass each frame the render thread finishes to the board view, and draw it.
     fn listen_for_frames(&mut self, cx: &mut Context<Self>) {
-        let Some(mut frames) = self.view.borrow_mut().frames() else { return };
+        let Some(mut frames) = self.view.borrow_mut().frames() else {
+            return;
+        };
         let view = Rc::downgrade(&self.view);
         cx.spawn(async move |this, cx| {
             while let Some(mut frame) = frames.next().await {
@@ -566,14 +638,30 @@ impl Workspace {
         .detach();
     }
 
-    // The open project's conversation ---------------------------------------------------
+    // The open conversation ------------------------------------------------------------
 
     fn chat(&self) -> &Chat {
-        self.chats.get(&self.project).expect("the open project has a conversation")
+        self.chats.get(&self.chat_id).expect("the open conversation is loaded")
     }
 
     fn chat_mut(&mut self) -> &mut Chat {
-        self.chats.entry(self.project.clone()).or_default()
+        self.chats.entry(self.chat_id.clone()).or_default()
+    }
+
+    /// The open conversation's agent and the way to stop or steer it.
+    fn talk(&self) -> Option<&Talk> {
+        self.talks.get(&self.chat_id)
+    }
+
+    /// The open conversation's turn has been asked to stop.
+    fn stopping(&self) -> bool {
+        self.talk().is_some_and(|t| t.stop.load(Ordering::SeqCst))
+    }
+
+    fn stop_turn(&self) {
+        if let Some(talk) = self.talk() {
+            talk.stop.store(true, Ordering::SeqCst);
+        }
     }
 
     /// A turn is running in the open project.
@@ -609,11 +697,16 @@ impl Workspace {
         if scripted() {
             return;
         }
-        let Some(saved) = layout_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return };
+        let Some(saved) = layout_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
+            return;
+        };
         self.sidebar_collapsed = saved["sidebar_collapsed"].as_bool().unwrap_or(false);
         self.board_open = saved["board_open"].as_bool().unwrap_or(true);
         self.board_wide = saved["board_wide"].as_bool().unwrap_or(false) && self.board_open;
         self.board_width = saved["board_width"].as_f64().map(|w| w as f32);
+        if let Some(open) = saved["expanded"].as_array() {
+            self.expanded.extend(open.iter().filter_map(|v| v.as_str().map(String::from)));
+        }
         self.effort = match saved["effort"].as_str() {
             Some("Fast") => Effort::Fast,
             Some("Max") => Effort::Max,
@@ -633,6 +726,8 @@ impl Workspace {
             "board_width": self.board_width,
             "effort": self.effort.label(),
             "project": self.project,
+            "chat": self.chat_id,
+            "expanded": self.expanded.iter().collect::<Vec<_>>(),
         });
         let _ = path.parent().map(std::fs::create_dir_all);
         let _ = std::fs::write(path, saved.to_string());
@@ -645,7 +740,7 @@ impl Workspace {
         self.save_layout();
     }
 
-    // Projects -------------------------------------------------------------------------
+    // Projects and their conversations ----------------------------------------------------
 
     /// The open project's name.
     fn title(&self) -> String {
@@ -656,20 +751,43 @@ impl Workspace {
         self.projects.iter().find(|p| p.id == project).map_or_else(|| "Untitled".to_string(), |p| p.name.clone())
     }
 
-    /// Ask the store for the list of projects, on another thread, once every change made
-    /// here has reached it.
+    /// A conversation's title, or what it is called until it has one.
+    fn chat_title(&self, chat: &str) -> String {
+        self.conversations.iter().find(|c| c.id == chat).map(|c| c.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "New chat".into())
+    }
+
+    /// A conversation has been named, by hand or from what was first asked in it.
+    fn chat_named(&self, chat: &str) -> bool {
+        self.conversations.iter().any(|c| c.id == chat && !c.title.is_empty())
+    }
+
+    /// A project's conversations, the most recently spoken in first.
+    fn chats_of(&self, project: &str) -> Vec<&ChatInfo> {
+        self.conversations.iter().filter(|c| c.project == project).collect()
+    }
+
+    /// The project a conversation belongs to.
+    fn project_of(&self, chat: &str) -> Option<String> {
+        self.talks.get(chat).map(|t| t.project.clone()).or_else(|| self.conversations.iter().find(|c| c.id == chat).map(|c| c.project.clone()))
+    }
+
+    /// Ask the store for the list of projects and conversations, on another thread, once
+    /// every change made here has reached it.
     fn refresh_projects(&mut self, cx: &mut Context<Self>) {
         let (store, asked_at) = (self.store.clone(), self.list_changes);
         let work = cx.background_executor().spawn(async move {
             store.writer.flush(std::time::Duration::from_secs(10));
-            store.api.projects()
+            anyhow::Ok((store.api.projects()?, store.api.chats(None)?))
         });
         cx.spawn(async move |this, cx| {
-            let Ok(list) = work.await else { return };
+            let Ok((list, chats)) = work.await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 // An answer from before a change made here would undo it; the next one will not.
-                if this.list_changes == asked_at && this.projects != list {
+                if this.list_changes == asked_at && (this.projects != list || this.conversations != chats) {
                     this.projects = list;
+                    this.conversations = chats;
                     this.touch(Column::Rail, cx);
                     this.touch(Column::Conversation, cx);
                 }
@@ -696,6 +814,7 @@ impl Workspace {
                 }
                 if let Ok(files) = files {
                     this.files = files;
+                    this.files_changed(cx);
                 }
                 if let Ok(notes) = notes {
                     this.notes = notes;
@@ -707,20 +826,29 @@ impl Workspace {
     }
 
     /// Keep a conversation in the store. Nothing waits for it.
-    fn keep_chat(&self, project: &str) {
-        let Some(chat) = self.chats.get(project) else { return };
-        let Ok(turns) = serde_json::to_value(&chat.turns) else { return };
-        let id = project.to_string();
+    fn keep_chat(&self, chat: &str) {
+        let Some(kept) = self.chats.get(chat) else {
+            return;
+        };
+        let Ok(turns) = serde_json::to_value(&kept.turns) else {
+            return;
+        };
+        let id = chat.to_string();
         self.store.writer.submit(Some(format!("chat:{id}")), move |store| store.put_chat(&id, &turns));
     }
 
-    /// Add to a project's trace: what happened, as it happened.
-    fn trace(&self, project: &str, events: Vec<TraceEvent>) {
+    /// Add to a project's trace what happened in one of its conversations, as it happened.
+    fn trace(&self, chat: &str, mut events: Vec<TraceEvent>) {
+        let Some(project) = self.project_of(chat) else {
+            return;
+        };
         if events.is_empty() {
             return;
         }
-        let id = project.to_string();
-        self.store.writer.submit(None, move |store| store.append_trace(&id, &events));
+        for event in &mut events {
+            event.chat = Some(chat.to_string());
+        }
+        self.store.writer.submit(None, move |store| store.append_trace(&project, &events));
     }
 
     fn set_searching(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -732,49 +860,76 @@ impl Workspace {
         }
     }
 
-    /// Take a project fetched from the store into the window, ready to be shown.
-    fn take_in(&mut self, id: &str, board: Board, chat: Chat) {
+    /// Take a project's design fetched from the store into the window.
+    fn take_in_project(&mut self, id: &str, board: Board) {
         let session = Session::at(board, self.store.place(id));
-        let (stop, steering) = (Arc::new(AtomicBool::new(false)), Steering::default());
-        // The agent picks the conversation up from what was said, without the working behind it.
-        let agent = mantis_agent::anthropic_key().map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_steering(steering.clone()).with_transcript(chat.spoken()));
-        let loaded = Loaded { published: session.published(), session: Arc::new(Mutex::new(session)), agent: Arc::new(Mutex::new(agent)), stop, steering };
-        self.loaded.insert(id.to_string(), loaded);
-        self.chats.insert(id.to_string(), chat);
+        self.loaded.insert(id.to_string(), Loaded { published: session.published(), session: Arc::new(Mutex::new(session)) });
     }
 
-    /// Open a project. One opened before is shown at once; any other is fetched from the store
-    /// first, on another thread, while the one that is open stays up.
+    /// Take a conversation fetched from the store into the window, with an agent to speak in it.
+    fn take_in_chat(&mut self, project: &str, chat: &str, turns: Chat) {
+        self.talks.insert(chat.to_string(), Talk::new(project, &turns));
+        self.chats.insert(chat.to_string(), turns);
+    }
+
+    /// Open a project at the conversation last open in it, else its most recent.
     fn open_project(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if id == self.project {
             return;
         }
-        if self.loaded.contains_key(&id) {
-            self.opening = None;
-            self.show_project(id, window, cx);
+        let chat = self.last_chat.get(&id).cloned().or_else(|| self.chats_of(&id).first().map(|c| c.id.clone()));
+        match chat {
+            Some(chat) => self.open_chat(chat, window, cx),
+            None => self.new_chat(id, window, cx),
+        }
+    }
+
+    /// Open a conversation. One opened before is shown at once. Any other is fetched from the
+    /// store first, with its project's design if that has not been opened either, on another
+    /// thread, while what is open stays up.
+    fn open_chat(&mut self, chat: String, window: &mut Window, cx: &mut Context<Self>) {
+        if chat == self.chat_id {
             return;
         }
-        self.opening = Some(id.clone());
+        let Some(project) = self.project_of(&chat) else {
+            return;
+        };
+        let (need_board, need_turns) = (!self.loaded.contains_key(&project), !self.chats.contains_key(&chat));
+        if !need_board && !need_turns {
+            self.opening = None;
+            self.show_chat(chat, window, cx);
+            return;
+        }
+        self.opening = Some(chat.clone());
         self.touch(Column::Rail, cx);
         let store = self.store.clone();
         let work = cx.background_executor().spawn({
-            let id = id.clone();
-            async move { store.open(&id) }
+            let (project, chat) = (project.clone(), chat.clone());
+            async move {
+                let board = if need_board { Some(store.open(&project)?) } else { None };
+                let turns = if need_turns { Some(store.open_chat(&chat)?) } else { None };
+                anyhow::Ok((board, turns))
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
             let fetched = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Another was asked for while this one was on its way.
-                if this.opening.as_ref() != Some(&id) {
+                if this.opening.as_ref() != Some(&chat) {
                     return;
                 }
                 this.opening = None;
                 match fetched {
-                    Ok((board, chat)) => {
-                        this.take_in(&id, board, chat);
-                        this.show_project(id, window, cx);
+                    Ok((board, turns)) => {
+                        if let Some(board) = board.filter(|_| !this.loaded.contains_key(&project)) {
+                            this.take_in_project(&project, board);
+                        }
+                        if let Some(turns) = turns.filter(|_| !this.chats.contains_key(&chat)) {
+                            this.take_in_chat(&project, &chat, turns);
+                        }
+                        this.show_chat(chat, window, cx);
                     }
-                    Err(e) => drop(Toast::error("Could not open the project").description(format!("{e:#}")).show(cx)),
+                    Err(e) => drop(Toast::error("Could not open the conversation").description(format!("{e:#}")).show(cx)),
                 }
                 cx.notify();
             });
@@ -782,55 +937,96 @@ impl Workspace {
         .detach();
     }
 
-    /// Put a project that has been taken in on screen.
-    fn show_project(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(loaded) = self.loaded.get(&id).cloned() else { return };
-        (self.session, self.agent, self.stop) = (loaded.session, loaded.agent, loaded.stop);
-        self.published = loaded.published;
-        self.design = self.published.get();
-        self.derived = None;
-        self.wants_gravity = None;
-        *self.described.borrow_mut() = None;
-        self.project = id;
+    /// Put a conversation that has been taken in on screen, and its project's design with it.
+    fn show_chat(&mut self, chat: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.talks.get(&chat).map(|t| t.project.clone()) else {
+            return;
+        };
+        if project != self.project {
+            let Some(loaded) = self.loaded.get(&project).cloned() else {
+                return;
+            };
+            self.session = loaded.session;
+            self.published = loaded.published;
+            self.design = self.published.get();
+            self.derived = None;
+            self.wants_gravity = None;
+            *self.described.borrow_mut() = None;
+            self.project = project.clone();
+            (self.files, self.notes) = (Vec::new(), Vec::new());
+            self.explorer.reset();
+            // The board view, its selection and what is being dragged all belong to the project.
+            self.view = Rc::new(RefCell::new(Viewport::new()));
+            self.listen_for_frames(cx);
+            self.derive(cx);
+            self.refresh_workspace(cx);
+            self.drag = None;
+            self.menu_target = Pick::None;
+            self.param_edits.clear();
+            if matches!(self.tab, Tab::Model) {
+                self.tab = Tab::Checks;
+            }
+            self.upgrade_parts();
+        }
+        self.chat_id = chat.clone();
+        self.last_chat.insert(project.clone(), chat);
+        self.expanded.insert(project);
         self.chat_mut().unseen = false;
-        (self.files, self.notes) = (Vec::new(), Vec::new());
-        // The board view, its selection and the transcript's place all belong to the project.
-        self.view = Rc::new(RefCell::new(Viewport::new()));
-        self.listen_for_frames(cx);
-        self.derive(cx);
-        self.refresh_workspace(cx);
+        // The transcript's place belongs to the conversation.
         self.scroller = MessageScrollerHandle::new();
-        self.drag = None;
-        self.menu_target = Pick::None;
-        self.param_edits.clear();
         self.renaming = None;
         self.copied = None;
-        if matches!(self.tab, Tab::Model) {
-            self.tab = Tab::Checks;
-        }
         self.input.update(cx, |input, cx| input.clear(cx));
-        self.upgrade_parts();
         self.save_layout();
         self.focus_input(window, cx);
         cx.notify();
     }
 
+    /// Ask for a new project: the dialog that names it and says what it starts with.
     fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form.open_new(window, cx);
+        cx.notify();
+    }
+
+    /// Make a project, open it, and once it is open copy in the files it was given and say
+    /// what it was asked to be.
+    fn start_project(&mut self, start: form::Start, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
+        let files = start.files.clone();
         let work = cx.background_executor().spawn(async move {
-            let project = store.create("Untitled")?;
-            let opened = store.open(&project.id)?;
-            anyhow::Ok((project, opened))
+            let project = store.create(&start.name, start.icon, start.color)?;
+            let board = store.open(&project.id)?;
+            let chat = match store.api.chats(Some(&project.id))?.into_iter().next() {
+                Some(chat) => chat,
+                None => store.api.create_chat(&project.id, "")?,
+            };
+            let turns = store.open_chat(&chat.id)?;
+            let imported = (!files.is_empty()).then(|| store.import_files(&project.id, "", &files));
+            anyhow::Ok((project, board, chat, turns, imported))
         });
+        let brief = start.brief;
         cx.spawn_in(window, async move |this, cx| {
             let made = work.await;
             let _ = this.update_in(cx, |this, window, cx| match made {
-                Ok((project, (board, chat))) => {
+                Ok((project, board, chat, turns, imported)) => {
                     this.list_changes += 1;
-                    this.take_in(&project.id, board, chat);
-                    let id = project.id.clone();
+                    this.take_in_project(&project.id, board);
+                    this.take_in_chat(&project.id, &chat.id, turns);
                     this.projects.insert(0, project);
-                    this.show_project(id, window, cx);
+                    this.conversations.insert(0, chat.clone());
+                    this.show_chat(chat.id, window, cx);
+                    if let Some((copied, failed)) = imported {
+                        let toast = if failed.is_empty() {
+                            Toast::success(format!("Added {copied} file{}", if copied == 1 { "" } else { "s" }))
+                        } else {
+                            Toast::warning(format!("Added {copied} files; {} could not be", failed.len())).description(failed.join("\n"))
+                        };
+                        toast.show(cx);
+                        this.refresh_workspace(cx);
+                    }
+                    if !brief.trim().is_empty() {
+                        this.submit(brief, cx);
+                    }
                     this.refresh_projects(cx);
                 }
                 Err(e) => drop(Toast::error("Could not start a project").description(format!("{e:#}")).show(cx)),
@@ -839,18 +1035,66 @@ impl Workspace {
         .detach();
     }
 
-    fn begin_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.project_name(&id);
+    /// Start a project called Untitled without asking anything, for when one has to be open.
+    fn blank_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let start = form::Start { name: "Untitled".into(), ..Default::default() };
+        self.start_project(start, window, cx);
+    }
+
+    /// Start a conversation in a project, and open it.
+    fn new_chat(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let need_board = !self.loaded.contains_key(&project);
+        let work = cx.background_executor().spawn({
+            let project = project.clone();
+            async move {
+                let board = if need_board { Some(store.open(&project)?) } else { None };
+                anyhow::Ok((store.api.create_chat(&project, "")?, board))
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let made = work.await;
+            let _ = this.update_in(cx, |this, window, cx| match made {
+                Ok((chat, board)) => {
+                    this.list_changes += 1;
+                    if let Some(board) = board.filter(|_| !this.loaded.contains_key(&project)) {
+                        this.take_in_project(&project, board);
+                    }
+                    this.take_in_chat(&project, &chat.id, Chat::default());
+                    this.conversations.insert(0, chat.clone());
+                    this.show_chat(chat.id, window, cx);
+                    this.refresh_projects(cx);
+                }
+                Err(e) => drop(Toast::error("Could not start a conversation").description(format!("{e:#}")).show(cx)),
+            });
+        })
+        .detach();
+    }
+
+    fn begin_rename(&mut self, naming: Naming, window: &mut Window, cx: &mut Context<Self>) {
+        let title = match &naming {
+            Naming::Project(id) => self.project_name(id),
+            Naming::Chat(id) => self.conversations.iter().find(|c| &c.id == id).map(|c| c.title.clone()).unwrap_or_default(),
+        };
+        if let Naming::Chat(id) = &naming
+            && let Some(project) = self.project_of(id)
+        {
+            self.expanded.insert(project);
+        }
         self.rename_input.update(cx, |input, cx| input.set_text(&title, cx));
-        self.renaming = Some(id);
+        self.renaming = Some(naming);
         window.focus(&self.rename_input.focus_handle(cx));
         cx.notify();
     }
 
     fn commit_rename(&mut self, title: String, cx: &mut Context<Self>) {
-        let Some(id) = self.renaming.take() else { return };
-        if !title.trim().is_empty() && title.trim() != self.project_name(&id) {
-            self.rename_project(&id, &title, cx);
+        let Some(naming) = self.renaming.take() else {
+            return;
+        };
+        match naming {
+            Naming::Project(id) if !title.trim().is_empty() && title.trim() != self.project_name(&id) => self.rename_project(&id, &title, cx),
+            Naming::Chat(id) if !title.trim().is_empty() => self.rename_chat(&id, &title, cx),
+            _ => {}
         }
         cx.notify();
     }
@@ -858,7 +1102,7 @@ impl Workspace {
     /// Give a project a new name. It shows at once; the store is told behind it, and if the
     /// name was taken, the one the store settled on replaces it when the list is next read.
     fn rename_project(&mut self, id: &str, title: &str, cx: &mut Context<Self>) {
-        let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+        let title = mantis_store::clean_title(title);
         if title.is_empty() {
             return;
         }
@@ -880,16 +1124,52 @@ impl Workspace {
         self.refresh_projects(cx);
     }
 
+    /// Mark a project with another icon or colour.
+    fn mark_project(&mut self, id: &str, icon: Option<String>, color: Option<String>, cx: &mut Context<Self>) {
+        self.list_changes += 1;
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == id) {
+            project.icon = icon.clone().filter(|i| !i.is_empty());
+            project.color = color.clone().filter(|c| !c.is_empty());
+        }
+        let (project, change) = (id.to_string(), mantis_store::ProjectChange { name: None, icon: Some(icon.unwrap_or_default()), color: Some(color.unwrap_or_default()) });
+        self.store.writer.submit(None, move |store| store.update_project(&project, &change).map(drop));
+        self.refresh_projects(cx);
+    }
+
+    fn rename_chat(&mut self, id: &str, title: &str, cx: &mut Context<Self>) {
+        let title = mantis_store::clean_title(title);
+        self.list_changes += 1;
+        if let Some(chat) = self.conversations.iter_mut().find(|c| c.id == id) {
+            chat.title = title.clone();
+        }
+        let chat = id.to_string();
+        self.store.writer.submit(None, move |store| store.rename_chat(&chat, &title).map(drop));
+        self.touch(Column::Conversation, cx);
+        self.refresh_projects(cx);
+    }
+
+    /// Some conversation of the project has a turn running.
+    fn project_busy(&self, project: &str) -> bool {
+        self.talks.iter().any(|(id, t)| t.project == project && self.chats.get(id).is_some_and(|c| c.busy))
+    }
+
     fn delete_project(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chats.get(&id).is_some_and(|c| c.busy) {
+        if self.project_busy(&id) {
             Toast::error("Could not delete the project").description("Wait for the turn to finish, or stop it").show(cx);
             return;
         }
         self.list_changes += 1;
         self.projects.retain(|p| p.id != id);
-        self.loaded.remove(&id);
+        self.conversations.retain(|c| c.project != id);
+        self.expanded.remove(&id);
+        self.last_chat.remove(&id);
         if id != self.project {
-            self.chats.remove(&id);
+            self.loaded.remove(&id);
+            let gone: Vec<String> = self.talks.iter().filter(|(_, t)| t.project == id).map(|(c, _)| c.clone()).collect();
+            for chat in gone {
+                self.talks.remove(&chat);
+                self.chats.remove(&chat);
+            }
         }
         let gone = id.clone();
         self.store.writer.submit(None, move |store| store.delete_project(&gone));
@@ -897,7 +1177,36 @@ impl Workspace {
             // Something else has to be open: the next project, or a new one if this was the last.
             match self.projects.first().map(|p| p.id.clone()) {
                 Some(next) => self.open_project(next, window, cx),
-                None => self.new_project(window, cx),
+                None => self.blank_project(window, cx),
+            }
+        }
+        self.refresh_projects(cx);
+    }
+
+    fn delete_chat(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chats.get(&id).is_some_and(|c| c.busy) {
+            Toast::error("Could not delete the conversation").description("Wait for the turn to finish, or stop it").show(cx);
+            return;
+        }
+        let Some(project) = self.project_of(&id) else {
+            return;
+        };
+        self.list_changes += 1;
+        self.conversations.retain(|c| c.id != id);
+        if self.last_chat.get(&project) == Some(&id) {
+            self.last_chat.remove(&project);
+        }
+        if id != self.chat_id {
+            self.talks.remove(&id);
+            self.chats.remove(&id);
+        }
+        let gone = id.clone();
+        self.store.writer.submit(None, move |store| store.delete_chat(&gone));
+        if id == self.chat_id {
+            // The project stays open, at another of its conversations or a new one.
+            match self.chats_of(&project).first().map(|c| c.id.clone()) {
+                Some(next) => self.open_chat(next, window, cx),
+                None => self.new_chat(project, window, cx),
             }
         }
         self.refresh_projects(cx);
@@ -906,7 +1215,14 @@ impl Workspace {
     /// A conversation that has been read, with thinking, calls, an answer and what followed it.
     fn sample_chat() -> Vec<Turn> {
         use crate::transcript::CallState;
-        let call = |name: &str, input: serde_json::Value, state: CallState, summary: &str, detail: &str| Call { name: name.into(), input: Some(input), state, summary: summary.into(), detail: detail.into(), open: false };
+        let call = |name: &str, input: serde_json::Value, state: CallState, summary: &str, detail: &str| Call {
+            name: name.into(),
+            input: Some(input),
+            state,
+            summary: summary.into(),
+            detail: detail.into(),
+            open: false,
+        };
         vec![
             Turn::User("What is R3 for, and is this board ready to order?".into()),
             Turn::Assistant {
@@ -1035,11 +1351,36 @@ impl Workspace {
                     self.searching = true;
                     self.search_input.update(cx, |input, cx| input.set_text(text, cx));
                 }
+                Some(("rename", "chat")) => {
+                    let chat = self.chat_id.clone();
+                    self.begin_rename(Naming::Chat(chat), window, cx);
+                }
                 Some(("rename", _)) => {
                     let path = self.project.clone();
-                    self.begin_rename(path, window, cx);
+                    self.begin_rename(Naming::Project(path), window, cx);
                 }
-                Some(("delete", _)) => self.pending_delete = Some(self.project.clone()),
+                Some(("delete", "chat")) => self.pending_delete = Some(Naming::Chat(self.chat_id.clone())),
+                Some(("delete", _)) => self.pending_delete = Some(Naming::Project(self.project.clone())),
+                // The dialog that starts a project, or the one that changes the open project.
+                Some(("form", "new")) => self.form.open_new(window, cx),
+                Some(("form", "edit")) => {
+                    let project = self.projects.iter().find(|p| p.id == self.project).cloned();
+                    if let Some(project) = project {
+                        self.form.open_edit(&project, window, cx);
+                    }
+                }
+                // Projects listed closed in the sidebar, by name: `collapse=Charger|Lamp`.
+                Some(("collapse", names)) => {
+                    let ids: Vec<String> = self.projects.iter().filter(|p| names.split('|').any(|n| n == p.name)).map(|p| p.id.clone()).collect();
+                    for id in ids {
+                        self.expanded.remove(&id);
+                    }
+                }
+                // A file of the workspace opened in the Files tab: `file=firmware/src/main.c`.
+                Some(("file", path)) => {
+                    self.tab = Tab::Files;
+                    self.open_in_explorer(path.to_string(), cx);
+                }
                 Some(("tab", "files")) => self.tab = Tab::Files,
                 Some(("tab", "memory")) => self.tab = Tab::Memory,
                 // Stand in for a tool that works on the design for a while: hold it for this many
@@ -1132,7 +1473,9 @@ impl Workspace {
             }
         }
         self.scripted_presses(window, cx);
-        let Some(path) = std::env::var_os("MANTIS_SNAPSHOT").map(PathBuf::from) else { return };
+        let Some(path) = std::env::var_os("MANTIS_SNAPSHOT").map(PathBuf::from) else {
+            return;
+        };
         let id = crate::snapshot::window_id(window);
         // How long the interface thread went without running anything, measured by a task
         // that should wake every 5 ms. A stall is the window not answering.
@@ -1316,9 +1659,15 @@ impl Workspace {
                 let spec = m.spec()?;
                 let head = match m.head {
                     mantis_core::board::ScrewHead::None => "hole only".to_string(),
-                    mantis_core::board::ScrewHead::Pan => format!("pan head · {} mm long", to_mm(m.length)),
-                    mantis_core::board::ScrewHead::Countersunk => format!("countersunk · {} mm long", to_mm(m.length)),
-                    mantis_core::board::ScrewHead::Socket => format!("socket cap · {} mm long", to_mm(m.length)),
+                    mantis_core::board::ScrewHead::Pan => {
+                        format!("pan head · {} mm long", to_mm(m.length))
+                    }
+                    mantis_core::board::ScrewHead::Countersunk => {
+                        format!("countersunk · {} mm long", to_mm(m.length))
+                    }
+                    mantis_core::board::ScrewHead::Socket => {
+                        format!("socket cap · {} mm long", to_mm(m.length))
+                    }
                 };
                 Some((format!("{} · {}", m.name, m.thread), head, format!("{} mm hole, {} mm head", to_mm(spec.hole), to_mm(spec.head_dia))))
             }
@@ -1342,7 +1691,9 @@ impl Workspace {
             }
             Pick::Track(i) => format!("[Selected track on net {}]", b.tracks.get(i)?.net),
             Pick::Via(i) => format!("[Selected via on net {}]", b.vias.get(i)?.net),
-            Pick::Mechanical(i) => format!("[Selected off-board item {}]", b.mechanicals.get(i)?.name),
+            Pick::Mechanical(i) => {
+                format!("[Selected off-board item {}]", b.mechanicals.get(i)?.name)
+            }
             Pick::Mount(i) => format!("[Selected mounting hole {}]", b.mount_holes.get(i)?.name),
             Pick::Wire(i) => format!("[Selected wire {}]", b.wires.get(i)?.name),
             Pick::Piece(_) => format!("[Selected enclosure piece {}]", self.describe(pick)?.0),
@@ -1368,11 +1719,11 @@ impl Workspace {
         }
         match mantis_agent::save_anthropic_key(&text) {
             Ok(()) => {
-                // Every project opened so far gets an agent; none can be mid-turn without a key.
-                for (path, loaded) in &self.loaded {
-                    let spoken = self.chats.get(path).map(Chat::spoken).unwrap_or_default();
-                    if let Ok(mut agent) = loaded.agent.try_lock() {
-                        *agent = Some(Agent::new(ModelChoice::default(), text.clone()).with_cancel(loaded.stop.clone()).with_steering(loaded.steering.clone()).with_transcript(spoken));
+                // Every conversation opened so far gets an agent; none can be mid-turn without a key.
+                for (chat, talk) in &self.talks {
+                    let spoken = self.chats.get(chat).map(Chat::spoken).unwrap_or_default();
+                    if let Ok(mut agent) = talk.agent.try_lock() {
+                        *agent = Some(Agent::new(ModelChoice::default(), text.clone()).with_cancel(talk.stop.clone()).with_steering(talk.steering.clone()).with_transcript(spoken));
                     }
                 }
                 self.has_key = true;
@@ -1416,22 +1767,29 @@ impl Workspace {
         self.ask(text, cx);
     }
 
-    /// Start a turn in the open project with what the person wrote.
+    /// Start a turn in the open conversation with what the person wrote.
     fn ask(&mut self, text: String, cx: &mut Context<Self>) {
-        // A project still called Untitled takes its name from what is first asked of it.
-        if self.title().starts_with("Untitled") && self.chat().turns.is_empty() && !scripted() {
+        // A conversation takes its name from what is first asked in it, and so does a project
+        // still called Untitled.
+        if self.chat().turns.is_empty() && !scripted() {
             let title = projects::safe_title(&text);
-            let id = self.project.clone();
             if !title.is_empty() {
-                self.rename_project(&id, &title, cx);
+                if !self.chat_named(&self.chat_id) {
+                    let chat = self.chat_id.clone();
+                    self.rename_chat(&chat, &title, cx);
+                }
+                if self.title().starts_with("Untitled") {
+                    let id = self.project.clone();
+                    self.rename_project(&id, &title, cx);
+                }
             }
         }
         let sent = match self.selection_context() {
             Some(ctx) => format!("{ctx}\n{text}"),
             None => text.clone(),
         };
-        let path = self.project.clone();
-        self.start_turn(path, text, sent, cx);
+        let chat = self.chat_id.clone();
+        self.start_turn(chat, text, sent, cx);
     }
 
     /// Hand a queued message to the turn that is running: the model reads it at its next step.
@@ -1442,8 +1800,8 @@ impl Workspace {
         }
         let text = self.chat_mut().queue.remove(index);
         if self.busy() {
-            if let Some(loaded) = self.loaded.get(&self.project) {
-                loaded.steering.say(text.clone());
+            if let Some(talk) = self.talk() {
+                talk.steering.say(text.clone());
             }
             self.chat_mut().steering.push(text);
             self.touch(Column::Conversation, cx);
@@ -1457,15 +1815,15 @@ impl Workspace {
         if self.busy() || self.chat().turns.is_empty() {
             return;
         }
-        let path = self.project.clone();
+        let chat = self.chat_id.clone();
         self.chat_mut().busy = true;
         self.chat_mut().compacting = true;
-        self.run_agent(path, |agent, _, emit| agent.compact(&emit), cx);
+        self.run_agent(chat, |agent, _, emit| agent.compact(&emit), cx);
     }
 
-    /// Run one turn in a project, which need not stay the open one while it runs.
+    /// Run one turn in a conversation, which need not stay the open one while it runs.
     fn start_turn(&mut self, path: String, shown: String, sent: String, cx: &mut Context<Self>) {
-        if !self.loaded.contains_key(&path) {
+        if !self.talks.get(&path).is_some_and(|t| self.loaded.contains_key(&t.project)) {
             return;
         }
         let chat = self.chats.entry(path.clone()).or_default();
@@ -1475,8 +1833,8 @@ impl Workspace {
         let turn = chat.turns.len() as u32;
         // What was asked is kept at once, and opens the turn's trace exactly as it was sent.
         self.keep_chat(&path);
-        self.trace(&path, vec![TraceEvent { seq: 0, turn, at: mantis_store::now_ms(), kind: "user".into(), data: serde_json::json!({"text": sent, "effort": self.effort.level()}) }]);
-        if path == self.project {
+        self.trace(&path, vec![TraceEvent { seq: 0, chat: None, turn, at: mantis_store::now_ms(), kind: "user".into(), data: serde_json::json!({"text": sent, "effort": self.effort.level()}) }]);
+        if path == self.chat_id {
             self.scroller.scroll_to_end(true);
         }
         let effort = self.effort.level();
@@ -1490,12 +1848,19 @@ impl Workspace {
         );
     }
 
-    /// Give a project's agent a job on a thread of its own, and take in what it reports until it is done.
+    /// Give a conversation's agent a job on a thread of its own, and take in what it reports until it is done.
     fn run_agent(&mut self, path: String, job: impl FnOnce(&mut Agent, &Arc<Mutex<Session>>, mantis_agent::Emit) -> anyhow::Result<()> + Send + 'static, cx: &mut Context<Self>) {
-        let Some(loaded) = self.loaded.get(&path).cloned() else { return };
+        let Some(talk) = self.talks.get(&path).cloned() else {
+            return;
+        };
+        let Some(loaded) = self.loaded.get(&talk.project).cloned() else {
+            return;
+        };
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<AgentEvent>();
         std::thread::spawn(move || {
-            let Ok(mut guard) = loaded.agent.lock() else { return };
+            let Ok(mut guard) = talk.agent.lock() else {
+                return;
+            };
             let Some(a) = guard.as_mut() else { return };
             let events = tx.clone();
             if let Err(e) = job(a, &loaded.session, Arc::new(move |ev| drop(events.unbounded_send(ev)))) {
@@ -1540,12 +1905,17 @@ impl Workspace {
             }
         }
         // Only the columns this touches are drawn again: the conversation for every event,
-        // the board when the design moved.
-        if path == self.project {
+        // the board when the design moved. Another conversation of the open project moves
+        // the board too.
+        if path == self.chat_id {
+            self.touch(Column::Conversation, cx);
+        } else {
+            self.touch(Column::Rail, cx);
+        }
+        if self.project_of(path).as_ref() == Some(&self.project) {
             if workspace {
                 self.refresh_workspace(cx);
             }
-            self.touch(Column::Conversation, cx);
             if board && self.sync(cx) {
                 self.touch(Column::Board, cx);
                 if self.view.borrow().selected != Pick::None {
@@ -1556,7 +1926,7 @@ impl Workspace {
     }
 
     fn end_turn(&mut self, path: String, cx: &mut Context<Self>) {
-        let elsewhere = path != self.project;
+        let elsewhere = path != self.chat_id;
         let mut turn = 0;
         if let Some(chat) = self.chats.get_mut(&path) {
             chat.finish();
@@ -1564,13 +1934,13 @@ impl Workspace {
             turn = chat.turns.iter().rposition(|t| matches!(t, Turn::User(_))).map_or(0, |i| i + 1) as u32;
         }
         self.keep_chat(&path);
-        self.trace(&path, vec![TraceEvent { seq: 0, turn, at: mantis_store::now_ms(), kind: "end".into(), data: serde_json::Value::Null }]);
+        self.trace(&path, vec![TraceEvent { seq: 0, chat: None, turn, at: mantis_store::now_ms(), kind: "end".into(), data: serde_json::Value::Null }]);
         self.refresh_projects(cx);
-        if !elsewhere {
+        if self.project_of(&path).as_ref() == Some(&self.project) {
             self.refresh_workspace(cx);
         }
         // What was handed to the turn and never read goes back to the head of the queue.
-        let unread = self.loaded.get(&path).map(|l| l.steering.take()).unwrap_or_default();
+        let unread = self.talks.get(&path).map(|t| t.steering.take()).unwrap_or_default();
         let next = self.chats.get_mut(&path).and_then(|chat| {
             chat.steering.clear();
             chat.queue.splice(0..0, unread);
@@ -1590,7 +1960,7 @@ impl Workspace {
     /// Add something that happened to the open conversation, and keep it.
     fn note(&mut self, turn: Turn) {
         self.chat_mut().turns.push(turn);
-        self.keep_chat(&self.project);
+        self.keep_chat(&self.chat_id);
         self.scroller.scroll_to_end(true);
     }
 
@@ -1747,7 +2117,9 @@ impl Workspace {
     /// If the pointer is on a wire, take hold of it. Returns the height the
     /// held point starts at, which is the plane it is dragged in.
     fn grab_wire(&mut self, pos: Point<Pixels>) -> Option<f32> {
-        let Pick::Wire(wi) = self.view.borrow().pick_at(pos) else { return None };
+        let Pick::Wire(wi) = self.view.borrow().pick_at(pos) else {
+            return None;
+        };
         if self.busy() {
             return None;
         }
@@ -1835,7 +2207,9 @@ impl Workspace {
                 let release = !live.moved && ev.modifiers.alt;
                 if live.moved || release {
                     let _ = s.edit(|b, _| {
-                        let Some(w) = b.wires.get_mut(live.wire) else { return Ok(()) };
+                        let Some(w) = b.wires.get_mut(live.wire) else {
+                            return Ok(());
+                        };
                         if release {
                             // Option-click lets the whole wire go back to its natural shape.
                             w.waypoints.clear();
@@ -1876,7 +2250,6 @@ impl Workspace {
         }
         self.touch(Column::Board, cx);
     }
-
 }
 
 impl Focusable for Workspace {
@@ -1906,5 +2279,6 @@ impl Render for Workspace {
             .child(self.sidebar_control(window, cx))
             .child(self.upload_dialog(cx))
             .child(self.delete_dialog(cx))
+            .child(self.project_dialog(window, cx))
     }
 }

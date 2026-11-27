@@ -1,7 +1,7 @@
 //! The store from the other side of HTTP. This is all the app holds.
 
 use crate::server::encode;
-use crate::{Api, Document, FileInfo, Memory, NewProject, Project, TraceEvent, clean_path};
+use crate::{Api, ChatInfo, Document, FileInfo, Memory, NewProject, Project, ProjectChange, TraceEvent, clean_path};
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -85,8 +85,8 @@ impl Api for Client {
         Ok(serde_json::from_value(self.json("POST", "/v1/projects", Body::Json(json!(new)))?)?)
     }
 
-    fn rename_project(&self, id: &str, name: &str) -> Result<Project> {
-        Ok(serde_json::from_value(self.json("PATCH", &format!("/v1/projects/{}", encode(id)), Body::Json(json!({"name": name})))?)?)
+    fn update_project(&self, id: &str, change: &ProjectChange) -> Result<Project> {
+        Ok(serde_json::from_value(self.json("PATCH", &format!("/v1/projects/{}", encode(id)), Body::Json(json!(change)))?)?)
     }
 
     fn delete_project(&self, id: &str) -> Result<()> {
@@ -101,12 +101,28 @@ impl Api for Client {
         self.json("PUT", &format!("/v1/projects/{}/board", encode(id)), Body::Json(data.clone()))?["revision"].as_u64().context("the store did not say which revision it kept")
     }
 
-    fn chat(&self, id: &str) -> Result<Value> {
-        Ok(self.json("GET", &format!("/v1/projects/{}/chat", encode(id)), Body::None)?["turns"].take())
+    fn chats(&self, project: Option<&str>) -> Result<Vec<ChatInfo>> {
+        Ok(serde_json::from_value(self.json("GET", &format!("/v1/chats?{}", Client::scope(project)), Body::None)?["chats"].take())?)
     }
 
-    fn put_chat(&self, id: &str, turns: &Value) -> Result<()> {
-        self.send("PUT", &format!("/v1/projects/{}/chat", encode(id)), Body::Json(json!({"turns": turns}))).map(drop)
+    fn create_chat(&self, project: &str, title: &str) -> Result<ChatInfo> {
+        Ok(serde_json::from_value(self.json("POST", &format!("/v1/projects/{}/chats", encode(project)), Body::Json(json!({"title": title})))?)?)
+    }
+
+    fn rename_chat(&self, chat: &str, title: &str) -> Result<ChatInfo> {
+        Ok(serde_json::from_value(self.json("PATCH", &format!("/v1/chats/{}", encode(chat)), Body::Json(json!({"title": title})))?)?)
+    }
+
+    fn delete_chat(&self, chat: &str) -> Result<()> {
+        self.send("DELETE", &format!("/v1/chats/{}", encode(chat)), Body::None).map(drop)
+    }
+
+    fn chat(&self, chat: &str) -> Result<Value> {
+        Ok(self.json("GET", &format!("/v1/chats/{}/turns", encode(chat)), Body::None)?["turns"].take())
+    }
+
+    fn put_chat(&self, chat: &str, turns: &Value) -> Result<()> {
+        self.send("PUT", &format!("/v1/chats/{}/turns", encode(chat)), Body::Json(json!({"turns": turns}))).map(drop)
     }
 
     fn append_trace(&self, id: &str, events: &[TraceEvent]) -> Result<()> {

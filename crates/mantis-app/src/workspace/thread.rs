@@ -649,7 +649,7 @@ impl Workspace {
         let ink = Ink::of(cx);
         let typed = !self.input.read(cx).text().trim().is_empty();
         if self.busy() && !typed {
-            let stopping = self.stop.load(std::sync::atomic::Ordering::SeqCst);
+            let stopping = self.stopping();
             return div()
                 .id("stop")
                 .flex()
@@ -663,7 +663,7 @@ impl Workspace {
                 .when(stopping, |d| d.opacity(0.4))
                 .when(!stopping, |d| d.cursor_pointer().hover(|s| s.opacity(0.9)))
                 .tooltip(mantis_ui::tooltip("Stop generating"))
-                .on_click(click(cx, |this, _, _| this.stop.store(true, std::sync::atomic::Ordering::SeqCst)))
+                .on_click(click(cx, |this, _, _| this.stop_turn()))
                 .child(Icon::new("player-stop-filled").size(px(16.)))
                 .into_any_element();
         }

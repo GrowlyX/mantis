@@ -4,8 +4,8 @@
 use super::*;
 use gpui::{AnyElement, FontWeight, SharedString, div, px};
 use mantis_ui::{
-    Badge, BadgeVariant, Button, ButtonGroup, ButtonSize, ButtonVariant, Empty, FONT_MONO, GroupButton, ScrollArea, Slider, Table, TableBody, TableCell, TableFooter, TableHead,
-    TableHeader, TableRow, Tabs, Theme,
+    Badge, BadgeVariant, Button, ButtonGroup, ButtonSize, ButtonVariant, Empty, FONT_MONO, GroupButton, ScrollArea, Slider, Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow,
+    Tabs, Theme,
 };
 
 /// What a check came to. One meaning keeps one badge everywhere.
@@ -47,7 +47,9 @@ impl Workspace {
         let t = Theme::of(cx);
         // The checks run on another thread; until a design's first are in there is nothing to list.
         // After that the last results stay up while the next are worked out.
-        let Some(derived) = self.derived.clone() else { return working_out("Checking") };
+        let Some(derived) = self.derived.clone() else {
+            return working_out("Checking");
+        };
         let (refs, report) = (self.design.board.components.iter().map(|c| c.refdes.clone()).collect::<Vec<_>>(), &derived.report);
         let mut list = div().flex().flex_col().px(px(16.)).pb(px(12.));
         for (tier, name, method) in TIERS {
@@ -57,7 +59,15 @@ impl Workspace {
                 _ => Verdict::Pass,
             };
             list = list.child(
-                div().flex().flex_none().items_center().gap(px(10.)).h(px(32.)).child(div().flex().flex_none().w(px(72.)).child(verdict(worst))).child(div().flex_none().child(name)).child(div().flex_1().min_w_0().truncate().text_color(t.muted_foreground).child(method)),
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(32.))
+                    .child(div().flex().flex_none().w(px(72.)).child(verdict(worst)))
+                    .child(div().flex_none().child(name))
+                    .child(div().flex_1().min_w_0().truncate().text_color(t.muted_foreground).child(method)),
             );
             for (i, d) in report.tier(tier).enumerate() {
                 let kind = match (&d.waived, d.severity) {
@@ -93,7 +103,9 @@ impl Workspace {
 
     fn parts(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = Theme::of(cx);
-        let Some(derived) = self.derived.clone() else { return working_out("Pricing") };
+        let Some(derived) = self.derived.clone() else {
+            return working_out("Pricing");
+        };
         let (quote, index) = (&derived.quote, self.design.board.components.iter().enumerate().map(|(i, c)| (c.refdes.clone(), i)).collect::<Vec<_>>());
         if quote.lines.is_empty() {
             return div().flex().flex_col().size_full().items_center().justify_center().child(Empty::new("No parts").icon("inbox")).into_any_element();
@@ -103,7 +115,12 @@ impl Workspace {
             let first = index.iter().find(|(r, _)| *r == c.line.refs[0]).map(|x| x.1);
             let refs = if c.line.refs.len() > 4 { format!("{} +{}", c.line.refs[..3].join(" "), c.line.refs.len() - 3) } else { c.line.refs.join(" ") };
             let stock = c.line.offer.as_ref().map(|o| o.stock).unwrap_or(0);
-            let part = div().flex().items_center().gap(px(8.)).child(mono(format!("{} · {}", c.line.mpn, c.line.package)).text_color(t.muted_foreground)).when(stock == 0, |d| d.child(Badge::new("No stock").variant(BadgeVariant::Destructive)));
+            let part = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(mono(format!("{} · {}", c.line.mpn, c.line.package)).text_color(t.muted_foreground))
+                .when(stock == 0, |d| d.child(Badge::new("No stock").variant(BadgeVariant::Destructive)));
             body = body.row(
                 TableRow::new()
                     .child(TableCell::new(mono(refs)))
@@ -119,7 +136,13 @@ impl Workspace {
             );
         }
         let table = Table::new("parts")
-            .header(TableHeader::new().row(TableRow::new().children([TableHead::new("Refs"), TableHead::new("Value"), TableHead::new("Part"), TableHead::new("Each").right(), TableHead::new("Total").right()])))
+            .header(TableHeader::new().row(TableRow::new().children([
+                TableHead::new("Refs"),
+                TableHead::new("Value"),
+                TableHead::new("Part"),
+                TableHead::new("Each").right(),
+                TableHead::new("Total").right(),
+            ])))
             .body(body)
             .footer(TableFooter::new().row(TableRow::new().child(TableCell::new(format!("{} boards", quote.boards)).span(4)).child(TableCell::new(mono(money(quote.parts_total))).right())));
         div().flex().flex_col().px(px(16.)).pb(px(12.)).child(table).into_any_element()
@@ -147,14 +170,35 @@ impl Workspace {
             let control = match (p.min, p.max) {
                 (Some(min), Some(max)) if max > min => {
                     let name = name.clone();
-                    div().flex().flex_none().w(px(220.)).child(Slider::new(("param", i), value as f32).min(min as f32).max(max as f32).step(step as f32).on_change(on(cx, move |this, v: f32, _, cx| this.edit_param(name.clone(), (v as f64 * 1e4).round() / 1e4, cx)))).into_any_element()
+                    div()
+                        .flex()
+                        .flex_none()
+                        .w(px(220.))
+                        .child(
+                            Slider::new(("param", i), value as f32)
+                                .min(min as f32)
+                                .max(max as f32)
+                                .step(step as f32)
+                                .on_change(on(cx, move |this, v: f32, _, cx| this.edit_param(name.clone(), (v as f64 * 1e4).round() / 1e4, cx))),
+                        )
+                        .into_any_element()
                 }
                 // With no range to slide along, step down and up.
                 _ => {
                     let (less, more) = (name.clone(), name.clone());
                     ButtonGroup::new()
-                        .button(GroupButton::icon(("less", i), "minus").size(ButtonSize::IconSm).variant(ButtonVariant::Outline).on_click(click(cx, move |this, _, cx| this.edit_param(less.clone(), value - step, cx))))
-                        .button(GroupButton::icon(("more", i), "plus").size(ButtonSize::IconSm).variant(ButtonVariant::Outline).on_click(click(cx, move |this, _, cx| this.edit_param(more.clone(), value + step, cx))))
+                        .button(
+                            GroupButton::icon(("less", i), "minus")
+                                .size(ButtonSize::IconSm)
+                                .variant(ButtonVariant::Outline)
+                                .on_click(click(cx, move |this, _, cx| this.edit_param(less.clone(), value - step, cx))),
+                        )
+                        .button(
+                            GroupButton::icon(("more", i), "plus")
+                                .size(ButtonSize::IconSm)
+                                .variant(ButtonVariant::Outline)
+                                .on_click(click(cx, move |this, _, cx| this.edit_param(more.clone(), value + step, cx))),
+                        )
                         .into_any_element()
                 }
             };
@@ -170,38 +214,22 @@ impl Workspace {
                     .child(div().flex_none().w(px(260.)).truncate().child(SharedString::from(label)))
                     .child(control)
                     .child(mono(shown).flex_none().w(px(84.)))
-                    .when(changed, |d| d.child(Button::icon(("reset", i), "arrow-back-up").variant(ButtonVariant::Ghost).size(ButtonSize::IconSm).tooltip("Reset").on_click(click(cx, move |this, _, cx| this.set_params(vec![(reset.clone(), None)], cx))))),
+                    .when(changed, |d| {
+                        d.child(
+                            Button::icon(("reset", i), "arrow-back-up")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::IconSm)
+                                .tooltip("Reset")
+                                .on_click(click(cx, move |this, _, cx| this.set_params(vec![(reset.clone(), None)], cx))),
+                        )
+                    }),
             );
         }
         list.into_any_element()
     }
 
-    /// The project's workspace: what the agent and the app have written beside the design.
-    /// Pressing a file opens a copy of it in whatever the system opens that kind with.
-    fn files(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = Theme::of(cx);
-        if self.files.is_empty() {
-            return div().flex().flex_col().size_full().items_center().justify_center().child(Empty::new("No files").icon("inbox").description("Notes, calculations and firmware kept with this project show here.")).into_any_element();
-        }
-        let size = |bytes: u64| if bytes < 1024 { format!("{bytes} B") } else if bytes < 1024 * 1024 { format!("{:.1} kB", bytes as f64 / 1024.) } else { format!("{:.1} MB", bytes as f64 / 1_048_576.) };
-        let now = std::time::SystemTime::now();
-        let mut body = TableBody::new();
-        for file in &self.files {
-            let path = file.path.clone();
-            body = body.row(
-                TableRow::new()
-                    .child(TableCell::new(mono(file.path.clone())))
-                    .child(TableCell::new(mono(size(file.size)).text_color(t.muted_foreground)).right())
-                    .child(TableCell::new(SharedString::from(crate::projects::day_label(file.updated_at, now))).right())
-                    .on_click(click(cx, move |this, _, cx| this.open_file(path.clone(), cx))),
-            );
-        }
-        let table = Table::new("files").header(TableHeader::new().row(TableRow::new().children([TableHead::new("File"), TableHead::new("Size").right(), TableHead::new("Changed").right()]))).body(body);
-        div().flex().flex_col().px(px(16.)).pb(px(12.)).child(table).into_any_element()
-    }
-
     /// Fetch a workspace file and hand a copy to the system to open.
-    fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(super) fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
         let (store, project) = (self.store.clone(), self.project.clone());
         let work = cx.background_executor().spawn(async move {
             let bytes = store.api.read_file(&project, &path)?;
@@ -226,7 +254,14 @@ impl Workspace {
     fn memory(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = Theme::of(cx);
         if self.notes.is_empty() {
-            return div().flex().flex_col().size_full().items_center().justify_center().child(Empty::new("Nothing noted").icon("inbox").description("What the agent learns about this project and how you like things done is kept here.")).into_any_element();
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(Empty::new("Nothing noted").icon("inbox").description("What the agent learns about this project and how you like things done is kept here."))
+                .into_any_element();
         }
         let mut list = div().flex().flex_col().px(px(16.)).pb(px(12.));
         for (i, note) in self.notes.iter().enumerate() {
@@ -248,7 +283,13 @@ impl Workspace {
                             .child(mantis_ui::ChatText::new(note.name.clone()))
                             .child(div().flex().flex_col().font_weight(FontWeight::NORMAL).text_color(t.muted_foreground).child(mantis_ui::ChatText::new(note.content.clone()))),
                     )
-                    .child(Button::icon(("forget", i), "trash").variant(ButtonVariant::Ghost).size(ButtonSize::IconSm).tooltip("Forget").on_click(click(cx, move |this, _, cx| this.forget(scope.clone(), name.clone(), cx)))),
+                    .child(
+                        Button::icon(("forget", i), "trash")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::IconSm)
+                            .tooltip("Forget")
+                            .on_click(click(cx, move |this, _, cx| this.forget(scope.clone(), name.clone(), cx))),
+                    ),
             );
         }
         list.into_any_element()
@@ -268,13 +309,16 @@ impl Workspace {
         let behind = self.derived.is_some() && self.current().is_none();
         let tab = if self.tab == Tab::Model && !has_model { Tab::Checks } else { self.tab };
         // The tabs there are for this project, in order.
-        let tabs: Vec<(Tab, &'static str)> = [(Tab::Checks, "Checks"), (Tab::Design, "Design"), (Tab::Parts, "Parts"), (Tab::Model, "Model"), (Tab::Files, "Files"), (Tab::Memory, "Memory")].into_iter().filter(|(t, _)| *t != Tab::Model || has_model).collect();
+        let tabs: Vec<(Tab, &'static str)> = [(Tab::Checks, "Checks"), (Tab::Design, "Design"), (Tab::Parts, "Parts"), (Tab::Model, "Model"), (Tab::Files, "Files"), (Tab::Memory, "Memory")]
+            .into_iter()
+            .filter(|(t, _)| *t != Tab::Model || has_model)
+            .collect();
         let index = tabs.iter().position(|(t, _)| *t == tab).unwrap_or(0);
         let body = match tab {
             Tab::Checks => self.checks(cx),
             Tab::Parts => self.parts(cx),
             Tab::Model => self.model(cx),
-            Tab::Files => self.files(cx),
+            Tab::Files => self.explorer_tab(cx),
             Tab::Memory => self.memory(cx),
             Tab::Design => self.design_tab(cx),
         };
@@ -307,7 +351,13 @@ impl Workspace {
                     .when(errors > 0, |d| d.child(Badge::new(count(errors, "error", "errors")).variant(BadgeVariant::Destructive)))
                     .when(warnings > 0, |d| d.child(Badge::new(count(warnings, "warning", "warnings")))),
             )
-            // The Design tab scrolls its browser and inspector on their own.
-            .child(div().flex().flex_col().flex_1().min_h_0().map(|d| if tab == Tab::Design { d.child(body) } else { d.child(ScrollArea::new("panel-scroll").size_full().child(body)) }))
+            // The Design and Files tabs scroll their parts on their own.
+            .child(
+                div().flex().flex_col().flex_1().min_h_0().map(
+                    |d| {
+                        if matches!(tab, Tab::Design | Tab::Files) { d.child(body) } else { d.child(ScrollArea::new("panel-scroll").size_full().child(body)) }
+                    },
+                ),
+            )
     }
 }

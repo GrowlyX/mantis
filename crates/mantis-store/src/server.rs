@@ -4,7 +4,7 @@
 //! body itself, with its media type in `Content-Type`. Every request carries the
 //! server's token as a bearer when the server was given one.
 
-use crate::{Api, MAX_FILE_BYTES, NewProject, TraceEvent};
+use crate::{Api, MAX_FILE_BYTES, NewProject, ProjectChange, TraceEvent};
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -136,23 +136,31 @@ fn answer(api: &dyn Api, token: Option<&str>, request: &mut tiny_http::Request) 
 
         ("GET", ["v1", "projects"]) => done(api.projects().map(|p| json!({"projects": p}))),
         ("POST", ["v1", "projects"]) => done(parsed().and_then(|v| Ok(serde_json::from_value::<NewProject>(v)?)).and_then(|new| api.create_project(&new)).map(|p| json!(p))),
-        ("PATCH", ["v1", "projects", id]) => done(parsed().and_then(|v| api.rename_project(id, v["name"].as_str().context("a name is needed")?)).map(|p| json!(p))),
+        ("PATCH", ["v1", "projects", id]) => done(parsed().and_then(|v| Ok(serde_json::from_value::<ProjectChange>(v)?)).and_then(|change| api.update_project(id, &change)).map(|p| json!(p))),
         ("DELETE", ["v1", "projects", id]) => done(api.delete_project(id).map(|()| json!({"deleted": true}))),
 
         ("GET", ["v1", "projects", id, "board"]) => done(api.board(id).map(|d| json!(d))),
         ("PUT", ["v1", "projects", id, "board"]) => done(parsed().and_then(|v| api.put_board(id, &v)).map(|revision| json!({"revision": revision}))),
 
-        ("GET", ["v1", "projects", id, "chat"]) => done(api.chat(id).map(|turns| json!({"turns": turns}))),
-        ("PUT", ["v1", "projects", id, "chat"]) => done(parsed().and_then(|v| api.put_chat(id, &v["turns"])).map(|()| json!({"saved": true}))),
+        ("GET", ["v1", "chats"]) => done(api.chats(asked("project")).map(|c| json!({"chats": c}))),
+        ("POST", ["v1", "projects", id, "chats"]) => done(parsed().and_then(|v| api.create_chat(id, v["title"].as_str().unwrap_or_default())).map(|c| json!(c))),
+        ("PATCH", ["v1", "chats", id]) => done(parsed().and_then(|v| api.rename_chat(id, v["title"].as_str().context("a title is needed")?)).map(|c| json!(c))),
+        ("DELETE", ["v1", "chats", id]) => done(api.delete_chat(id).map(|()| json!({"deleted": true}))),
+        ("GET", ["v1", "chats", id, "turns"]) => done(api.chat(id).map(|turns| json!({"turns": turns}))),
+        ("PUT", ["v1", "chats", id, "turns"]) => done(parsed().and_then(|v| api.put_chat(id, &v["turns"])).map(|()| json!({"saved": true}))),
 
         ("GET", ["v1", "projects", id, "trace"]) => {
             let number = |name: &str, otherwise: i64| asked(name).and_then(|v| v.parse().ok()).unwrap_or(otherwise);
             done(api.trace(id, number("after", 0), number("limit", 500) as u32).map(|events| json!({"events": events})))
         }
-        ("POST", ["v1", "projects", id, "trace"]) => done(parsed().and_then(|v| Ok(serde_json::from_value::<Vec<TraceEvent>>(v["events"].clone())?)).and_then(|events| api.append_trace(id, &events)).map(|()| json!({"saved": true}))),
+        ("POST", ["v1", "projects", id, "trace"]) => {
+            done(parsed().and_then(|v| Ok(serde_json::from_value::<Vec<TraceEvent>>(v["events"].clone())?)).and_then(|events| api.append_trace(id, &events)).map(|()| json!({"saved": true})))
+        }
 
         ("GET", ["v1", "memory"]) => done(api.memories(asked("project")).map(|m| json!({"memories": m}))),
-        ("PUT", ["v1", "memory"]) => done(parsed().and_then(|v| api.remember(v["project"].as_str(), v["name"].as_str().context("a name is needed")?, v["content"].as_str().unwrap_or_default())).map(|m| json!(m))),
+        ("PUT", ["v1", "memory"]) => {
+            done(parsed().and_then(|v| api.remember(v["project"].as_str(), v["name"].as_str().context("a name is needed")?, v["content"].as_str().unwrap_or_default())).map(|m| json!(m)))
+        }
         ("DELETE", ["v1", "memory"]) => done(asked("name").context("a name is needed").and_then(|name| api.forget(asked("project"), name)).map(|was| json!({"deleted": was}))),
 
         ("GET", ["v1", "projects", id, "files"]) => done(api.files(id).map(|files| json!({"files": files}))),

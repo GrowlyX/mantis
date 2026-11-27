@@ -59,6 +59,7 @@ impl Workspace {
         // With the rail folded away, the title starts after the window's buttons and the rail's control.
         let start = gutter.max(self.band_start(window) + 28. + 14. - self.sidebar_width.get());
         let title: SharedString = self.title().into();
+        let chat: SharedString = self.chat_title(&self.chat_id).into();
         let show_board = div()
             .id("show-board")
             .flex()
@@ -95,7 +96,21 @@ impl Workspace {
             // One line runs under the band, the whole width of the window.
             .border_b_1()
             .border_color(ink.line)
-            .child(div().flex().flex_col().flex_1().min_w_0().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(ink.ink).child(ChatText::new(title).truncate()))
+            // The project, then which of its conversations this is.
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(div().flex().flex_col().flex_shrink().min_w_0().max_w(relative(0.5)).text_color(ink.ink3).child(ChatText::new(title).truncate()))
+                    .child(div().flex_none().text_color(ink.ink3).child("/"))
+                    .child(div().flex().flex_col().flex_1().min_w_0().text_color(ink.ink).child(ChatText::new(chat).truncate())),
+            )
             .when(!self.board_open, |d| d.child(show_board))
             .into_any_element()
     }
@@ -106,7 +121,9 @@ impl Workspace {
         let b = &self.design.board;
         let testable = b.enclosure.is_some() || b.cad.is_some() || !b.mechanicals.is_empty();
         let way = self.view.borrow().play.as_ref().map(|p| p.run);
-        let round = |id: &'static str| div().id(id).flex().flex_none().items_center().justify_center().h(px(32.)).rounded_full().text_color(ink.ink2).cursor_pointer().hover(|s| s.bg(ink.hover).text_color(ink.ink));
+        let round = |id: &'static str| {
+            div().id(id).flex().flex_none().items_center().justify_center().h(px(32.)).rounded_full().text_color(ink.ink2).cursor_pointer().hover(|s| s.bg(ink.hover).text_color(ink.ink))
+        };
         // A narrow panel keeps the icons and lets the words go.
         let roomy = self.panel_width_now.get() >= 560.;
         let text = |id: &'static str, label: &'static str, icon: &'static str| {
@@ -117,7 +134,9 @@ impl Workspace {
         let mut row = div().flex().flex_none().items_center().gap(px(4.));
         if let Some(way) = way {
             // While a gravity test is replayed, the actions are to watch it again or leave it.
-            row = row.child(text("replay", "Replay", "refresh").on_click(click(cx, move |this, _, _| this.view.borrow_mut().show_way(way)))).child(text("done", "Done", "check").on_click(click(cx, |this, _, _| this.view.borrow_mut().stop_play())));
+            row = row
+                .child(text("replay", "Replay", "refresh").on_click(click(cx, move |this, _, _| this.view.borrow_mut().show_way(way))))
+                .child(text("done", "Done", "check").on_click(click(cx, |this, _, _| this.view.borrow_mut().stop_play())));
         } else {
             row = row
                 .when(testable, |d| d.child(text("gravity", "Gravity", "arrow-down").on_click(click(cx, |this, _, cx| this.gravity(None, cx)))))
@@ -196,14 +215,19 @@ impl Workspace {
             .border_color(ink.line)
             .child(div().flex().flex_col().flex_1().min_w_0().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(ink.ink).child(ChatText::new(name).truncate()))
             .child(self.board_actions(cx));
-        // The Design tab is a CAD browser and inspector, and gets half the column to itself; the
-        // split is remembered for it apart from the other tabs.
-        let design = self.tab == Tab::Design;
-        let body = ResizablePanelGroup::vertical(if design { "board-design" } else { "board" })
-            .size_full()
-            .panel(ResizablePanel::new().default_size(if design { 52. } else { 70. }).min_size(30.).child(self.stage(cx)))
-            .handle(ResizableHandle::new())
-            .panel(ResizablePanel::new().default_size(if design { 48. } else { 30. }).min_size(12.).child(self.panel(cx)));
+        // The Design tab is a CAD browser and inspector, and the Files tab a file tree beside the
+        // file on show; each gets half the column to itself, and its split is remembered apart
+        // from the other tabs'.
+        let design = matches!(self.tab, Tab::Design | Tab::Files);
+        let body = ResizablePanelGroup::vertical(match self.tab {
+            Tab::Design => "board-design",
+            Tab::Files => "board-files",
+            _ => "board",
+        })
+        .size_full()
+        .panel(ResizablePanel::new().default_size(if design { 52. } else { 70. }).min_size(30.).child(self.stage(cx)))
+        .handle(ResizableHandle::new())
+        .panel(ResizablePanel::new().default_size(if design { 48. } else { 30. }).min_size(12.).child(self.panel(cx)));
         // Beside the conversation it is ruled off from it; filling the window it has no neighbour.
         let panel = div().relative().flex().flex_col().size_full().min_w_0().bg(ink.canvas).when(!self.board_wide, |d| d.border_l_1().border_color(ink.line));
         let _ = window;
@@ -234,7 +258,9 @@ impl Workspace {
     /// Everything in the window: the three columns side by side, each a view that is drawn
     /// again only when it has something new to show.
     pub(super) fn shell(&self, window: &mut Window) -> AnyElement {
-        let Some([rail, conversation, board]) = self.panes.clone() else { return div().into_any_element() };
+        let Some([rail, conversation, board]) = self.panes.clone() else {
+            return div().into_any_element();
+        };
         // The rail's width is set here, so the title beside it is placed by the same number.
         let collapsed = tween("rail-width", if self.sidebar_collapsed { 1. } else { 0. }, mantis_ui::Transition::ms(280, super::ui::SWIFT), window);
         let width = super::sidebar::EXPANDED * (1. - collapsed);

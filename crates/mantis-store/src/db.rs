@@ -1,14 +1,15 @@
 //! The store itself, on SQLite.
 
-use crate::{Api, Document, FileInfo, MAX_FILE_BYTES, Memory, NewProject, Project, TraceEvent, clean_path, now_ms};
+use crate::{Api, ChatInfo, Document, FileInfo, MAX_FILE_BYTES, Memory, NewProject, Project, ProjectChange, TraceEvent, clean_path, clean_title, now_ms};
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// The tables. A project's design and conversation are each one document: they are read
-/// and written whole. Its trace only grows. `PRAGMA user_version` says which of these a
+/// The tables. A project's design and each of its conversations are one document each:
+/// they are read and written whole. (`chats` is where a project's only conversation was
+/// kept before a project could have several; it is read once, to bring them over.) Its trace only grows. `PRAGMA user_version` says which of these a
 /// file has, so a later build can add to them.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects (
@@ -17,7 +18,9 @@ CREATE TABLE IF NOT EXISTS projects (
     source     TEXT UNIQUE,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    deleted_at INTEGER
+    deleted_at INTEGER,
+    icon       TEXT,
+    color      TEXT
 );
 CREATE TABLE IF NOT EXISTS boards (
     project_id TEXT PRIMARY KEY REFERENCES projects(id),
@@ -36,9 +39,20 @@ CREATE TABLE IF NOT EXISTS trace (
     turn       INTEGER NOT NULL,
     at         INTEGER NOT NULL,
     kind       TEXT NOT NULL,
-    data       TEXT NOT NULL
+    data       TEXT NOT NULL,
+    chat_id    TEXT
 );
 CREATE INDEX IF NOT EXISTS trace_by_project ON trace(project_id, seq);
+CREATE TABLE IF NOT EXISTS conversations (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    title      TEXT NOT NULL,
+    turns      TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS conversations_by_project ON conversations(project_id, updated_at);
 CREATE TABLE IF NOT EXISTS memory (
     scope      TEXT NOT NULL,
     name       TEXT NOT NULL,
@@ -74,6 +88,33 @@ fn hash(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+const PROJECT: &str = "id, name, created_at, updated_at, icon, color";
+fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
+    Ok(Project { id: r.get(0)?, name: r.get(1)?, created_at: r.get(2)?, updated_at: r.get(3)?, icon: r.get(4)?, color: r.get(5)? })
+}
+
+const CHAT: &str = "c.id, c.project_id, c.title, c.created_at, c.updated_at";
+fn chat_row(r: &rusqlite::Row) -> rusqlite::Result<ChatInfo> {
+    Ok(ChatInfo { id: r.get(0)?, project: r.get(1)?, title: r.get(2)?, created_at: r.get(3)?, updated_at: r.get(4)? })
+}
+
+/// What a conversation is called before anyone names it: the first thing asked in it, cut
+/// to a few words.
+fn first_asked(turns: &Value) -> String {
+    let asked = turns.as_array().into_iter().flatten().find_map(|t| t["User"].as_str()).unwrap_or_default();
+    let words = clean_title(asked);
+    if words.chars().count() <= 48 {
+        return words;
+    }
+    let cut: String = words.chars().take(48).collect();
+    cut.rfind(' ').map_or(cut.clone(), |space| cut[..space].to_string())
+}
+
+/// An icon or colour as it is kept: none for an empty one.
+fn mark(value: &Option<String>) -> Option<String> {
+    value.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(|v| v.chars().take(40).collect())
+}
+
 /// Memory that holds everywhere is kept under this scope; a project's under its id.
 const EVERYWHERE: &str = "";
 
@@ -100,9 +141,40 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Columns added since the first version go onto a file made before them.
+        let added = [("projects", "icon"), ("projects", "color"), ("trace", "chat_id")];
+        let had_tables: bool = conn.query_row("SELECT count(*) > 0 FROM sqlite_master WHERE name = 'projects'", [], |r| r.get(0))?;
+        if had_tables {
+            for (table, column) in added {
+                let there: bool = conn.query_row(&format!("SELECT count(*) > 0 FROM pragma_table_info('{table}') WHERE name = '{column}'"), [], |r| r.get(0))?;
+                if !there {
+                    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+                }
+            }
+        }
         conn.execute_batch(SCHEMA)?;
-        conn.pragma_update(None, "user_version", 1)?;
+        Db::bring_over_conversations(&conn)?;
+        conn.pragma_update(None, "user_version", 2)?;
         Ok(Db { conn: Mutex::new(conn) })
+    }
+
+    /// Every project has a conversation: the one it had when it could only have one, or an
+    /// empty one.
+    fn bring_over_conversations(conn: &Connection) -> Result<()> {
+        let mut q = conn.prepare(
+            "SELECT p.id, ch.turns, coalesce(ch.updated_at, p.updated_at) FROM projects p LEFT JOIN chats ch ON ch.project_id = p.id
+             WHERE NOT EXISTS (SELECT 1 FROM conversations c WHERE c.project_id = p.id)",
+        )?;
+        let missing: Vec<(String, Option<String>, i64)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (project, turns, at) in missing {
+            let turns = turns.unwrap_or_else(|| "[]".into());
+            let title = serde_json::from_str::<Value>(&turns).map(|t| first_asked(&t)).unwrap_or_default();
+            conn.execute(
+                "INSERT INTO conversations (id, project_id, title, turns, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![uuid::Uuid::now_v7().to_string(), project, title, turns, at],
+            )?;
+        }
+        Ok(())
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -111,9 +183,21 @@ impl Db {
 
     /// The project, if it is there and has not been deleted.
     fn project(conn: &Connection, id: &str) -> Result<Project> {
-        conn.query_row("SELECT id, name, created_at, updated_at FROM projects WHERE id = ?1 AND deleted_at IS NULL", [id], |r| Ok(Project { id: r.get(0)?, name: r.get(1)?, created_at: r.get(2)?, updated_at: r.get(3)? }))
+        conn.query_row(&format!("SELECT {PROJECT} FROM projects WHERE id = ?1 AND deleted_at IS NULL"), [id], project_row).optional()?.ok_or_else(|| anyhow!("no project {id}"))
+    }
+
+    /// The conversation, if it and its project are there and neither has been deleted.
+    fn conversation(conn: &Connection, id: &str) -> Result<ChatInfo> {
+        conn.query_row(&format!("SELECT {CHAT} FROM conversations c JOIN projects p ON p.id = c.project_id WHERE c.id = ?1 AND c.deleted_at IS NULL AND p.deleted_at IS NULL"), [id], chat_row)
             .optional()?
-            .ok_or_else(|| anyhow!("no project {id}"))
+            .ok_or_else(|| anyhow!("no conversation {id}"))
+    }
+
+    fn add_conversation(conn: &Connection, project: &str, title: &str, turns: &Value) -> Result<ChatInfo> {
+        let (id, now) = (uuid::Uuid::now_v7().to_string(), now_ms());
+        let title = clean_title(title);
+        conn.execute("INSERT INTO conversations (id, project_id, title, turns, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)", params![id, project, title, turns.to_string(), now])?;
+        Ok(ChatInfo { id, project: project.to_string(), title, created_at: now, updated_at: now })
     }
 
     /// `name`, or the first of `name 2`, `name 3` that no other project has.
@@ -138,8 +222,8 @@ impl Db {
 impl Api for Db {
     fn projects(&self) -> Result<Vec<Project>> {
         let conn = self.conn();
-        let mut q = conn.prepare("SELECT id, name, created_at, updated_at FROM projects WHERE deleted_at IS NULL ORDER BY updated_at DESC, name")?;
-        let rows = q.query_map([], |r| Ok(Project { id: r.get(0)?, name: r.get(1)?, created_at: r.get(2)?, updated_at: r.get(3)? }))?;
+        let mut q = conn.prepare(&format!("SELECT {PROJECT} FROM projects WHERE deleted_at IS NULL ORDER BY updated_at DESC, name"))?;
+        let rows = q.query_map([], project_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -155,22 +239,30 @@ impl Api for Db {
         }
         let (id, now) = (uuid::Uuid::now_v7().to_string(), now_ms());
         let name = Db::free_name(&tx, &new.name, None)?;
-        tx.execute("INSERT INTO projects (id, name, source, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)", params![id, name, new.source, now])?;
+        let (icon, color) = (mark(&new.icon), mark(&new.color));
+        tx.execute("INSERT INTO projects (id, name, source, created_at, updated_at, icon, color) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)", params![id, name, new.source, now, icon, color])?;
         if let Some(board) = &new.board {
             tx.execute("INSERT INTO boards (project_id, revision, data, updated_at) VALUES (?1, 1, ?2, ?3)", params![id, board.to_string(), now])?;
         }
-        if let Some(chat) = &new.chat {
-            tx.execute("INSERT INTO chats (project_id, turns, updated_at) VALUES (?1, ?2, ?3)", params![id, chat.to_string(), now])?;
-        }
+        let turns = new.chat.clone().filter(Value::is_array).unwrap_or_else(|| Value::Array(Vec::new()));
+        Db::add_conversation(&tx, &id, &first_asked(&turns), &turns)?;
         tx.commit()?;
-        Ok(Project { id, name, created_at: now, updated_at: now })
+        Ok(Project { id, name, created_at: now, updated_at: now, icon, color })
     }
 
-    fn rename_project(&self, id: &str, name: &str) -> Result<Project> {
+    fn update_project(&self, id: &str, change: &ProjectChange) -> Result<Project> {
         let conn = self.conn();
         Db::project(&conn, id)?;
-        let name = Db::free_name(&conn, name, Some(id))?;
-        conn.execute("UPDATE projects SET name = ?2 WHERE id = ?1", params![id, name])?;
+        if let Some(name) = &change.name {
+            let name = Db::free_name(&conn, name, Some(id))?;
+            conn.execute("UPDATE projects SET name = ?2 WHERE id = ?1", params![id, name])?;
+        }
+        if change.icon.is_some() {
+            conn.execute("UPDATE projects SET icon = ?2 WHERE id = ?1", params![id, mark(&change.icon)])?;
+        }
+        if change.color.is_some() {
+            conn.execute("UPDATE projects SET color = ?2 WHERE id = ?1", params![id, mark(&change.color)])?;
+        }
         Db::project(&conn, id)
     }
 
@@ -204,28 +296,57 @@ impl Api for Db {
         Ok(revision)
     }
 
-    fn chat(&self, id: &str) -> Result<Value> {
+    fn chats(&self, project: Option<&str>) -> Result<Vec<ChatInfo>> {
         let conn = self.conn();
-        Db::project(&conn, id)?;
-        let turns: Option<String> = conn.query_row("SELECT turns FROM chats WHERE project_id = ?1", [id], |r| r.get(0)).optional()?;
-        Ok(match turns {
-            Some(text) => serde_json::from_str(&text)?,
-            None => Value::Array(Vec::new()),
-        })
+        if let Some(id) = project {
+            Db::project(&conn, id)?;
+        }
+        let mut q = conn.prepare(&format!(
+            "SELECT {CHAT} FROM conversations c JOIN projects p ON p.id = c.project_id
+             WHERE c.deleted_at IS NULL AND p.deleted_at IS NULL AND (?1 IS NULL OR c.project_id = ?1)
+             ORDER BY c.updated_at DESC, c.created_at DESC"
+        ))?;
+        let rows = q.query_map(params![project], chat_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn put_chat(&self, id: &str, turns: &Value) -> Result<()> {
+    fn create_chat(&self, project: &str, title: &str) -> Result<ChatInfo> {
+        let conn = self.conn();
+        Db::project(&conn, project)?;
+        let made = Db::add_conversation(&conn, project, title, &Value::Array(Vec::new()))?;
+        Db::touch(&conn, project)?;
+        Ok(made)
+    }
+
+    fn rename_chat(&self, chat: &str, title: &str) -> Result<ChatInfo> {
+        let conn = self.conn();
+        Db::conversation(&conn, chat)?;
+        conn.execute("UPDATE conversations SET title = ?2 WHERE id = ?1", params![chat, clean_title(title)])?;
+        Db::conversation(&conn, chat)
+    }
+
+    fn delete_chat(&self, chat: &str) -> Result<()> {
+        let conn = self.conn();
+        Db::conversation(&conn, chat)?;
+        conn.execute("UPDATE conversations SET deleted_at = ?2 WHERE id = ?1", params![chat, now_ms()])?;
+        Ok(())
+    }
+
+    fn chat(&self, chat: &str) -> Result<Value> {
+        let conn = self.conn();
+        Db::conversation(&conn, chat)?;
+        let turns: String = conn.query_row("SELECT turns FROM conversations WHERE id = ?1", [chat], |r| r.get(0))?;
+        Ok(serde_json::from_str(&turns)?)
+    }
+
+    fn put_chat(&self, chat: &str, turns: &Value) -> Result<()> {
         if !turns.is_array() {
             bail!("a conversation is an array of turns");
         }
         let conn = self.conn();
-        Db::project(&conn, id)?;
-        conn.execute(
-            "INSERT INTO chats (project_id, turns, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(project_id) DO UPDATE SET turns = excluded.turns, updated_at = excluded.updated_at",
-            params![id, turns.to_string(), now_ms()],
-        )?;
-        Db::touch(&conn, id)
+        let info = Db::conversation(&conn, chat)?;
+        conn.execute("UPDATE conversations SET turns = ?2, updated_at = ?3 WHERE id = ?1", params![chat, turns.to_string(), now_ms()])?;
+        Db::touch(&conn, &info.project)
     }
 
     fn append_trace(&self, id: &str, events: &[TraceEvent]) -> Result<()> {
@@ -233,7 +354,7 @@ impl Api for Db {
         Db::project(&conn, id)?;
         let tx = conn.transaction()?;
         for e in events {
-            tx.execute("INSERT INTO trace (project_id, turn, at, kind, data) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, e.turn, e.at, e.kind, e.data.to_string()])?;
+            tx.execute("INSERT INTO trace (project_id, turn, at, kind, data, chat_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, e.turn, e.at, e.kind, e.data.to_string(), e.chat])?;
         }
         Ok(tx.commit()?)
     }
@@ -241,11 +362,11 @@ impl Api for Db {
     fn trace(&self, id: &str, after: i64, limit: u32) -> Result<Vec<TraceEvent>> {
         let conn = self.conn();
         Db::project(&conn, id)?;
-        let mut q = conn.prepare("SELECT seq, turn, at, kind, data FROM trace WHERE project_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3")?;
-        let rows = q.query_map(params![id, after, limit.clamp(1, 5000)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?)))?;
+        let mut q = conn.prepare("SELECT seq, turn, at, kind, data, chat_id FROM trace WHERE project_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3")?;
+        let rows = q.query_map(params![id, after, limit.clamp(1, 5000)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?, r.get(5)?)))?;
         rows.map(|row| {
-            let (seq, turn, at, kind, data) = row?;
-            Ok(TraceEvent { seq, turn, at, kind, data: serde_json::from_str(&data)? })
+            let (seq, turn, at, kind, data, chat) = row?;
+            Ok(TraceEvent { seq, chat, turn, at, kind, data: serde_json::from_str(&data)? })
         })
         .collect()
     }
@@ -372,12 +493,14 @@ impl Api for Db {
     fn revision_files(&self, id: &str, number: u64) -> Result<std::collections::BTreeMap<String, String>> {
         let conn = self.conn();
         Db::project(&conn, id)?;
-        let tree: String = conn.query_row("SELECT tree FROM revisions WHERE project_id = ?1 AND number = ?2", params![id, number], |r| r.get(0)).optional()?.ok_or_else(|| anyhow!("there is no version {number}"))?;
+        let tree: String =
+            conn.query_row("SELECT tree FROM revisions WHERE project_id = ?1 AND number = ?2", params![id, number], |r| r.get(0)).optional()?.ok_or_else(|| anyhow!("there is no version {number}"))?;
         let tree: serde_json::Map<String, Value> = serde_json::from_str(&tree).context("a version's file list is damaged")?;
         let mut out = std::collections::BTreeMap::new();
         for (path, h) in tree {
             let h = h.as_str().unwrap_or_default();
-            let text: String = conn.query_row("SELECT content FROM blobs WHERE hash = ?1", [h], |r| r.get(0)).optional()?.ok_or_else(|| anyhow!("version {number} is missing the contents of {path}"))?;
+            let text: String =
+                conn.query_row("SELECT content FROM blobs WHERE hash = ?1", [h], |r| r.get(0)).optional()?.ok_or_else(|| anyhow!("version {number} is missing the contents of {path}"))?;
             out.insert(path, text);
         }
         Ok(out)

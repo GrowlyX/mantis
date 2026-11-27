@@ -10,17 +10,14 @@ mod workspace;
 
 use gpui::{App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
 use mantis_core::{Board, Library, blocks, route};
-use mantis_store::{NewProject, Project};
+use mantis_store::NewProject;
 use std::path::PathBuf;
 use store::Store;
-use transcript::Chat;
-use workspace::{DeleteSelection, Deselect, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, Quit, RotateSelection, Undo, Workspace};
-
-/// What the window opens on: the project, its design and conversation, and the list of all of them.
-type First = (Project, Board, Chat, Vec<Project>);
+use workspace::{DeleteSelection, Deselect, First, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, Quit, RotateSelection, Undo, Workspace};
 
 /// Connect to the store and pick the project to open: the folder named on the command line,
-/// else the one open last time, else the most recent, else the reference design.
+/// else the one open last time, else the most recent, else the reference design. Then its
+/// conversation that was open last time, else its most recent.
 fn open_first(store: &Store) -> anyhow::Result<First> {
     // Projects made by builds that kept them as folders are brought in, once each.
     store.import_folders(&projects::home());
@@ -41,8 +38,19 @@ fn open_first(store: &Store) -> anyhow::Result<First> {
             }
         }
     };
-    let (board, chat) = store.open(&project.id)?;
-    Ok((project, board, chat, store.api.projects()?))
+    let board = store.open(&project.id)?;
+    let mut chats = store.api.chats(None)?;
+    let last = workspace::last_chat();
+    let chat = match chats.iter().find(|c| c.project == project.id && Some(&c.id) == last.as_ref()).or_else(|| chats.iter().find(|c| c.project == project.id)) {
+        Some(chat) => chat.clone(),
+        None => {
+            let made = store.api.create_chat(&project.id, "")?;
+            chats.insert(0, made.clone());
+            made
+        }
+    };
+    let turns = store.open_chat(&chat.id)?;
+    Ok(First { project, board, chat, turns, projects: store.api.projects()?, chats })
 }
 
 /// The reference design, routed.
@@ -103,8 +111,7 @@ fn main() {
         };
         cx.open_window(options, |window, cx| {
             mantis_ui::set_mode(cx, workspace::scripted_mode().unwrap_or_else(|| mantis_ui::mode_for(window.appearance())));
-            let (project, board, chat, all) = first;
-            let view = cx.new(|cx| Workspace::new(store.clone(), project, board, chat, all, window, cx));
+            let view = cx.new(|cx| Workspace::new(store.clone(), first, window, cx));
             view.update(cx, |ws, cx| ws.attach_panes(cx));
             if !quiet {
                 view.update(cx, |ws, cx| ws.focus_input(window, cx));

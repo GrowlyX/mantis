@@ -69,6 +69,7 @@ impl Store {
             board: Some(serde_json::to_value(&board)?),
             chat: Some(serde_json::to_value(&chat.turns)?),
             source: Some(folder.to_string_lossy().into_owned()),
+            ..Default::default()
         })
     }
 
@@ -81,18 +82,55 @@ impl Store {
         }
     }
 
-    /// Start a project with an empty board.
-    pub fn create(&self, name: &str) -> Result<Project> {
-        let project = self.api.create_project(&NewProject { name: name.to_string(), ..Default::default() })?;
+    /// Start a project with an empty board, marked with an icon and a colour if it is given them.
+    pub fn create(&self, name: &str, icon: Option<String>, color: Option<String>) -> Result<Project> {
+        let project = self.api.create_project(&NewProject { name: name.to_string(), icon, color, ..Default::default() })?;
         // The board carries the name the store settled on, which may have taken a number.
         self.api.put_board(&project.id, &serde_json::to_value(Board::new(&project.name, 50.0, 40.0))?)?;
         Ok(project)
     }
 
-    /// A project's design and conversation.
-    pub fn open(&self, project: &str) -> Result<(Board, Chat)> {
-        let board = Board::from_value(self.api.board(project)?.data)?;
-        let turns = serde_json::from_value(self.api.chat(project)?).unwrap_or_default();
-        Ok((board, Chat { turns, ..Default::default() }))
+    /// A project's design.
+    pub fn open(&self, project: &str) -> Result<Board> {
+        Board::from_value(self.api.board(project)?.data)
+    }
+
+    /// What has been said in one of a project's conversations.
+    pub fn open_chat(&self, chat: &str) -> Result<Chat> {
+        let turns = serde_json::from_value(self.api.chat(chat)?).unwrap_or_default();
+        Ok(Chat { turns, ..Default::default() })
+    }
+
+    /// Copy files and folders from this machine into a project's workspace: a file by its
+    /// name, a folder with what is in it under the folder's name. What version control, build
+    /// tools and the system keep beside the sources is left behind. Returns how many were
+    /// copied and what could not be.
+    pub fn import_files(&self, project: &str, under: &str, paths: &[PathBuf]) -> (usize, Vec<String>) {
+        const SKIP: &[&str] = &[".git", ".svn", ".hg", "node_modules", "target", ".pio", ".vscode", ".idea", "__pycache__", ".DS_Store", "build", ".cache"];
+        const MOST: usize = 2000;
+        let (mut copied, mut failed) = (0, Vec::new());
+        let mut queue: Vec<(PathBuf, String)> = paths.iter().filter_map(|p| Some((p.clone(), p.file_name()?.to_string_lossy().into_owned()))).collect();
+        while let Some((path, name)) = queue.pop() {
+            if copied >= MOST {
+                failed.push(format!("only the first {MOST} files were copied"));
+                break;
+            }
+            let leaf = name.rsplit('/').next().unwrap_or_default();
+            if SKIP.contains(&leaf) {
+                continue;
+            }
+            if path.is_dir() {
+                let entries = std::fs::read_dir(&path).into_iter().flatten().flatten();
+                queue.extend(entries.map(|e| (e.path(), format!("{name}/{}", e.file_name().to_string_lossy()))));
+                continue;
+            }
+            let to = if under.is_empty() { name.clone() } else { format!("{under}/{name}") };
+            let written = std::fs::read(&path).map_err(anyhow::Error::from).and_then(|bytes| self.api.write_file(project, &to, &bytes, mantis_store::media_type_of(&to)));
+            match written {
+                Ok(_) => copied += 1,
+                Err(e) => failed.push(format!("{name}: {e:#}")),
+            }
+        }
+        (copied, failed)
     }
 }
