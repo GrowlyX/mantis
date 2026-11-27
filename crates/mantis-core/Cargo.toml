@@ -11,3 +11,4 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 geo = "0.33"
+mantis-design.workspace = true

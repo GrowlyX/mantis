@@ -179,7 +179,7 @@ impl Workspace {
     /// the previous parts until the new ones are ready, so the kernel never stalls the window.
     pub(super) fn refresh_cad(&mut self, cx: &mut Context<Self>) {
         let board = match self.session.lock() {
-            Ok(s) if s.board.cad.is_some() => s.board.clone(),
+            Ok(s) if s.board.cad.is_some() || s.board.design.is_some() => s.board.clone(),
             _ => return,
         };
         mantis_cad::hold(true);

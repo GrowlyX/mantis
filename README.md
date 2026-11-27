@@ -15,6 +15,7 @@ Mantis is a native Mac app built entirely in Rust on [GPUI](https://www.gpui.rs)
 | `mantis-render` | 3D renderer with per-pixel picking: Metal on macOS, with a CPU rasteriser as fallback and reference; runs headless |
 | `mantis-agent` | Claude Opus 5.5 design agent through `aisdk`, with typed board tools. Every turn is streamed: the reply, the model's summary of its reasoning and each tool call arrive as they are written |
 | `mantis-app` | The GPUI app. Its window follows the Breezy workspace: a rail of projects, the conversation in a column with its composer docked under it, and the board in a panel that can be resized, filled or put away. The conversation and the rail are drawn here, in `workspace/thread.rs` and `workspace/sidebar.rs`, at the sizes and timings of the Breezy web app; menus, dialogs, tabs, tables and toasts come from the Mantis UI kit (`GrowlyX/mantis-ui`, pinned by commit in `crates/mantis-app/Cargo.toml`) |
+| `mantis-design` | The design format: parameters and expressions, feature trees, assemblies with joints and links, kinematics, involute gears, URDF/MJCF export, files and diffs |
 | `mantis-store` | Where everything that outlives the window is kept: projects, each one's design and conversation, the trace of every turn, the agent's memory and each project's workspace files. One contract (`Api`), a SQLite store behind it, an HTTP server in front of that, and the client the app uses. Also builds `mantis-server`, the same server as a program of its own |
 | `mantis-cli` | The same pipeline without a window, on `.mantis` folders |
 
@@ -121,6 +122,21 @@ sticker("Port", { on: "Tray", facing: "front", at: [20, -4], size: [24, 6], rend
 The JSX runs inside the CAD engine with React 19's static renderer and sucrase, bundled into `crates/mantis-cad/src/stickers.js` and loaded only for programs that make stickers; `scripts/make-sticker-runtime.sh` rebuilds it and the icon data, and `crates/mantis-cad/assets/NOTICE` carries their licences. The SVG is drawn with resvg and the system's fonts and laid on the part by both renderers. Each sticker's artwork goes into the order package beside the part, at its printed size, and onto the list of things to buy.
 
 `vendor/aisdk` is aisdk 0.6.14 with a few patches; see `vendor/aisdk/MANTIS.md`.
+
+## Parametric design: parts, assemblies and robots
+
+Beside CAD programs, a product can have a **design** in the Mantis design format (`crates/mantis-design`): parameters, parts and an assembly, the platform Mantis's own parametric CAD grows on. It is how robots, gearboxes and mechanisms are made.
+
+- **Parameters and expressions.** Any number may be `"=expression"` over named parameters, with units (mm, cm, m, in, deg, rad, turn) and functions, so one change moves the whole design.
+- **Parts are feature trees**, built in order on the OpenCascade kernel in the crash-safe CAD worker: sketch (lines, arcs, circles, rectangles, slots, polygons, splines; closed regions with holes are found automatically), extrude (distance, symmetric, through), revolve, hole (counterbore, countersink, thread callout), fillet, chamfer, shell, primitive, involute **gear** (spur, helical, internal, profile shift, backlash) and **rack**, pattern (linear, circular) and mirror of earlier features, and move. A feature that fails names itself and the part shows as built up to it. Parts are cached by their resolved features, so a change rebuilds only the parts it touches.
+- **Assemblies** place occurrences of parts and of the board, connected by joints (rigid, revolute, slider, cylindrical, ball, planar) with limits, effort and speed. Links tie joints together: gear pairs, rack and pinion, lead screws, any ratio. Driving a joint poses the parts without rebuilding them; loops are checked and reported.
+- **Gears mesh.** `mesh_gears` sets the exact centre distance from the gear geometry (including profile-shifted pairs), and finds the ratio's direction and the tooth phase by posing the real tooth outlines through a tooth's worth of turning.
+- **Robots export** to URDF and MJCF with a binary STL per link, masses and inertia from each part's volume and material, link frames on the joint axes, gear and screw couplings as `mimic` (URDF) and equality constraints (MJCF).
+- **Versions.** A design is files (`mantis.json`, `parts/<id>.json`, `assemblies/<id>.json`, `pcbs/main.json`, `programs/case.js`), pretty-printed with sorted keys so a change touches only its lines. The store keeps versions of them (each file's contents stored once, by hash); `diff` reads as engineering changes ("features `f1`.r: 2 → 3"), and `checkout` brings a version back as one undoable step. `export {format: "files"}` writes the folder for git.
+
+The agent drives all of it through one `design` tool; `crates/mantis-agent/src/design_reference.md` is the reference it reads. From the command line, `mantis-cli tool board.mantis design '{"action": "get"}'` runs any of its actions.
+
+The roadmap for rebuilding SolidCraft's capabilities natively is in `docs/cad-roadmap.md`.
 
 ## Research
 

@@ -208,6 +208,7 @@ pub fn definitions() -> Vec<Value> {
         tool("autoroute", "Route every net on two layers. Returns what routed and what did not. Always run the checks afterwards.", json!({}), &[]),
         tool("run_checks", "Run every verification tier and return the diagnostics. Export is blocked while any error is unwaived. Tier 7 covers the fit of the CAD parts and tier 8, fastening, is the gravity test; `cad` with action `test` gives its detail.", json!({}), &[]),
         crate::cad_tool::definition(),
+        crate::design_tool::definition(),
         tool(
             "waive_check",
             "Record a decision to accept a failing check. Only do this when the user has agreed and given a reason.",
@@ -1021,6 +1022,7 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
         }
         "run_checks" => Ok(diagnostics(s)),
         "cad" => crate::cad_tool::run(s, input),
+        "design" => crate::design_tool::run(s, input),
         "waive_check" => {
             let w = Waiver { check: need_str(input, "check")?.to_string(), subject: need_str(input, "subject")?.to_string(), reason: need_str(input, "reason")?.to_string() };
             if w.reason.trim().len() < 8 {

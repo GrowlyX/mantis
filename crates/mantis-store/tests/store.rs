@@ -185,3 +185,22 @@ fn queued_writes_arrive_in_order_and_a_keyed_one_replaces_its_predecessor() {
     assert!(writer.take_failure().unwrap().contains("no project"));
     assert!(writer.take_failure().is_none());
 }
+
+#[test]
+fn versions_keep_the_files_as_they_were_and_share_what_did_not_change() {
+    let (_server, api) = store(None);
+    let p = api.create_project(&NewProject { name: "Gearbox".into(), ..Default::default() }).unwrap();
+    let files = |gear: &str| -> std::collections::BTreeMap<String, String> { [("mantis.json".to_string(), "{}\n".to_string()), ("parts/gear.json".to_string(), gear.to_string())].into() };
+    assert!(api.commit(&p.id, "  ", &files("a")).unwrap_err().to_string().contains("message"));
+    let one = api.commit(&p.id, "First gear", &files("{\"teeth\": 20}")).unwrap();
+    assert_eq!((one.number, one.files), (1, 2));
+    assert!(api.commit(&p.id, "Again", &files("{\"teeth\": 20}")).unwrap_err().to_string().contains("nothing has changed since version 1"));
+    let two = api.commit(&p.id, "More teeth", &files("{\"teeth\": 24}")).unwrap();
+    assert_eq!(two.number, 2);
+    let list = api.revisions(&p.id).unwrap();
+    assert_eq!(list.iter().map(|r| (r.number, r.message.as_str())).collect::<Vec<_>>(), [(2, "More teeth"), (1, "First gear")]);
+    assert_eq!(api.revision_files(&p.id, 1).unwrap()["parts/gear.json"], "{\"teeth\": 20}");
+    assert_eq!(api.revision_files(&p.id, 2).unwrap()["parts/gear.json"], "{\"teeth\": 24}");
+    assert!(api.revision_files(&p.id, 9).unwrap_err().to_string().contains("no version 9"));
+    assert!(api.commit(&p.id, "Escape", &[("../x".to_string(), String::new())].into()).is_err());
+}

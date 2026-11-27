@@ -598,7 +598,7 @@ mod tests {
                 assert!((c - gch).abs() <= 3, "selected channel {ch}: cpu {c} gpu {gch}");
                 assert_ne!(cpu.rgba[i * 4 + ch], cpu_sel.rgba[i * 4 + ch]);
             }
-            let differing = cpu_sel.rgba.chunks_exact(4).zip(gpu_sel.rgba.chunks_exact(4)).filter(|(a, b)| (a[0] as i32 - b[2] as i32).abs() > 40).count();
+            let differing = cpu_sel.rgba.as_chunks::<4>().0.iter().zip(gpu_sel.rgba.as_chunks::<4>().0.iter()).filter(|(a, b)| (a[0] as i32 - b[2] as i32).abs() > 40).count();
             assert!((differing as f64) < (w * h) as f64 * 0.02, "{differing} pixels differ with a selection");
         }
     }

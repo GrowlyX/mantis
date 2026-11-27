@@ -147,4 +147,19 @@ impl Api for Client {
     fn delete_file(&self, id: &str, path: &str) -> Result<bool> {
         Ok(self.json("DELETE", &Client::file(id, path)?, Body::None)?["deleted"].as_bool().unwrap_or(false))
     }
+
+    fn commit(&self, id: &str, message: &str, files: &std::collections::BTreeMap<String, String>) -> Result<crate::Revision> {
+        let v = self.json("POST", &format!("/v1/projects/{}/revisions", encode(id)), Body::Json(serde_json::json!({"message": message, "files": files})))?;
+        Ok(serde_json::from_value(v)?)
+    }
+
+    fn revisions(&self, id: &str) -> Result<Vec<crate::Revision>> {
+        let v = self.json("GET", &format!("/v1/projects/{}/revisions", encode(id)), Body::None)?;
+        Ok(serde_json::from_value(v["revisions"].clone())?)
+    }
+
+    fn revision_files(&self, id: &str, number: u64) -> Result<std::collections::BTreeMap<String, String>> {
+        let v = self.json("GET", &format!("/v1/projects/{}/revisions/{number}", encode(id)), Body::None)?;
+        Ok(serde_json::from_value(v["files"].clone())?)
+    }
 }

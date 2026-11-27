@@ -921,8 +921,8 @@ fn head_name(h: ScrewHead) -> &'static str {
 
 /// Build the enclosure for a board, or `None` when it has no enclosure spec.
 pub fn build(board: &Board) -> Option<Assembly> {
-    // A CAD program, when the board has one, is the whole of the mechanical design.
-    let mut asm = if board.cad.is_some() { GENERATOR.get().and_then(|g| g(board))? } else { generate(board)? };
+    // A CAD program or a design, when the board has one, is the whole of the mechanical design.
+    let mut asm = if board.cad.is_some() || board.design.is_some() { GENERATOR.get().and_then(|g| g(board))? } else { generate(board)? };
     // Materials and colours chosen in the app win over what the parts were drawn with.
     for piece in &mut asm.pieces {
         if let Some(finish) = board.finishes.get(&piece.name) {

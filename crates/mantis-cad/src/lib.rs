@@ -9,6 +9,7 @@
 //! volume and STEP file, plus what the kernel could measure about how the
 //! parts go together: which share space, and what each screw holds.
 
+pub mod design;
 mod kernel;
 mod worker;
 
@@ -48,6 +49,9 @@ pub struct Request {
     pub params: BTreeMap<String, f64>,
     /// What the program can read: the board, thread sizes, and the solids it must not run into.
     pub context: Value,
+    /// A part of the design to build instead of a program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<design::PartJob>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -142,6 +146,9 @@ pub struct Built {
     pub seconds: f32,
     #[serde(default)]
     pub stickers: Vec<StickerOut>,
+    /// The design part that was asked for, built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<design::PartBuilt>,
 }
 
 // What a program can read -----------------------------------------------------------
@@ -241,6 +248,9 @@ fn line_in(text: &str) -> Option<u32> {
 
 /// Run a program in this process. Prefer [`build`], which keeps a kernel crash away from the app.
 pub fn evaluate(req: &Request) -> Built {
+    if let Some(job) = &req.part {
+        return Built { part: Some(design::build_part(job)), ..Default::default() };
+    }
     let started = Instant::now();
     let kernel = Rc::new(RefCell::new(Kernel::default()));
     let mut built = Built::default();
@@ -462,11 +472,60 @@ pub fn hold(on: bool) {
     }
 }
 
-/// Run the board's program now, whatever is held, so the result is ready when it is asked for.
+/// Run the board's program and build its design's parts now, whatever is held, so the
+/// results are ready when they are asked for.
 pub fn warm(board: &Board) {
     if let Some(req) = request(board) {
         run_and_keep(&req);
     }
+    if let Some(d) = &board.design
+        && let Ok(env) = d.env()
+    {
+        let jobs: Vec<design::PartJob> = d.parts.iter().filter_map(|p| Some(design::PartJob { id: p.id.clone(), features: mantis_design::feature::resolve_part(p, &env).ok()? })).collect();
+        std::thread::scope(|s| {
+            for job in &jobs {
+                s.spawn(move || build_part_now(job));
+            }
+        });
+    }
+}
+
+/// Built design parts: (the job as text, the part's id, the result).
+static PARTS: Mutex<Vec<(String, String, Arc<design::PartBuilt>)>> = Mutex::new(Vec::new());
+
+/// Build a design part, reusing the result for the same features. While held, a part whose
+/// features changed shows its last build instead of waiting for the new one.
+pub fn build_part(job: &design::PartJob) -> Arc<design::PartBuilt> {
+    let key = serde_json::to_string(job).unwrap_or_default();
+    {
+        let cache = PARTS.lock().unwrap();
+        if let Some(hit) = cache.iter().find(|c| c.0 == key) {
+            return hit.2.clone();
+        }
+        if HOLDS.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && let Some(last) = cache.iter().find(|c| c.1 == job.id)
+        {
+            return last.2.clone();
+        }
+    }
+    build_part_now(job)
+}
+
+fn build_part_now(job: &design::PartJob) -> Arc<design::PartBuilt> {
+    let key = serde_json::to_string(job).unwrap_or_default();
+    if let Some(hit) = PARTS.lock().unwrap().iter().find(|c| c.0 == key) {
+        return hit.2.clone();
+    }
+    let out = worker::run(&Request { part: Some(job.clone()), ..Default::default() });
+    let built = Arc::new(out.part.unwrap_or_else(|| design::PartBuilt {
+        id: job.id.clone(),
+        error: Some(design::FeatureError { feature: String::new(), message: out.error.map(|e| e.message).unwrap_or_else(|| "the part could not be built".into()) }),
+        ..Default::default()
+    }));
+    let mut cache = PARTS.lock().unwrap();
+    cache.insert(0, (key, job.id.clone(), built.clone()));
+    cache.truncate(64);
+    built
 }
 
 /// Run a program, reusing the last result for the same program on the same board.
@@ -487,13 +546,13 @@ fn run_and_keep(req: &Request) -> Arc<Built> {
     let built = Arc::new(worker::run(req));
     let mut cache = CACHE.lock().unwrap();
     cache.insert(0, (key, built.clone()));
-    cache.truncate(6);
+    cache.truncate(8);
     built
 }
 
 pub fn request(board: &Board) -> Option<Request> {
     let cad = board.cad.as_ref()?;
-    Some(Request { code: cad.code.clone(), params: cad.params.clone(), context: context(board) })
+    Some(Request { code: cad.code.clone(), params: cad.params.clone(), context: context(board), part: None })
 }
 
 /// The result of the board's CAD program, if it has one.
@@ -509,8 +568,88 @@ fn head_of(name: &str) -> ScrewHead {
     }
 }
 
-/// The board's mechanical assembly, as its CAD program draws it.
+/// The board's mechanical assembly: what its CAD program draws and what its design builds.
 pub fn assembly(board: &Board) -> Option<Assembly> {
+    let mut asm = match program_assembly(board) {
+        Some(a) => a,
+        None if board.design.is_some() => Assembly::default(),
+        None => return None,
+    };
+    if let Some(d) = &board.design {
+        add_design(d, &mut asm);
+    }
+    Some(asm)
+}
+
+/// The design's parts, placed, as pieces of the product, with what is wrong with them.
+fn add_design(d: &mantis_design::Design, asm: &mut Assembly) {
+    let built = design::build_design(d, &BTreeMap::new());
+    for e in &built.errors {
+        asm.problems.push(Problem { severity: Severity::Error, check: "design", subject: "Design".into(), message: e.clone() });
+    }
+    for w in &built.warnings {
+        asm.problems.push(Problem { severity: Severity::Warning, check: "design", subject: "Design".into(), message: w.clone() });
+    }
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    // Which piece each occurrence became, so joints can say what they hold.
+    let mut piece_of: BTreeMap<String, usize> = BTreeMap::new();
+    for p in design::placed(d, &built) {
+        let (Some(doc), Some(part)) = (d.part(&p.part), built.parts.get(&p.part)) else { continue };
+        if part.tris.is_empty() {
+            continue;
+        }
+        let tris = design::transform_tris(&part.tris, &p.pose);
+        let bounds = design::bounds_of(&tris);
+        for k in 0..3 {
+            lo[k] = lo[k].min(bounds[k]);
+            hi[k] = hi[k].max(bounds[k + 3]);
+        }
+        let known = mech::material(&doc.material);
+        let process = match doc.process.as_str() {
+            "cnc" => Process::Cnc,
+            "laser_cut" => Process::LaserCut,
+            "print_3d" => Process::Print3d,
+            _ => known.map(|m| m.process).unwrap_or(Process::Print3d),
+        };
+        let color = if doc.color.is_empty() { known.map(|m| m.color).unwrap_or("grey").to_string() } else { doc.color.clone() };
+        piece_of.insert(p.name.clone(), asm.pieces.len());
+        asm.pieces.push(Piece {
+            name: p.name.clone(),
+            source: Source::Program,
+            fab: Fabrication { process, material: known.map(|m| m.name.to_string()).unwrap_or_else(|| doc.material.clone()), color },
+            stickers: Vec::new(),
+            slabs: Vec::new(),
+            solid: Some(Arc::new(SolidData { tris, coarse: design::transform_tris(&part.coarse, &p.pose), volume: part.volume, bounds, step: part.step.clone() })),
+            explode: if (bounds[2] + bounds[5]) / 2.0 > 0.0 { 1.0 } else { -1.0 },
+        });
+    }
+    if asm.size == [0.0; 3] && lo[0] <= hi[0] {
+        asm.size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    }
+    // For the gravity test, a joint holds what it joins (an actuator holds its position),
+    // and what is grounded rests on the board.
+    if let Some(a) = &built.assembly {
+        let member = |occ: &str| -> Option<Member> {
+            match a.occurrences.iter().find(|o| o.id == occ)?.component.as_str() {
+                "pcb:main" => Some(Member::Board),
+                _ => piece_of.get(occ).map(|i| Member::Piece(*i)),
+            }
+        };
+        for j in &a.joints {
+            if let (Some(x), Some(y)) = (member(&j.a.occurrence), member(&j.b.occurrence)) {
+                asm.joins.push((x, y));
+            }
+        }
+        for o in a.occurrences.iter().filter(|o| o.grounded) {
+            if let Some(Member::Piece(i)) = member(&o.id) {
+                asm.joins.push((Member::Piece(i), Member::Board));
+            }
+        }
+    }
+}
+
+/// The parts the board's CAD program draws, as an assembly.
+fn program_assembly(board: &Board) -> Option<Assembly> {
     let built = built(board)?;
     let mut asm = Assembly::default();
     let t = to_mm(board.stackup.thickness);

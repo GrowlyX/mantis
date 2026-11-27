@@ -101,6 +101,17 @@ pub struct FileInfo {
 /// No file may be larger than this.
 pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 
+/// One recorded version of a project's design: its files as they were, with a message.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Revision {
+    /// Counts up from 1 within a project.
+    pub number: u64,
+    pub message: String,
+    pub at: i64,
+    /// How many files it holds.
+    pub files: usize,
+}
+
 /// The store's contract. Methods take `&self` and may be called from any thread.
 pub trait Api: Send + Sync {
     /// Every project that has not been deleted, the most recently changed first.
@@ -133,6 +144,14 @@ pub trait Api: Send + Sync {
     fn read_file(&self, id: &str, path: &str) -> Result<Vec<u8>>;
     fn write_file(&self, id: &str, path: &str, bytes: &[u8], media_type: &str) -> Result<FileInfo>;
     fn delete_file(&self, id: &str, path: &str) -> Result<bool>;
+
+    /// Record the design's files as the next version. A file that has not changed is kept
+    /// once however many versions hold it. Refused when nothing changed since the last.
+    fn commit(&self, id: &str, message: &str, files: &std::collections::BTreeMap<String, String>) -> Result<Revision>;
+    /// Every version of a project's design, newest first.
+    fn revisions(&self, id: &str) -> Result<Vec<Revision>>;
+    /// The files of one version.
+    fn revision_files(&self, id: &str, number: u64) -> Result<std::collections::BTreeMap<String, String>>;
 }
 
 /// A workspace path as the store keeps it, or why it cannot be one. Files stay inside

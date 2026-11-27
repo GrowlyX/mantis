@@ -102,7 +102,7 @@ impl Workspace {
             let v = self.view.borrow();
             (v.mode, v.case, v.exploded)
         };
-        let has_case = self.design.board.enclosure.is_some() || self.design.board.cad.is_some();
+        let has_case = self.design.board.enclosure.is_some() || self.design.board.cad.is_some() || self.design.board.design.as_ref().is_some_and(|d| !d.parts.is_empty());
         let way = self.view.borrow().play.as_ref().map(|p| p.run);
         let row = div().flex().flex_wrap().items_center().gap(px(8.));
         if let Some(way) = way {

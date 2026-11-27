@@ -24,6 +24,7 @@ mantis-agent = { path = "crates/mantis-agent" }
 mantis-sim = { path = "crates/mantis-sim" }
 mantis-cad = { path = "crates/mantis-cad" }
 mantis-store = { path = "crates/mantis-store" }
+mantis-design = { path = "crates/mantis-design" }
 
 [profile.dev]
 opt-level = 1

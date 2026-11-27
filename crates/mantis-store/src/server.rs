@@ -170,6 +170,14 @@ fn answer(api: &dyn Api, token: Option<&str>, request: &mut tiny_http::Request) 
                 _ => done(api.delete_file(id, &file).map(|was| json!({"deleted": was}))),
             }
         }
+        ("GET", ["v1", "projects", id, "revisions"]) => done(api.revisions(id).map(|r| json!({"revisions": r}))),
+        ("POST", ["v1", "projects", id, "revisions"]) => done(
+            parsed()
+                .and_then(|v| Ok((v["message"].as_str().unwrap_or_default().to_string(), serde_json::from_value::<std::collections::BTreeMap<String, String>>(v["files"].clone())?)))
+                .and_then(|(message, files)| api.commit(id, &message, &files))
+                .map(|r| json!(r)),
+        ),
+        ("GET", ["v1", "projects", id, "revisions", n]) => done(n.parse::<u64>().context("a version is a number").and_then(|n| api.revision_files(id, n)).map(|files| json!({"files": files}))),
         _ => json_reply(404, json!({"error": format!("no route {method} {path}")})),
     }
 }

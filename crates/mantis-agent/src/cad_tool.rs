@@ -196,7 +196,7 @@ pub fn run(s: &mut Session, input: &Value) -> Result<Value> {
             let code = input.get("code").and_then(Value::as_str).filter(|c| !c.trim().is_empty()).context("`run` needs `code`: the whole CAD program")?.to_string();
             let program = CadProgram { code, params: params.unwrap_or_else(|| s.board.cad.as_ref().map(|c| c.params.clone()).unwrap_or_default()), why: input.get("why").and_then(Value::as_str).unwrap_or("").to_string() };
             // Build before saving: a program that fails leaves the product as it was.
-            let trial = mantis_cad::build(&mantis_cad::Request { code: program.code.clone(), params: program.params.clone(), context: mantis_cad::context(&s.board) });
+            let trial = mantis_cad::build(&mantis_cad::Request { code: program.code.clone(), params: program.params.clone(), context: mantis_cad::context(&s.board), part: None });
             if let Some(e) = &trial.error {
                 return Ok(json!({"saved": false, "summary": format!("failed{}", e.line.map(|l| format!(" at line {l}")).unwrap_or_default()), "error": e.message, "line": e.line, "printed": trial.log, "note": "The program was not saved; the product is unchanged. Fix the step named in the error and run the whole program again."}));
             }
@@ -253,7 +253,7 @@ pub fn run(s: &mut Session, input: &Value) -> Result<Value> {
             }
             let mut program = current;
             program.params.extend(values.clone());
-            let trial = mantis_cad::build(&mantis_cad::Request { code: program.code.clone(), params: program.params.clone(), context: mantis_cad::context(&s.board) });
+            let trial = mantis_cad::build(&mantis_cad::Request { code: program.code.clone(), params: program.params.clone(), context: mantis_cad::context(&s.board), part: None });
             if let Some(e) = &trial.error {
                 return Ok(json!({"saved": false, "summary": "failed", "error": e.message, "line": e.line, "note": "With these values the program fails, so they were not kept."}));
             }

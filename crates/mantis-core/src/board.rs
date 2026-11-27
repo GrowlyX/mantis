@@ -335,6 +335,10 @@ pub struct Board {
     /// running it against this board, so they follow the board when it changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cad: Option<CadProgram>,
+    /// The product's parametric parts and assemblies: feature trees, joints and links, in
+    /// the Mantis design format. Their solids are built from it, like the program's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<mantis_design::Design>,
     /// Materials and colours chosen in the app for mechanical parts, by part name. They win
     /// over what the part was drawn with, and leave its shape alone.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -398,6 +402,7 @@ impl Board {
             wires: vec![],
             enclosure: None,
             cad: None,
+            design: None,
             finishes: BTreeMap::new(),
             waivers: vec![],
             log: vec![],

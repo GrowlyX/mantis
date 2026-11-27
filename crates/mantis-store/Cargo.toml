@@ -18,3 +18,4 @@ ureq.workspace = true
 # SQLite compiled in, so the server needs nothing installed beside it.
 rusqlite = { version = "0.37", features = ["bundled"] }
 tiny_http = "0.12"
+sha2 = "0.10"

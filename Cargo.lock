@@ -3873,6 +3873,7 @@ dependencies = [
  "image",
  "mantis-cad",
  "mantis-core",
+ "mantis-design",
  "mantis-fab",
  "mantis-render",
  "mantis-sim",
@@ -3918,6 +3919,7 @@ dependencies = [
  "cadrum",
  "geo",
  "mantis-core",
+ "mantis-design",
  "mantis-fab",
  "mantis-sim",
  "rquickjs",
@@ -3946,9 +3948,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "geo",
+ "mantis-design",
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "mantis-design"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3994,6 +4005,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tiny_http",
  "ureq",
  "uuid",

@@ -54,7 +54,25 @@ CREATE TABLE IF NOT EXISTS files (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (project_id, path)
 );
+CREATE TABLE IF NOT EXISTS blobs (
+    hash    TEXT PRIMARY KEY,
+    content TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS revisions (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    number     INTEGER NOT NULL,
+    message    TEXT NOT NULL,
+    at         INTEGER NOT NULL,
+    tree       TEXT NOT NULL,
+    PRIMARY KEY (project_id, number)
+);
 ";
+
+/// A file's contents named by what they are, so the same contents are kept once.
+fn hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// Memory that holds everywhere is kept under this scope; a project's under its id.
 const EVERYWHERE: &str = "";
@@ -302,5 +320,66 @@ impl Api for Db {
         let conn = self.conn();
         Db::project(&conn, id)?;
         Ok(conn.execute("DELETE FROM files WHERE project_id = ?1 AND path = ?2", params![id, path])? > 0)
+    }
+
+    fn commit(&self, id: &str, message: &str, files: &std::collections::BTreeMap<String, String>) -> Result<crate::Revision> {
+        let message = message.trim();
+        if message.is_empty() {
+            bail!("a version needs a message saying what changed");
+        }
+        let mut tree = serde_json::Map::new();
+        for path in files.keys() {
+            let clean = clean_path(path)?;
+            if &clean != path {
+                bail!("not a design path: {path:?}");
+            }
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Db::project(&tx, id)?;
+        for (path, text) in files {
+            let h = hash(text);
+            tx.execute("INSERT OR IGNORE INTO blobs (hash, content) VALUES (?1, ?2)", params![h, text])?;
+            tree.insert(path.clone(), Value::String(h));
+        }
+        let tree = Value::Object(tree).to_string();
+        let last: Option<(u64, String)> = tx.query_row("SELECT number, tree FROM revisions WHERE project_id = ?1 ORDER BY number DESC LIMIT 1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        if let Some((n, before)) = &last
+            && *before == tree
+        {
+            bail!("nothing has changed since version {n}");
+        }
+        let number = last.map_or(1, |(n, _)| n + 1);
+        let at = now_ms();
+        tx.execute("INSERT INTO revisions (project_id, number, message, at, tree) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, number, message, at, tree])?;
+        Db::touch(&tx, id)?;
+        tx.commit()?;
+        Ok(crate::Revision { number, message: message.to_string(), at, files: files.len() })
+    }
+
+    fn revisions(&self, id: &str) -> Result<Vec<crate::Revision>> {
+        let conn = self.conn();
+        Db::project(&conn, id)?;
+        let mut q = conn.prepare("SELECT number, message, at, tree FROM revisions WHERE project_id = ?1 ORDER BY number DESC")?;
+        let rows = q.query_map([id], |r| {
+            let tree: String = r.get(3)?;
+            let files = serde_json::from_str::<Value>(&tree).ok().and_then(|v| v.as_object().map(|o| o.len())).unwrap_or(0);
+            Ok(crate::Revision { number: r.get(0)?, message: r.get(1)?, at: r.get(2)?, files })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn revision_files(&self, id: &str, number: u64) -> Result<std::collections::BTreeMap<String, String>> {
+        let conn = self.conn();
+        Db::project(&conn, id)?;
+        let tree: String = conn.query_row("SELECT tree FROM revisions WHERE project_id = ?1 AND number = ?2", params![id, number], |r| r.get(0)).optional()?.ok_or_else(|| anyhow!("there is no version {number}"))?;
+        let tree: serde_json::Map<String, Value> = serde_json::from_str(&tree).context("a version's file list is damaged")?;
+        let mut out = std::collections::BTreeMap::new();
+        for (path, h) in tree {
+            let h = h.as_str().unwrap_or_default();
+            let text: String = conn.query_row("SELECT content FROM blobs WHERE hash = ?1", [h], |r| r.get(0)).optional()?.ok_or_else(|| anyhow!("version {number} is missing the contents of {path}"))?;
+            out.insert(path, text);
+        }
+        Ok(out)
     }
 }
