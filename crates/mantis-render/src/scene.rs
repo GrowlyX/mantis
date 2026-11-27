@@ -510,7 +510,7 @@ fn build(board: &Board, opts: &SceneOptions, models: &ModelStore, only: Option<P
     }
     // Screws in mounting holes. An enclosure brings its own, drawn with it below.
     let assembly = if base { mantis_core::mech::build(board) } else { None };
-    let has_case = board.enclosure.is_some();
+    let has_case = board.enclosure.is_some() || board.cad.is_some();
     for (mi, m) in board.mount_holes.iter().enumerate() {
         let Some(spec) = m.spec() else { continue };
         if !shown(Pick::Mount(mi)) {

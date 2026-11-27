@@ -937,7 +937,7 @@ impl Workspace {
         let paint_view = self.view.clone();
         let mode = self.view.borrow().mode;
         let (case, exploded) = (self.view.borrow().case, self.view.borrow().exploded);
-        let (has_case, testable) = self.session.lock().map(|s| (s.board.enclosure.is_some(), s.board.enclosure.is_some() || !s.board.mechanicals.is_empty())).unwrap_or((false, false));
+        let (has_case, testable) = self.session.lock().map(|s| (s.board.enclosure.is_some() || s.board.cad.is_some(), s.board.enclosure.is_some() || s.board.cad.is_some() || !s.board.mechanicals.is_empty())).unwrap_or((false, false));
         let way = self.view.borrow().play.as_ref().map(|p| p.run);
         let selection = self.describe(self.view.borrow().selected);
         let stop = |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();

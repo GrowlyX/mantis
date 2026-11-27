@@ -209,7 +209,7 @@ impl Report {
 /// for playing the test.
 pub fn check(board: &Board) -> (check::Report, Option<Report>) {
     let mut out = check::run(board);
-    if board.enclosure.is_none() && board.mechanicals.is_empty() {
+    if board.enclosure.is_none() && board.cad.is_none() && board.mechanicals.is_empty() {
         return (out, None);
     }
     let r = gravity_test(board);
