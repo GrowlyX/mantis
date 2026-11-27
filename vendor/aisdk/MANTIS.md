@@ -14,6 +14,16 @@ never fired, which sent the pictures as base64 text and filled the context.
 Plain results are sent as their own text, not JSON-quoted a second time. The
 rest of the change is in `src/providers/anthropic/client/types.rs`.
 
+**A request that could not be sent is tried again.** The event source connects
+lazily, so a dropped or refused connection, a 429, a 5xx or a 529 "overloaded"
+arrived as the stream's first event, after aisdk's own retry (429 only) had
+already passed, and the turn failed with "error sending request". `send_and_stream`
+in `src/core/client.rs` now opens the stream itself and sends the request up to
+five times, waiting 1, 2, 4 and 8 seconds or what `retry-after` asks for. Nothing
+has streamed when these happen, so it is safe. The event source's own reconnect
+is turned off, since reconnecting mid-reply would send the request again. A
+connection error that remains lists its causes.
+
 **A refused request says why.** `src/core/client.rs` reads the body of a
 non-success response to a streamed request and puts the API's error message in
 the error, so "prompt is too long" or "messages.3: ..." reaches the user instead

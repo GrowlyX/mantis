@@ -615,6 +615,8 @@ fn friendly(raw: &str) -> String {
         format!("The conversation has grown too long for the model. Send /compact to summarize it, then carry on. ({raw})")
     } else if lower.contains("529") || lower.contains("overloaded") {
         "The model is overloaded right now. Try again in a moment.".into()
+    } else if lower.contains("error sending request") || lower.contains("connection") || lower.contains("dns") || lower.contains("timed out") {
+        format!("Could not reach the model provider, even after trying again. Check the connection, then say continue. ({raw})")
     } else {
         format!("The model request failed: {raw}")
     }
@@ -689,6 +691,12 @@ mod tests {
                 let mut body = vec![0u8; len];
                 reader.read_exact(&mut body).unwrap();
                 log.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+                // A connection that drops before any answer.
+                if reply.get("$drop").is_some() {
+                    drop(reader);
+                    drop(sock);
+                    continue;
+                }
                 // A refusal: the status and the error body the API sends with it.
                 if let Some(status) = reply.get("$status") {
                     let text = json!({"type": "error", "error": {"type": "invalid_request_error", "message": reply["message"]}}).to_string();
@@ -1000,6 +1008,24 @@ mod tests {
         assert!(retried.contains("radar detector; the enclosure") && retried.contains("continue") && !retried.contains("Built it."), "{retried}");
         let events = events.lock().unwrap();
         assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+    }
+
+    #[test]
+    fn a_dropped_connection_or_a_busy_server_is_tried_again() {
+        let (url, seen) = fake_api(vec![
+            json!({"$drop": true}),
+            json!({"$status": 529, "message": "Overloaded"}),
+            reply(json!([{"type": "text", "text": "Here."}]), "end_turn"),
+        ]);
+        let session = Arc::new(Mutex::new(Session::new(Board::new("t", 34.0, 50.0), None)));
+        let mut agent = Agent::new(ModelChoice::default(), "test-key".into()).with_base_url(&url);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        agent.run_turn("hello", &session, Arc::new(move |e| sink.lock().unwrap().push(e))).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        let events = events.lock().unwrap();
+        assert_eq!(events.iter().filter_map(|e| if let AgentEvent::Text(t) = e { Some(t.as_str()) } else { None }).collect::<String>(), "Here.");
         assert_eq!(events.last(), Some(&AgentEvent::Done));
     }
 

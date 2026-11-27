@@ -387,28 +387,66 @@ pub(crate) trait LanguageModelClient {
 
         let url = join_url(base_url, &self.path())?;
 
-        // Establish the event source stream directly
-        // Note: Status code errors (including 429) will be surfaced as stream events
-        // and should be handled by retry logic in the provider's stream_text() method
-        let events_stream = client
-            .request(self.method(), url.clone())
-            .headers(self.headers()?)
-            .query(&self.query_params())
-            .body(self.body()?)
-            .eventsource()
-            .map_err(|e| Error::ApiError {
-                status_code: None,
-                details: format!("SSE stream error: {e}"),
-            })?;
+        // Mantis patch: open the stream here, and try again when it could not be opened
+        // for a reason that passes: a connection that dropped or was refused, or a server
+        // that is busy or failing for a moment (408, 409, 429, 5xx, 529). The event source
+        // connects lazily, so before this such an error arrived as the stream's first event,
+        // after any retry could have looked at it, and the whole turn failed. Nothing has
+        // been streamed when one of these happens, so sending the request again is safe.
+        const TRIES: u32 = 5;
+        let mut attempt = 0u32;
+        let (first, events) = loop {
+            attempt += 1;
+            let mut events = client
+                .request(self.method(), url.clone())
+                .headers(self.headers()?)
+                .query(&self.query_params())
+                .body(self.body()?)
+                .eventsource()
+                .map_err(|e| Error::ApiError {
+                    status_code: None,
+                    details: format!("SSE stream error: {e}"),
+                })?;
+            // Reconnecting mid-reply would send the request again and splice two replies.
+            events.set_retry_policy(Box::new(reqwest_eventsource::retry::Never));
+            let first = loop {
+                match events.next().await {
+                    Some(Ok(Event::Open)) => continue,
+                    other => break other,
+                }
+            };
+            let passing = match &first {
+                Some(Err(reqwest_eventsource::Error::Transport(_))) => true,
+                Some(Err(reqwest_eventsource::Error::InvalidStatusCode(status, _))) => {
+                    matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504 | 529)
+                }
+                _ => false,
+            };
+            if passing && attempt < TRIES {
+                events.close();
+                // 1, 2, 4 and 8 seconds, or what the server asks for when it says.
+                let asked = match &first {
+                    Some(Err(reqwest_eventsource::Error::InvalidStatusCode(_, response))) => response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .map(|s| s.min(60)),
+                    _ => None,
+                };
+                let wait = asked.unwrap_or(1u64 << (attempt - 1));
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                continue;
+            }
+            break (first, events);
+        };
 
-        // Map events to deserialized StreamEvent ( ProviderStreamEvent )
-        // Filter out Event::Open (connection acknowledgement with no data) before parsing,
-        // so providers never receive a spurious NotSupported chunk as the first stream item.
         // Mantis patch: a refused request carries the reason in its body ("prompt is too
         // long", "messages.3: ..."). Read it, so the error says why and not only the status.
-        let mapped_stream = events_stream
-            .filter(|e| futures::future::ready(!matches!(e, Ok(Event::Open))))
-            .then(|event_result| async move {
+        // A connection that failed says what underneath failed, not only that it did.
+        let mapped_stream = futures::stream::iter(first)
+            .chain(events.filter(|e| futures::future::ready(!matches!(e, Ok(Event::Open)))))
+            .then(move |event_result| async move {
                 match event_result {
                     Err(reqwest_eventsource::Error::InvalidStatusCode(status, response)) => {
                         let body = response.text().await.unwrap_or_default();
@@ -419,6 +457,18 @@ pub(crate) trait LanguageModelClient {
                         Err(Error::ApiError {
                             status_code: Some(status),
                             details: format!("{status}: {reason}"),
+                        })
+                    }
+                    Err(reqwest_eventsource::Error::Transport(e)) => {
+                        let mut details = e.to_string();
+                        let mut cause = std::error::Error::source(&e);
+                        while let Some(c) = cause {
+                            details.push_str(&format!(": {c}"));
+                            cause = c.source();
+                        }
+                        Err(Error::ApiError {
+                            status_code: None,
+                            details: format!("{details} (tried {attempt} times)"),
                         })
                     }
                     other => Self::parse_stream_sse(other),

@@ -309,6 +309,7 @@ version = "1.0"
 features = [
     "rt-multi-thread",
     "macros",
+    "time",
 ]
 
 [dependencies.uuid]
