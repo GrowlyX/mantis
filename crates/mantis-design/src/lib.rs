@@ -25,6 +25,7 @@ pub mod files;
 pub mod gear;
 pub mod kin;
 pub mod robot;
+pub mod sheet;
 pub mod solve;
 
 use serde::{Deserialize, Serialize};

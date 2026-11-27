@@ -790,6 +790,9 @@ pub enum Feature {
     WormWheel { id: String, worm: Value, teeth: u32, thickness: f64, #[serde(default)] bore: f64, #[serde(default)] plane: Plane, #[serde(default)] at: [f64; 2], #[serde(default)] angle: f64, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
     /// A timing or flat pulley ([`crate::drive::PulleySpec`]), with flanges when asked.
     Pulley { id: String, pulley: Value, #[serde(default)] plane: Plane, #[serde(default)] at: [f64; 2], #[serde(default)] angle: f64, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
+    /// A sheet-metal part ([`crate::sheet::SheetSpec`]): a flat base from an outline, flanges
+    /// folded along its edges, holes. Its base lies on the plane, its top face toward the normal.
+    Sheet { id: String, sheet: Value, #[serde(default)] plane: Plane, #[serde(default)] at: [f64; 2], #[serde(default)] angle: f64, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
     /// A belt round two pulleys: the first centred on `at`, the second `center_distance` along
     /// u (turned by `angle`).
     Belt { id: String, a: Value, b: Value, center_distance: f64, #[serde(default)] thickness: Option<f64>, #[serde(default)] plane: Plane, #[serde(default)] at: [f64; 2], #[serde(default)] angle: f64, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
@@ -817,7 +820,8 @@ impl Feature {
             | Feature::Worm { id, .. }
             | Feature::WormWheel { id, .. }
             | Feature::Pulley { id, .. }
-            | Feature::Belt { id, .. } => id,
+            | Feature::Belt { id, .. }
+            | Feature::Sheet { id, .. } => id,
         }
     }
 
@@ -842,7 +846,8 @@ impl Feature {
             | Feature::Worm { suppressed, .. }
             | Feature::WormWheel { suppressed, .. }
             | Feature::Pulley { suppressed, .. }
-            | Feature::Belt { suppressed, .. } => *suppressed,
+            | Feature::Belt { suppressed, .. }
+            | Feature::Sheet { suppressed, .. } => *suppressed,
         }
     }
 
@@ -869,6 +874,7 @@ impl Feature {
             Feature::WormWheel { .. } => "worm_wheel",
             Feature::Pulley { .. } => "pulley",
             Feature::Belt { .. } => "belt",
+            Feature::Sheet { .. } => "sheet",
         }
     }
 }

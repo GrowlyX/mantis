@@ -269,10 +269,25 @@ fn feature_detail(f: &Feature) -> String {
             mantis_design::feature::SweepPath::Points { points } => format!("{} points", points.len()),
         },
         Feature::Loft { sections, .. } => format!("{} sections", sections.len()),
+        Feature::Sheet { sheet, .. } => format!("{} mm · {} flanges", sheet["thickness"].as_f64().map(num).unwrap_or_default(), sheet["flanges"].as_array().map_or(0, Vec::len)),
+        Feature::BevelGear { bevel, .. } => format!("{}T:{}T m{}", bevel["teeth"].as_f64().map(num).unwrap_or_default(), bevel["mate_teeth"].as_f64().map(num).unwrap_or_default(), bevel["module"].as_f64().map(num).unwrap_or_default()),
+        Feature::Worm { worm, .. } => format!("m{} · {} start", worm["module"].as_f64().map(num).unwrap_or_default(), worm["starts"].as_f64().map(num).unwrap_or_else(|| "1".into())),
+        Feature::WormWheel { teeth, .. } => format!("{teeth}T"),
+        Feature::Pulley { pulley, .. } => format!("{} {}T", pulley["profile"].as_str().unwrap_or(""), pulley["teeth"].as_f64().map(num).unwrap_or_default()),
+        Feature::Belt { center_distance, .. } => format!("{} mm centres", num(*center_distance)),
         #[allow(unreachable_patterns)]
         _ => String::new(),
     }
 }
+
+/// The features a part can be given from the Design tab, in groups: kind, name, icon.
+type MenuGroup = (&'static str, &'static [(&'static str, &'static str, &'static str)]);
+const FEATURE_MENU: [MenuGroup; 4] = [
+    ("Sketch", &[("sketch", "Sketch", "vector-bezier-2"), ("constrained_sketch", "Constrained sketch", "vector-bezier-2")]),
+    ("Create", &[("extrude", "Extrude", "cube-plus"), ("cut", "Cut through", "cube-plus"), ("revolve", "Revolve", "rotate-360"), ("hole", "Hole", "circle-dot")]),
+    ("Modify", &[("fillet", "Fillet", "border-radius"), ("chamfer", "Chamfer", "border-corners"), ("shell", "Shell", "box"), ("pattern", "Pattern", "grid-dots"), ("mirror", "Mirror", "flip-vertical")]),
+    ("Drive and sheet", &[("gear", "Gear", "settings"), ("pulley", "Pulley", "circle-dashed"), ("sheet", "Sheet metal", "fold")]),
+];
 
 impl Workspace {
     /// Change the design as one undoable edit, kept only if the design is still valid.
@@ -408,6 +423,64 @@ impl Workspace {
             Ok(())
         });
         self.pick(Sel::Part(made), cx);
+    }
+
+    /// Add a feature of this kind to a part, with values that build at once and refer to the
+    /// part's latest sketch, then select it so its values can be set.
+    fn add_feature(&mut self, part: String, kind: &'static str, cx: &mut Context<Self>) {
+        let Some(p) = self.design.board.design.as_ref().and_then(|d| d.part(&part)).cloned() else { return };
+        let taken: Vec<String> = p.features.iter().filter_map(|f| f["id"].as_str().map(String::from)).collect();
+        let id = (1..).map(|n| format!("{}-{n}", kind.replace('_', "-"))).find(|i| !taken.contains(i)).unwrap();
+        let last_sketch = p.features.iter().rev().find(|f| f["type"] == "sketch").and_then(|f| f["id"].as_str()).map(String::from);
+        let last_shape = p.features.iter().rev().find(|f| matches!(f["type"].as_str(), Some("extrude" | "revolve" | "hole" | "primitive" | "gear" | "sweep" | "loft"))).and_then(|f| f["id"].as_str()).map(String::from);
+        let feature = match kind {
+            "sketch" => json!({"type": "sketch", "id": id, "plane": "xy", "entities": [{"type": "rect", "w": 20, "h": 20}]}),
+            "constrained_sketch" => json!({"type": "sketch", "id": id, "plane": "xy",
+                "points": [{"id": "p1", "x": 0, "y": 0}, {"id": "p2", "x": 30, "y": 0}, {"id": "p3", "x": 30, "y": 20}, {"id": "p4", "x": 0, "y": 20}],
+                "curves": [{"type": "line", "id": "l1", "a": "p1", "b": "p2"}, {"type": "line", "id": "l2", "a": "p2", "b": "p3"}, {"type": "line", "id": "l3", "a": "p3", "b": "p4"}, {"type": "line", "id": "l4", "a": "p4", "b": "p1"}],
+                "constraints": [{"type": "fix", "point": "p1", "x": 0, "y": 0}, {"type": "horizontal", "line": "l1"}, {"type": "horizontal", "line": "l3"}, {"type": "vertical", "line": "l2"}, {"type": "vertical", "line": "l4"},
+                    {"type": "length", "line": "l1", "value": 30, "id": "width"}, {"type": "length", "line": "l2", "value": 20, "id": "height"}]}),
+            "extrude" => json!({"type": "extrude", "id": id, "sketch": last_sketch.clone().unwrap_or_default(), "distance": 5}),
+            "cut" => json!({"type": "extrude", "id": id, "sketch": last_sketch.clone().unwrap_or_default(), "extent": "through", "operation": "cut"}),
+            "revolve" => json!({"type": "revolve", "id": id, "sketch": last_sketch.clone().unwrap_or_default(), "axis": [[0, 0], [0, 1]], "angle": 360}),
+            "hole" => json!({"type": "hole", "id": id, "plane": {"plane": "xy", "offset": 100}, "at": [[0, 0]], "d": 3.4}),
+            "fillet" => json!({"type": "fillet", "id": id, "edges": "|z", "r": 1}),
+            "chamfer" => json!({"type": "chamfer", "id": id, "edges": ">z", "d": 0.5}),
+            "shell" => json!({"type": "shell", "id": id, "thickness": 1.6, "open": ">z"}),
+            "gear" => json!({"type": "gear", "id": id, "gear": {"module": 1, "teeth": 20, "bore": 4}, "thickness": 6}),
+            "pulley" => json!({"type": "pulley", "id": id, "pulley": {"profile": "GT2", "teeth": 20, "belt_width": 6, "bore": 5}}),
+            "sheet" => json!({"type": "sheet", "id": id, "sheet": {"thickness": 1.5, "outline": [[0, 0], [60, 0], [60, 40], [0, 40]], "flanges": [{"edge": 0, "length": 20}, {"edge": 2, "length": 20}]}}),
+            "pattern" => json!({"type": "pattern", "id": id, "features": last_shape.clone().map(|s| vec![s]).unwrap_or_default(), "circular": {"count": 6}}),
+            "mirror" => json!({"type": "mirror", "id": id, "features": last_shape.clone().map(|s| vec![s]).unwrap_or_default(), "normal": [1, 0, 0]}),
+            _ => return,
+        };
+        if matches!(kind, "extrude" | "cut" | "revolve") && last_sketch.is_none() {
+            Toast::error("Draw a sketch first").description("An extrude or a revolve takes the regions of a sketch before it.").show(cx);
+            return;
+        }
+        let (pid, fid) = (part.clone(), id.clone());
+        self.edit_design(cx, move |d| {
+            d.part_mut(&pid).ok_or_else(|| anyhow::anyhow!("there is no part {pid}"))?.features.push(feature);
+            Ok(())
+        });
+        self.pick(Sel::Feature(part, fid), cx);
+    }
+
+    /// The menu of features a part can be given.
+    fn feature_menu(&self, part: &str, cx: &mut Context<Self>) -> AnyElement {
+        let mut menu = MenuContent::new();
+        for (gi, (group, items)) in FEATURE_MENU.iter().enumerate() {
+            if gi > 0 {
+                menu = menu.separator();
+            }
+            menu = menu.label(*group);
+            for (kind, name, icon) in items.iter() {
+                let (part, kind) = (part.to_string(), *kind);
+                let act = on(cx, move |this, _: (), _, cx| this.add_feature(part.clone(), kind, cx));
+                menu = menu.item(MenuItem::new(*name).icon(icon).on_select(move |w, cx| act((), w, cx)));
+            }
+        }
+        DropdownMenu::new("add-feature", menu).align(MenuAlign::End).trigger(Button::new("add-feature-trigger", "Feature").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).icon_start("plus")).into_any_element()
     }
 
     fn new_parameter(&mut self, cx: &mut Context<Self>) {
@@ -1156,7 +1229,7 @@ impl Workspace {
         let errors = info.map_or(0, |i| i.built.errors.len());
         let clashes = info.map_or(0, |i| i.clashes.iter().filter(|c| !c.jointed).count());
         let mut export = MenuContent::new().label("Export");
-        for (format, name, icon) in [("urdf", "URDF robot", "chart-dots-3"), ("mjcf", "MJCF robot (MuJoCo)", "chart-dots-3"), ("step", "STEP of each part", "cube"), ("files", "Design files (for git)", "git-commit")] {
+        for (format, name, icon) in [("urdf", "URDF robot", "chart-dots-3"), ("mjcf", "MJCF robot (MuJoCo)", "chart-dots-3"), ("step", "STEP of each part", "cube"), ("dxf", "Flat patterns (DXF)", "fold"), ("files", "Design files (for git)", "git-commit")] {
             let act = on(cx, move |this, _: (), _, cx| this.export_design(format, cx));
             export = export.item(MenuItem::new(name).icon(icon).on_select(move |w, cx| act((), w, cx)));
         }
@@ -1173,6 +1246,10 @@ impl Workspace {
             .when(errors > 0, |r| r.child(Badge::new(format!("{errors} error{}", if errors == 1 { "" } else { "s" })).variant(BadgeVariant::Destructive)))
             .when(clashes > 0, |r| r.child(Badge::new(format!("{clashes} clash{}", if clashes == 1 { "" } else { "es" })).icon("alert-triangle")))
             .child(div().flex_1())
+            .children(match &self.browser.sel {
+                Sel::Part(p) | Sel::Feature(p, _) => Some(self.feature_menu(p, cx)),
+                _ => None,
+            })
             .child(Button::new("tb-param", "Parameter").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).icon_start("variable").on_click(click(cx, |this, _, cx| this.new_parameter(cx))))
             .child(Button::new("tb-part", "Part").variant(ButtonVariant::Ghost).size(ButtonSize::Sm).icon_start("plus").on_click(click(cx, |this, _, cx| this.new_part(cx))))
             .child(DropdownMenu::new("export-menu", export).align(MenuAlign::End).trigger(Button::new("export-trigger", "Export").variant(ButtonVariant::Outline).size(ButtonSize::Sm).icon_start("download")));

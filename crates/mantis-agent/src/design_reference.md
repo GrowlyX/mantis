@@ -125,6 +125,21 @@ A bevel gear's heel face lies on its plane and its cone points along the normal,
 ```
 Profiles: GT2 (2 mm), GT2-3, HTD3, HTD5, T2.5, T5, MXL, and flat (give `diameter`). A pulley is belt width + 1 mm wide, plus 1 mm flanges each side when asked. A belt is the band round two pulleys, the first centred on `at` and the second `center_distance` along u; make it a part of its own. GT2 pulleys want 16 teeth or more and at least 6 teeth in mesh.
 
+### sheet (sheet metal)
+Brackets, chassis plates, motor mounts and covers bent from aluminium or steel sheet: laser cut flat, then folded on a press brake.
+```json
+{"type": "sheet", "id": "bracket", "plane": "xy", "sheet": {
+  "thickness": 1.5, "bend_radius": 1.5, "k_factor": 0.44,
+  "outline": [[0, 0], [60, 0], [60, 40], [0, 40]],
+  "holes": [{"kind": "circle", "c": [30, 20], "d": 22}, {"kind": "polygon", "points": [[5, 5], [12, 5], [12, 9], [5, 9]]}],
+  "flanges": [
+    {"edge": 0, "length": 25, "angle": 90, "up": true, "holes": [{"kind": "circle", "c": [15, 15], "d": 3.4}],
+     "flanges": [{"edge": 0, "length": 10, "angle": 90, "up": false}]},
+    {"edge": 2, "length": 25, "start_offset": 5, "end_offset": 5}
+  ]}}
+```
+The base outline is drawn anticlockwise on the plane, straight sides only; edge i runs from point i to point i+1. A flange's `length` is measured from the outside of the bend (for 90° and less); `up` folds toward the base's top face; 180° is a hem. `position` is bend_outside (default), material_inside or material_outside. Holes in a flange are at [along the edge from its start, out from the bend]. A flange's own flanges hang off its far edge (`edge` 0). Corner reliefs and gaps between neighbouring flanges are made for you, with a warning. Keep holes 2 × thickness + bend radius from bends, and flanges at least 2.5 × thickness + bend radius long. `export {format: "dxf"}` writes each flat blank with its bend lines for the laser cutter. Set the part's material (Aluminium 6061, Stainless steel 304) and `"process": "laser_cut"`.
+
 ### pattern, mirror
 ```json
 {"type": "pattern", "id": "holes", "features": ["h1"], "circular": {"origin": [0, 0, 0], "axis": [0, 0, 1], "count": 6, "angle": 360}}

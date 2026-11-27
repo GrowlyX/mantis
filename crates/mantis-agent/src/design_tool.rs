@@ -28,7 +28,7 @@ Actions
 - drive {values: {joint: value or [values]}}: set joint positions, keep them, and report where everything is.
 - check: build every part and solve the assembly; errors, warnings, and clashes: placed parts that run into each other where the joints now put them (drive the joints through their range and check again).
 - view {views, look_at, case, explode}: pictures of the product, as `cad` view.
-- export {format: urdf | mjcf | step | files}: robot description with meshes and masses for simulators (urdf, mjcf), STEP files of each part, or the whole design as files (for git). Written into the project's export folder.
+- export {format: urdf | mjcf | step | dxf | files}: robot description with meshes and masses for simulators (urdf, mjcf), STEP files of each part, flat patterns of sheet-metal parts with bend lines for the laser cutter (dxf), or the whole design as files (for git). Written into the project's export folder.
 - commit {message}: record the design, the board and any CAD program as a new version. log: the versions. diff {from, to}: what changed (from defaults to the latest version, to to the design now). checkout {version}: bring back a version.
 
 Each edit is one undoable step, refused when it would make the design invalid (a bad expression, a reference to nothing). A part that fails in the kernel is kept: the result names the feature that failed and why, and the part shows as built up to that feature."###;
@@ -60,7 +60,7 @@ pub fn definition() -> Value {
                 "look_at": {"type": "string"},
                 "case": {"type": "string", "enum": ["closed", "ghost", "hidden"]},
                 "explode": {"type": "boolean"},
-                "format": {"type": "string", "enum": ["urdf", "mjcf", "step", "files"]},
+                "format": {"type": "string", "enum": ["urdf", "mjcf", "step", "dxf", "files"]},
                 "message": {"type": "string"},
                 "version": {"type": "integer"},
                 "from": {"type": "integer"},
@@ -858,6 +858,26 @@ fn export(s: &mut Session, input: &Value) -> Result<Value> {
             let mass: f64 = r.links.iter().map(|l| l.mass.mass_kg).sum();
             return Ok(json!({"summary": format!("{file} · {} links · {:.0} g", r.links.len(), mass * 1000.0), "folder": dir.display().to_string(), "files": written, "joints": joints, "couplings": r.couplings.len(), "total_mass_g": r3(mass * 1000.0), "warnings": warnings, "note": "Masses take each part as solid at its material's density; a printed part with infill is lighter."}));
         }
+        "dxf" => {
+            // The flat blank of every sheet-metal part, for the laser cutter, with its bend lines.
+            let d = s.board.design.clone().context("there is no design yet")?;
+            let env = d.env().map_err(|e| anyhow!(e))?;
+            for p in &d.parts {
+                for f in feature::resolve_part(p, &env).map_err(|e| anyhow!(e))? {
+                    if let Feature::Sheet { id, sheet, .. } = f {
+                        let spec: mantis_design::sheet::SheetSpec = serde_json::from_value(sheet).map_err(|e| anyhow!("sheet: {e}"))?;
+                        let flat = mantis_design::sheet::flat(&spec).map_err(|e| anyhow!(e))?;
+                        let name = format!("{}-{id}-flat.dxf", p.id);
+                        std::fs::write(dir.join(&name), mantis_design::sheet::dxf(&flat))?;
+                        written.push(name);
+                        warnings.extend(mantis_design::sheet::validate(&spec).unwrap_or_default().into_iter().map(|w| format!("{}: {w}", p.id)));
+                    }
+                }
+            }
+            if written.is_empty() {
+                bail!("no part has a sheet-metal feature to lay flat");
+            }
+        }
         "step" => {
             let (_, b) = built(s).context("there is no design yet")?;
             for (id, p) in &b.parts {
@@ -879,7 +899,7 @@ fn export(s: &mut Session, input: &Value) -> Result<Value> {
                 written.push(format!("design/{path}"));
             }
         }
-        other => bail!("unknown export format `{other}`; use urdf, mjcf, step or files"),
+        other => bail!("unknown export format `{other}`; use urdf, mjcf, step, dxf or files"),
     }
     Ok(json!({"summary": format!("{} files", written.len()), "folder": dir.display().to_string(), "files": written, "warnings": warnings}))
 }

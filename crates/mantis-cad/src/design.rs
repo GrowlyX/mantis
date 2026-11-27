@@ -369,6 +369,38 @@ impl Build<'_> {
                 let tool = self.extrude_regions(&f, &[Region { outer: ring(outer), holes: vec![ring(inner)] }], flange + 0.5, width)?;
                 return self.finish(ft, vec![(tool, *operation)]);
             }
+            Feature::Sheet { sheet, plane, at, angle, operation, .. } => {
+                let spec: mantis_design::sheet::SheetSpec = serde_json::from_value(sheet.clone()).map_err(|e| format!("sheet: {e}"))?;
+                let folded = mantis_design::sheet::fold(&spec)?;
+                let f = turned_frame(plane, *at, *angle)?;
+                let place = |p: [f64; 3]| f.up([p[0], p[1]], p[2]);
+                let dir = |d: [f64; 3]| [0, 1, 2].map(|k| f.u[k] * d[0] + f.v[k] * d[1] + f.n[k] * d[2]);
+                let make = |b: &mut Self, s: &mantis_design::sheet::Solid| -> Res<u64> {
+                    match s {
+                        mantis_design::sheet::Solid::Prism { outline, dir: d } => {
+                            let pts: Vec<[f64; 3]> = outline.iter().map(|p| place(*p)).collect();
+                            id(b.call("extrude", json!({"loops": [polyline(&pts)], "dir": dir(*d)}))?)
+                        }
+                        mantis_design::sheet::Solid::Revolve { outline, origin, axis, angle } => {
+                            let pts: Vec<[f64; 3]> = outline.iter().map(|p| place(*p)).collect();
+                            id(b.call("revolve", json!({"loops": [polyline(&pts)], "origin": place(*origin), "axis": dir(*axis), "angle": angle.to_radians()}))?)
+                        }
+                    }
+                };
+                let mut pieces = Vec::new();
+                for s in &folded.solids {
+                    pieces.push(make(self, s)?);
+                }
+                let mut tool = self.union(pieces)?;
+                let mut cutters = Vec::new();
+                for s in &folded.cuts {
+                    cutters.push(make(self, s)?);
+                }
+                if !cutters.is_empty() {
+                    tool = id(self.call("boolean", json!({"op": "cut", "a": tool, "b": cutters}))?)?;
+                }
+                return self.finish(ft, vec![(tool, *operation)]);
+            }
             Feature::Move { translate, rotate, .. } => {
                 let mut b = self.body.ok_or("there is no solid yet to move")?;
                 if let Some(t) = rotate {
@@ -1421,5 +1453,32 @@ mod drive_tests {
         let belt = one(json!({"type": "belt", "id": "belt", "a": {"profile": "GT2", "teeth": 20, "belt_width": 6}, "b": {"profile": "GT2", "teeth": 40, "belt_width": 6}, "center_distance": 80}));
         assert!(belt.error.is_none(), "{:?}", belt.error);
         assert!(belt.bounds[3] > 80.0 && belt.bounds[3] < 100.0, "{:?}", belt.bounds);
+    }
+}
+
+#[cfg(test)]
+mod sheet_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn one(feature: serde_json::Value) -> PartBuilt {
+        build_part(&PartJob { id: "p".into(), features: serde_json::from_value(json!([feature])).unwrap() })
+    }
+
+    #[test]
+    fn a_bracket_and_a_tray_fold_on_the_kernel() {
+        let spec = json!({"thickness": 1.5, "outline": [[0, 0], [40, 0], [40, 30], [0, 30]], "flanges": [{"edge": 0, "length": 20}], "holes": [{"kind": "circle", "c": [20, 15], "d": 4}]});
+        let b = one(json!({"type": "sheet", "id": "s", "sheet": spec}));
+        assert!(b.error.is_none(), "{:?}", b.error);
+        let folded = mantis_design::sheet::fold(&serde_json::from_value(spec).unwrap()).unwrap();
+        let want: f64 = folded.solids.iter().map(|s| s.volume()).sum::<f64>() - std::f64::consts::PI * 4.0 * 1.5;
+        assert!((b.volume - want).abs() / want < 0.01, "{} vs {want}", b.volume);
+        assert!((b.bounds[5] - 20.0).abs() < 1e-6, "the flange reaches 20 mm up: {:?}", b.bounds);
+        assert_eq!(b.bodies, 1);
+        let tray = one(json!({"type": "sheet", "id": "t", "sheet": {"thickness": 1.2, "outline": [[0, 0], [80, 0], [80, 50], [0, 50]],
+            "flanges": [{"edge": 0, "length": 15}, {"edge": 1, "length": 15}, {"edge": 2, "length": 15}, {"edge": 3, "length": 15, "holes": [{"kind": "circle", "c": [25, 8], "d": 3}]}]}}));
+        assert!(tray.error.is_none(), "{:?}", tray.error);
+        assert_eq!(tray.bodies, 1);
+        assert!((tray.bounds[5] - 15.0).abs() < 1e-6);
     }
 }
