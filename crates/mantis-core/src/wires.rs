@@ -158,6 +158,56 @@ fn xy_of(board: &Board, end: &WireEnd) -> Option<[f64; 2]> {
     resolve(board, end, None).ok().map(|e| [e.pos[0], e.pos[1]])
 }
 
+/// The space a wire may occupy: the inside of the case when there is one,
+/// otherwise a generous box around the board.
+fn region(board: &Board, cavity: Option<[f64; 6]>) -> Box3 {
+    let t = to_mm(board.stackup.thickness);
+    let (w, h) = (to_mm(board.outline.w), to_mm(board.outline.h));
+    cavity.unwrap_or([-15.0, -15.0, -t - 25.0, w + 15.0, h + 15.0, 30.0])
+}
+
+/// Everything solid a wire must go round, tagged by what it is.
+fn solids(board: &Board) -> Vec<(String, Box3)> {
+    let t = to_mm(board.stackup.thickness);
+    let (w, h) = (to_mm(board.outline.w), to_mm(board.outline.h));
+    let mut out: Vec<(String, Box3)> = vec![("board".into(), [0.0, 0.0, -t, w, h, 0.0])];
+    for c in &board.components {
+        let (Some(part), Some(fp)) = (board.part_of(c), board.footprint_of(c)) else { continue };
+        let b = c.xf().rect(&fp.body);
+        let height = to_mm(part.body.size[2]);
+        let (z0, z1) = if c.side == Layer::Top { (0.0, height) } else { (-t - height, -t) };
+        out.push((format!("c:{}", c.refdes), [to_mm(b.min.x), to_mm(b.min.y), z0, to_mm(b.max.x), to_mm(b.max.y), z1]));
+    }
+    for m in &board.mechanicals {
+        let r = m.rect();
+        let (a, b) = (to_mm(m.gap), to_mm(m.gap + m.size[2]));
+        let (z0, z1) = if m.side == Layer::Top { (a, b) } else { (-t - b, -t - a) };
+        out.push((format!("m:{}", m.name), [to_mm(r.min.x), to_mm(r.min.y), z0, to_mm(r.max.x), to_mm(r.max.y), z1]));
+    }
+    out
+}
+
+/// Bring a point to somewhere a wire of this `radius` can actually be: inside
+/// the case (or near the board) and outside every solid. Dragging a wire uses
+/// this, so the held point can never be pulled through a wall or into a part.
+pub fn reachable(board: &Board, cavity: Option<[f64; 6]>, p: [f64; 3], radius: f64) -> [f64; 3] {
+    let r = region(board, cavity);
+    let all = solids(board);
+    let mut p = p;
+    for _ in 0..4 {
+        for k in 0..3 {
+            p[k] = p[k].clamp(r[k] + radius, (r[k + 3] - radius).max(r[k] + radius));
+        }
+        for (_, b) in &all {
+            push_out(&mut p, b, radius);
+        }
+    }
+    for k in 0..3 {
+        p[k] = p[k].clamp(r[k] + radius, (r[k + 3] - radius).max(r[k] + radius));
+    }
+    p
+}
+
 /// Solve every wire's shape. `assembly` supplies the enclosure the wires must stay inside.
 pub fn solve(board: &Board, assembly: Option<&Assembly>) -> (Vec<WirePath>, Vec<Problem>) {
     solve_in(board, assembly.and_then(|a| a.cavity))
@@ -174,21 +224,7 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
     let t = to_mm(board.stackup.thickness);
     let (w, h) = (to_mm(board.outline.w), to_mm(board.outline.h));
 
-    // Everything solid, tagged so a wire can ignore the things it plugs into.
-    let mut solids: Vec<(String, Box3)> = vec![("board".into(), [0.0, 0.0, -t, w, h, 0.0])];
-    for c in &board.components {
-        let (Some(part), Some(fp)) = (board.part_of(c), board.footprint_of(c)) else { continue };
-        let b = c.xf().rect(&fp.body);
-        let height = to_mm(part.body.size[2]);
-        let (z0, z1) = if c.side == Layer::Top { (0.0, height) } else { (-t - height, -t) };
-        solids.push((format!("c:{}", c.refdes), [to_mm(b.min.x), to_mm(b.min.y), z0, to_mm(b.max.x), to_mm(b.max.y), z1]));
-    }
-    for m in &board.mechanicals {
-        let r = m.rect();
-        let (a, b) = (to_mm(m.gap), to_mm(m.gap + m.size[2]));
-        let (z0, z1) = if m.side == Layer::Top { (a, b) } else { (-t - b, -t - a) };
-        solids.push((format!("m:{}", m.name), [to_mm(r.min.x), to_mm(r.min.y), z0, to_mm(r.max.x), to_mm(r.max.y), z1]));
-    }
+    let solids = solids(board);
 
     for wire in &board.wires {
         let mut fail = |message: String| problems.push(Problem { severity: Severity::Error, check: "wire", subject: wire.name.clone(), message });
@@ -204,7 +240,8 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
         // The route the wire is held along: its ends, the user's points, and
         // a detour round the board edge when the ends are on opposite faces.
         let mut anchors = vec![a.pos];
-        anchors.extend(wire.waypoints.iter().copied());
+        // Held points are kept to places a wire can be, whatever was stored.
+        anchors.extend(wire.waypoints.iter().take(8).map(|p| reachable(board, cavity, *p, radius)));
         if wire.waypoints.is_empty() && (a.pos[2] > -t / 2.0) != (b.pos[2] > -t / 2.0) {
             let mid = [(a.pos[0] + b.pos[0]) / 2.0, (a.pos[1] + b.pos[1]) / 2.0];
             let d = [mid[0], w - mid[0], mid[1], h - mid[1]];
@@ -235,7 +272,7 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
         // shape, how hard it was still being pushed at the end, and which points are held.
         let settle = |length: f64| -> (Vec<[f64; 3]>, f64, Vec<bool>) {
         // Lay particles along the route, then let the rope settle.
-            let n = ((length / 1.5).ceil() as usize).clamp(12, 160);
+            let n = ((length / 1.5).ceil() as usize).clamp(12.max(anchors.len() * 4), 220);
             let seg = length / (n - 1) as f64;
             // Tightest bend: a radius of three wire diameters.
             let bend = (radius * 6.0).max(seg * 0.75);
@@ -250,30 +287,47 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
                     if s <= l || l == 0.0 {
                         let f = if l == 0.0 { 0.0 } else { s / l };
                         p = [leg[0][0] + (leg[1][0] - leg[0][0]) * f, leg[0][1] + (leg[1][1] - leg[0][1]) * f, leg[0][2] + (leg[1][2] - leg[0][2]) * f];
+                        // The wire is longer than its route, and starting it straight would
+                        // leave the particles squeezed together, to spring apart as a
+                        // sawtooth. So each stretch between held points starts as a smooth
+                        // arch carrying its share of the spare length, bowed away from
+                        // whichever face of the board it runs along.
+                        let spare = (length - route).max(0.0) * l / route.max(1e-9);
+                        let arch = (2.0 / std::f64::consts::PI) * (l * spare).sqrt();
+                        let away = if (leg[0][2] + leg[1][2]) / 2.0 > -t / 2.0 { 1.0 } else { -1.0 };
+                        p[2] += away * arch * (std::f64::consts::PI * f).sin();
                         break;
                     }
                     s -= l;
                 }
                 pts.push(p);
             }
-            // The wire is longer than its route. Starting it straight would leave the
-            // particles squeezed together, and they would spring apart into a
-            // sawtooth. Start it instead as one smooth bow of the right length,
-            // arched away from the board so it settles onto things rather than
-            // starting inside them.
-            let spare = (length - route).max(0.0);
-            let bow = (2.0 / std::f64::consts::PI) * (route * spare).sqrt();
-            let away = if a.pos[2].max(b.pos[2]) > -t / 2.0 { 1.0 } else { -1.0 };
             for (i, p) in pts.iter_mut().enumerate() {
-                p[2] += away * bow * (std::f64::consts::PI * i as f64 / (n - 1) as f64).sin();
-            }
-            let mut along = 0.0;
-            for (k, anchor) in anchors.iter().enumerate() {
-                if k > 0 {
-                    along += dist(anchors[k - 1], *anchor);
+                // Keep the starting shape where a wire can be. Otherwise the first
+                // correction would be read as speed and fling the wire through things.
+                if i > 0 && i < n - 1 {
+                    if let Some(c) = cavity {
+                        for k in 0..3 {
+                            p[k] = p[k].clamp(c[k] + radius, (c[k + 3] - radius).max(c[k] + radius));
+                        }
+                    }
+                    for (label, b) in &solids {
+                        if !own(label) {
+                            push_out(p, b, radius);
+                        }
+                    }
                 }
-                let i = ((along / route.max(1e-9)) * (n - 1) as f64).round() as usize;
-                pinned[i.min(n - 1)] = Some(*anchor);
+            }
+            // Each held point takes its own particle, in order along the wire.
+            let mut along = 0.0;
+            let mut last = 0usize;
+            for (k, anchor) in anchors.iter().enumerate().skip(1).take(anchors.len().saturating_sub(2)) {
+                along += dist(anchors[k - 1], *anchor);
+                let ideal = ((along / route.max(1e-9)) * (n - 1) as f64).round() as usize;
+                let room_after = (anchors.len() - 1 - k) * 2;
+                let i = ideal.max(last + 2).min(n - 1 - room_after);
+                pinned[i] = Some(*anchor);
+                last = i;
             }
             pinned[0] = Some(a.pos);
             pinned[n - 1] = Some(b.pos);
@@ -286,7 +340,10 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
                     if pinned[i].is_some() {
                         continue;
                     }
-                    let v = [(pts[i][0] - prev[i][0]) * 0.86, (pts[i][1] - prev[i][1]) * 0.86, (pts[i][2] - prev[i][2]) * 0.86];
+                    // No point moves more than a fraction of the wire's thickness in one
+                    // step, so nothing can jump through a thin part or the board.
+                    let limit = radius * 0.5;
+                    let v: [f64; 3] = std::array::from_fn(|k| ((pts[i][k] - prev[i][k]) * 0.86).clamp(-limit, limit));
                     prev[i] = pts[i];
                     pts[i] = [pts[i][0] + v[0], pts[i][1] + v[1], pts[i][2] + v[2] - 0.035];
                 }
@@ -366,12 +423,12 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
         let mut length = length;
         let (mut pts, mut pinch, mut held) = settle(length);
         if wire.length_mm.is_none() {
-            for _ in 0..4 {
+            for _ in 0..2 {
                 let stuck = pinch > 0.8 || pts.iter().zip(&held).any(|(p, h)| !h && solids.iter().any(|(label, b)| !own(label) && inside(*p, b, radius - 0.35)));
                 if !stuck {
                     break;
                 }
-                length *= 1.3;
+                length *= 1.2;
                 (pts, pinch, held) = settle(length);
             }
         }
@@ -498,6 +555,59 @@ mod tests {
         let turn = sharpest_turn(&pts[..held.saturating_sub(1).max(3)]).max(sharpest_turn(&pts[(held + 2).min(pts.len() - 3)..]));
         assert!(turn < 40.0, "a {turn:.0} degree kink beside the held point");
         assert_eq!(reversals(pts), 0, "the dragged wire zigzags");
+    }
+
+    #[test]
+    fn a_point_dragged_far_away_does_not_scramble_the_wire() {
+        use crate::board::{MountHole, ScrewHead};
+        use crate::mech::{CaseStyle, EnclosureSpec, Fabrication, Process};
+        let mut b = board();
+        for (i, (x, y)) in [(3.5, 3.5), (30.5, 3.5), (3.5, 15.0), (30.5, 12.0)].iter().enumerate() {
+            b.mount_holes.push(MountHole { name: format!("H{}", i + 1), pos: Pt::mm(*x, *y), thread: "M2.5".into(), head: ScrewHead::None, length: mm(6.0), side: Layer::Top });
+        }
+        let fab = Fabrication { process: Process::Print3d, material: "PETG".into(), color: "black".into() };
+        b.enclosure = Some(EnclosureSpec { style: CaseStyle::Shell, wall: mm(2.0), floor: mm(2.0), lid: mm(3.0), clearance: mm(0.5), standoff: mm(8.0), headroom: mm(1.0), lid_head: ScrewHead::Pan, bottom: fab.clone(), top: fab, window_inset: mm(1.5), auto_openings: true, openings: vec![], lid_holes: vec![], why: String::new() });
+        let asm = crate::mech::build(&b).unwrap();
+        let cavity = asm.cavity.unwrap();
+        // Under the board, from the battery to a point near the far end, with the
+        // user having flung a held point half a metre outside the case.
+        let mut w = wire(WireEnd::Item { name: "Battery".into() }, WireEnd::Point { pos: [6.0, 44.0, -5.0] });
+        w.waypoints = vec![[400.0, -300.0, -4.0]];
+        b.wires.push(w);
+        let (paths, _) = solve(&b, Some(&asm));
+        let p = &paths[0];
+        // The whole wire stays in the case, and is no longer than a route across it could need.
+        for q in &p.pts {
+            for k in 0..3 {
+                assert!(q[k] >= cavity[k] - 1e-6 && q[k] <= cavity[k + 3] + 1e-6, "{q:?} is outside the case");
+            }
+        }
+        if std::env::var_os("WIRE_DEBUG").is_some() {
+            for (i, q) in p.pts.iter().enumerate() {
+                let turn = if i > 0 && i + 1 < p.pts.len() { sharpest_turn(&p.pts[i - 1..=i + 1]) } else { 0.0 };
+                eprintln!("{i:3} {:7.2} {:7.2} {:7.2}  turn {turn:5.1}", q[0], q[1], q[2]);
+            }
+            eprintln!("cavity {cavity:?} length {:.1}", p.length);
+        }
+        assert!(p.length < 160.0, "the wire grew to {:.0} mm", p.length);
+        assert_eq!(reversals(&p.pts), 0, "the wire zigzags");
+        // And the stored point maps to somewhere inside the case.
+        let held = reachable(&b, Some(cavity), [400.0, -300.0, -4.0], p.radius);
+        assert!(held[0] <= cavity[3] && held[1] >= cavity[1]);
+    }
+
+    #[test]
+    fn several_held_points_are_visited_in_order() {
+        let mut b = Board::new("t", 80.0, 40.0);
+        let mut w = wire(WireEnd::Point { pos: [5.0, 20.0, 4.0] }, WireEnd::Point { pos: [75.0, 20.0, 4.0] });
+        // Two of them very close together, which used to collide on one particle.
+        w.waypoints = vec![[20.0, 30.0, 4.0], [21.0, 30.5, 4.0], [50.0, 10.0, 4.0]];
+        b.wires.push(w);
+        let (paths, _) = solve(&b, None);
+        let pts = &paths[0].pts;
+        let at = |p: [f64; 3]| pts.iter().position(|q| dist(*q, p) < 1e-6);
+        let order: Vec<usize> = [[20.0, 30.0, 4.0], [21.0, 30.5, 4.0], [50.0, 10.0, 4.0]].iter().map(|p| at(*p).expect("held point is on the wire")).collect();
+        assert!(order[0] < order[1] && order[1] < order[2], "{order:?}");
     }
 
     #[test]
