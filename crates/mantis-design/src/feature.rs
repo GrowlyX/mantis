@@ -389,6 +389,51 @@ pub fn inside(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     c
 }
 
+/// How a constrained sketch came out of the solver.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SketchState {
+    /// fully_constrained, under_constrained, conflicting or failed.
+    pub status: String,
+    /// How many ways the geometry can still move.
+    pub dof: usize,
+    pub free_points: Vec<String>,
+    pub messages: Vec<String>,
+}
+
+/// A sketch's drawn entities with its constrained geometry solved and added, and how the
+/// solving went (`None` for a sketch with no constrained geometry).
+pub fn sketch_entities(f: &Feature) -> Result<(Vec<Entity>, Option<SketchState>), String> {
+    let Feature::Sketch { entities, points, curves, constraints, construction, .. } = f else { return Err("not a sketch".into()) };
+    if curves.is_empty() && points.is_empty() {
+        return Ok((entities.clone(), None));
+    }
+    let s = crate::solve::Sketch { points: points.clone(), curves: curves.clone(), constraints: constraints.clone() };
+    let sol = crate::solve::solve(&s)?;
+    let status = serde_json::to_value(sol.status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+    let state = SketchState { status: status.clone(), dof: sol.dof, free_points: sol.free_points.clone(), messages: sol.messages.clone() };
+    if matches!(sol.status, crate::solve::Status::Conflicting | crate::solve::Status::Failed) {
+        return Err(if sol.messages.is_empty() { format!("the sketch's constraints cannot all hold ({status})") } else { sol.messages.join(" ") });
+    }
+    let at = |id: &str| sol.points.get(id).copied().ok_or_else(|| format!("the solver lost point `{id}`"));
+    let mut out = entities.clone();
+    for c in curves {
+        let built = match c {
+            crate::solve::Curve::Line { id, a, b } => Entity::Line { a: at(a)?, b: at(b)?, construction: construction.contains(id) },
+            crate::solve::Curve::Circle { id, c, r } => Entity::Circle { c: at(c)?, d: 2.0 * sol.radii.get(id).copied().unwrap_or(*r), construction: construction.contains(id) },
+            crate::solve::Curve::Arc { id, c, a, b } => {
+                let (c, a, b) = (at(c)?, at(a)?, at(b)?);
+                let r = ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt();
+                let (t0, t1) = ((a[1] - c[1]).atan2(a[0] - c[0]), (b[1] - c[1]).atan2(b[0] - c[0]));
+                let sweep = (t1 - t0).rem_euclid(std::f64::consts::TAU);
+                let tm = t0 + sweep / 2.0;
+                Entity::Arc3 { a, m: [c[0] + r * tm.cos(), c[1] + r * tm.sin()], b, construction: construction.contains(id) }
+            }
+        };
+        out.push(built);
+    }
+    Ok((out, Some(state)))
+}
+
 /// The closed regions of a sketch, each with its holes, in the order their outlines were
 /// drawn. Construction geometry is left out. Lines, arcs and open splines are joined end
 /// to end into loops; an end left dangling is an error that says where.
@@ -515,12 +560,146 @@ pub struct Turn {
     pub origin: [f64; 3],
 }
 
+/// The path a sweep follows.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum SweepPath {
+    /// A helix about `axis` through `origin`: springs, threads, coils.
+    Helix { helix: Helix },
+    /// The lines and arcs of a sketch, joined end to end into one open (or closed) path.
+    Sketch { sketch: String },
+    /// Points in the part, joined by straight lines or a smooth curve.
+    Points { points: Vec<[f64; 3]> },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Helix {
+    pub radius: f64,
+    pub pitch: f64,
+    pub turns: f64,
+    #[serde(default)]
+    pub origin: [f64; 3],
+    #[serde(default = "z_axis")]
+    pub axis: [f64; 3],
+    /// Turning anticlockwise as it rises along the axis (right-handed).
+    #[serde(default = "yes")]
+    pub right_hand: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Helix {
+    /// Points along it, `per_turn` to a turn.
+    pub fn points(&self, per_turn: usize) -> Vec<[f64; 3]> {
+        let z = unit(self.axis).unwrap_or([0.0, 0.0, 1.0]);
+        let x = square_to(z);
+        let y = cross(z, x);
+        let n = ((self.turns * per_turn as f64).ceil() as usize).max(2);
+        let hand = if self.right_hand { 1.0 } else { -1.0 };
+        (0..=n)
+            .map(|i| {
+                let t = self.turns * i as f64 / n as f64;
+                let a = hand * t * std::f64::consts::TAU;
+                let (s, c) = a.sin_cos();
+                [0, 1, 2].map(|k| self.origin[k] + self.radius * (c * x[k] + s * y[k]) + self.pitch * t * z[k])
+            })
+            .collect()
+    }
+}
+
+/// A chain of segments as points along it, for a sweep path.
+pub fn path_points(segs: &[Seg], f: &Frame) -> Vec<[f64; 3]> {
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    for s in segs {
+        let mut part = Vec::new();
+        match s {
+            Seg::Line { a, b } => part.extend([*a, *b]),
+            Seg::Arc { a, m, b } => {
+                if let Some((c, r, t0, sweep)) = circle_through(*a, *m, *b) {
+                    let n = ((sweep.abs().to_degrees() / 6.0).ceil() as usize).max(4);
+                    part.extend((0..=n).map(|i| {
+                        let t = t0 + sweep * i as f64 / n as f64;
+                        [c[0] + r * t.cos(), c[1] + r * t.sin()]
+                    }));
+                } else {
+                    part.extend([*a, *b]);
+                }
+            }
+            Seg::Spline { pts, .. } => part.extend(pts.iter().copied()),
+            Seg::Circle { c, r } => part.extend((0..=64).map(|i| {
+                let t = std::f64::consts::TAU * i as f64 / 64.0;
+                [c[0] + r * t.cos(), c[1] + r * t.sin()]
+            })),
+        }
+        for p in part {
+            if pts.last().is_none_or(|q| dist(*q, p) > 1e-9) {
+                pts.push(p);
+            }
+        }
+    }
+    pts.into_iter().map(|p| f.at(p)).collect()
+}
+
+/// The open chains of a sketch (lines, arcs and splines joined end to end), for paths.
+pub fn chains(entities: &[Entity]) -> Result<Vec<Loop>, String> {
+    let tol = 1e-4;
+    let mut open: Vec<Seg> = Vec::new();
+    let mut closed: Vec<Loop> = Vec::new();
+    for (i, e) in entities.iter().enumerate().filter(|(_, e)| !e.construction()) {
+        let (is_closed, segs) = segments(e).map_err(|m| format!("sketch item {}: {m}", i + 1))?;
+        if is_closed { closed.push(segs) } else { open.extend(segs) }
+    }
+    let mut out = Vec::new();
+    while !open.is_empty() {
+        let mut chain = vec![open.remove(0)];
+        // Grow both ways.
+        loop {
+            let end = chain.last().unwrap().ends().unwrap().1;
+            let start = chain[0].ends().unwrap().0;
+            if let Some(k) = open.iter().position(|s| s.ends().is_some_and(|(a, b)| dist(a, end) < tol || dist(b, end) < tol)) {
+                let s = open.remove(k);
+                chain.push(if dist(s.ends().unwrap().0, end) < tol { s } else { s.reversed() });
+            } else if let Some(k) = open.iter().position(|s| s.ends().is_some_and(|(a, b)| dist(a, start) < tol || dist(b, start) < tol)) {
+                let s = open.remove(k);
+                chain.insert(0, if dist(s.ends().unwrap().1, start) < tol { s } else { s.reversed() });
+            } else {
+                break;
+            }
+        }
+        out.push(chain);
+    }
+    out.extend(closed);
+    Ok(out)
+}
+
 /// One step of building a part.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Feature {
-    /// A drawing on a plane, for extrudes and revolves to use.
-    Sketch { id: String, #[serde(default)] plane: Plane, entities: Vec<Entity>, #[serde(default)] suppressed: bool },
+    /// A drawing on a plane, for extrudes and revolves to use. Shapes are given directly as
+    /// `entities`, or as constrained geometry: `points`, `curves` (lines, circles and arcs
+    /// between points) and `constraints` (horizontal, tangent, distance, angle and so on),
+    /// which the solver places before the regions are found. Both may be used together.
+    Sketch {
+        id: String,
+        #[serde(default)]
+        plane: Plane,
+        #[serde(default)]
+        entities: Vec<Entity>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        points: Vec<crate::solve::Point>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        curves: Vec<crate::solve::Curve>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        constraints: Vec<crate::solve::Constraint>,
+        /// Curves drawn only to constrain others, by id: left out of the regions.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        construction: Vec<String>,
+        #[serde(default)]
+        suppressed: bool,
+    },
     /// The sketch's regions pushed out along its normal.
     Extrude {
         id: String,
@@ -595,6 +774,25 @@ pub enum Feature {
     Mirror { id: String, #[serde(default)] features: Vec<String>, #[serde(default)] origin: [f64; 3], normal: [f64; 3], #[serde(default)] suppressed: bool },
     /// Move or turn the whole part so far.
     Move { id: String, #[serde(default)] translate: [f64; 3], #[serde(default)] rotate: Option<Turn>, #[serde(default)] suppressed: bool },
+    /// A sketch's profile carried along a path. The profile is drawn about its sketch's
+    /// origin and stood square to the start of the path.
+    Sweep { id: String, sketch: String, path: SweepPath, #[serde(default)] smooth: bool, #[serde(default)] regions: Option<Vec<usize>>, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
+    /// A solid through closed outlines on several sketches, in order: a transition from one
+    /// shape to another.
+    Loft { id: String, sections: Vec<String>, #[serde(default)] ruled: bool, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
+    /// A straight bevel gear ([`crate::drive::BevelSpec`]): its heel face on the plane, its
+    /// axis along the plane's normal, the cone's apex on that side, one tooth along u turned
+    /// by `angle`.
+    BevelGear { id: String, bevel: Value, #[serde(default)] plane: Plane, #[serde(default)] at: [f64; 2], #[serde(default)] angle: f64, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
+    /// A worm ([`crate::drive::WormSpec`]): its axis along the plane's normal from `at`.
+    Worm { id: String, worm: Value, #[serde(default)] plane: Plane, #[serde(default)] at: [f64; 2], #[serde(default)] angle: f64, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
+    /// The wheel a worm drives: a helical gear cut to the worm's module and lead angle.
+    WormWheel { id: String, worm: Value, teeth: u32, thickness: f64, #[serde(default)] bore: f64, #[serde(default)] plane: Plane, #[serde(default)] at: [f64; 2], #[serde(default)] angle: f64, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
+    /// A timing or flat pulley ([`crate::drive::PulleySpec`]), with flanges when asked.
+    Pulley { id: String, pulley: Value, #[serde(default)] plane: Plane, #[serde(default)] at: [f64; 2], #[serde(default)] angle: f64, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
+    /// A belt round two pulleys: the first centred on `at`, the second `center_distance` along
+    /// u (turned by `angle`).
+    Belt { id: String, a: Value, b: Value, center_distance: f64, #[serde(default)] thickness: Option<f64>, #[serde(default)] plane: Plane, #[serde(default)] at: [f64; 2], #[serde(default)] angle: f64, #[serde(default)] operation: Op, #[serde(default)] suppressed: bool },
 }
 
 impl Feature {
@@ -612,7 +810,14 @@ impl Feature {
             | Feature::Rack { id, .. }
             | Feature::Pattern { id, .. }
             | Feature::Mirror { id, .. }
-            | Feature::Move { id, .. } => id,
+            | Feature::Move { id, .. }
+            | Feature::Sweep { id, .. }
+            | Feature::Loft { id, .. }
+            | Feature::BevelGear { id, .. }
+            | Feature::Worm { id, .. }
+            | Feature::WormWheel { id, .. }
+            | Feature::Pulley { id, .. }
+            | Feature::Belt { id, .. } => id,
         }
     }
 
@@ -630,7 +835,14 @@ impl Feature {
             | Feature::Rack { suppressed, .. }
             | Feature::Pattern { suppressed, .. }
             | Feature::Mirror { suppressed, .. }
-            | Feature::Move { suppressed, .. } => *suppressed,
+            | Feature::Move { suppressed, .. }
+            | Feature::Sweep { suppressed, .. }
+            | Feature::Loft { suppressed, .. }
+            | Feature::BevelGear { suppressed, .. }
+            | Feature::Worm { suppressed, .. }
+            | Feature::WormWheel { suppressed, .. }
+            | Feature::Pulley { suppressed, .. }
+            | Feature::Belt { suppressed, .. } => *suppressed,
         }
     }
 
@@ -650,6 +862,13 @@ impl Feature {
             Feature::Pattern { .. } => "pattern",
             Feature::Mirror { .. } => "mirror",
             Feature::Move { .. } => "move",
+            Feature::Sweep { .. } => "sweep",
+            Feature::Loft { .. } => "loft",
+            Feature::BevelGear { .. } => "bevel_gear",
+            Feature::Worm { .. } => "worm",
+            Feature::WormWheel { .. } => "worm_wheel",
+            Feature::Pulley { .. } => "pulley",
+            Feature::Belt { .. } => "belt",
         }
     }
 }
@@ -667,6 +886,29 @@ pub fn resolve_part(part: &PartDoc, env: &Env) -> Result<Vec<Feature>, String> {
         .collect()
 }
 
+/// Whether a sketch is used only as a sweep's path, so it may be open.
+fn only_a_path(features: &[Feature], id: &str) -> bool {
+    let mut as_path = false;
+    for g in features {
+        match g {
+            Feature::Sweep { sketch, path, .. } => {
+                if sketch == id {
+                    return false;
+                }
+                if let SweepPath::Sketch { sketch: p } = path
+                    && p == id
+                {
+                    as_path = true;
+                }
+            }
+            Feature::Extrude { sketch, .. } | Feature::Revolve { sketch, .. } if sketch == id => return false,
+            Feature::Loft { sections, .. } if sections.iter().any(|s| s == id) => return false,
+            _ => {}
+        }
+    }
+    as_path
+}
+
 /// Mistakes that do not need the geometry to find: ids used twice, references to features
 /// that come later or do not exist, sketches that have no closed shape. Each is a sentence.
 pub fn check(features: &[Feature]) -> Vec<String> {
@@ -680,10 +922,41 @@ pub fn check(features: &[Feature]) -> Vec<String> {
             out.push(format!("two features are called `{}`", f.id()));
         }
         let sketch = |name: &str| before.iter().find(|b| b.id() == name).map(|b| matches!(b, Feature::Sketch { .. }));
+        // A sketch used only as a sweep's path may be open.
+        let path_only = |id: &str| only_a_path(features, id);
         match f {
-            Feature::Sketch { entities, .. } => {
-                if let Err(e) = profiles(entities) {
-                    out.push(format!("sketch `{}`: {e}", f.id()));
+            Feature::Sketch { .. } => match sketch_entities(f) {
+                Err(e) => out.push(format!("sketch `{}`: {e}", f.id())),
+                Ok((entities, _)) => {
+                    if !path_only(f.id())
+                        && let Err(e) = profiles(&entities)
+                    {
+                        out.push(format!("sketch `{}`: {e}", f.id()));
+                    }
+                }
+            },
+            Feature::Sweep { sketch: s, path, .. } => {
+                for name in std::iter::once(s).chain(match path {
+                    SweepPath::Sketch { sketch } => Some(sketch),
+                    _ => None,
+                }) {
+                    match sketch(name) {
+                        None => out.push(format!("`{}` uses sketch `{name}`, which does not come before it", f.id())),
+                        Some(false) => out.push(format!("`{}` uses `{name}`, which is not a sketch", f.id())),
+                        Some(true) => {}
+                    }
+                }
+            }
+            Feature::Loft { sections, .. } => {
+                if sections.len() < 2 {
+                    out.push(format!("loft `{}` needs at least two sections", f.id()));
+                }
+                for name in sections {
+                    match sketch(name) {
+                        None => out.push(format!("`{}` uses sketch `{name}`, which does not come before it", f.id())),
+                        Some(false) => out.push(format!("`{}` uses `{name}`, which is not a sketch", f.id())),
+                        Some(true) => {}
+                    }
                 }
             }
             Feature::Extrude { sketch: s, .. } | Feature::Revolve { sketch: s, .. } => match sketch(s) {

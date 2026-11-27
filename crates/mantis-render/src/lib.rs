@@ -122,6 +122,20 @@ impl Camera {
         }
     }
 
+    /// Frame everything in a box from `lo` to `hi`, seen from the usual angle.
+    pub fn fit_box(lo: [f32; 3], hi: [f32; 3], aspect: f32) -> Camera {
+        let aspect = aspect.max(0.1);
+        let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let radius = (size[0] * size[0] + size[1] * size[1] + size[2] * size[2]).sqrt() / 2.0 + 4.0;
+        Camera {
+            target: [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0],
+            yaw: -0.5,
+            pitch: 0.85,
+            dist: (radius / HALF_FOV_TAN).max(radius / (HALF_FOV_TAN * aspect)) * 0.85,
+            ortho: false,
+        }
+    }
+
     fn basis(&self) -> (V3, V3, V3, V3) {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();

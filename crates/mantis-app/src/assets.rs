@@ -16,6 +16,10 @@ macro_rules! icons {
 icons![
     "arc", "arrows-maximize", "arrows-minimize", "caret", "folder-plus", "gauge", "layout-sidebar-left-collapse", "layout-sidebar-left-expand", "layout-sidebar-right", "markdown", "pencil",
     "player-stop-filled", "spark",
+    // The design browser: one for each kind of feature, joint and part of the tree.
+    "arrow-bar-to-right", "arrows-horizontal", "arrows-move", "axis-x", "border-corners", "border-radius", "box", "box-multiple", "chart-dots-3", "circle-dashed", "circle-dot", "circle-x",
+    "circles-relation", "components", "cone", "cube-plus", "cylinder", "eye", "eye-off", "fold", "git-commit", "hierarchy-2", "history", "infinity", "link", "math-function", "rotate",
+    "rotate-360", "ruler-2", "settings", "spiral", "square-toggle", "timeline", "variable", "vector-bezier-2", "wave-sine",
 ];
 
 pub struct Assets;

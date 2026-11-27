@@ -32,6 +32,20 @@ A drawing on a plane, for extrude and revolve. Closed shapes are regions; lines,
 ```
 Planes: `"xy"`, `"xz"`, `"yz"`, `"-xy"` (and so on: facing the other way), `{"plane": "xy", "offset": 12}`, or `{"origin": [x, y, z], "normal": [x, y, z], "x": [x, y, z]}`. Plane coordinates: on xy, u = x and v = y, normal +z. On xz, u = x and v = z, normal -y. On yz, u = y and v = z, normal +x.
 
+#### Constrained sketches
+Draw the way a CAD sketcher works: points, curves between them, and constraints that place them. The solver moves the geometry as little as it can to satisfy every constraint, then the regions are found as above. Use this whenever sizes relate to each other or must follow parameters: it is what keeps a sketch right when a value changes.
+```json
+{"type": "sketch", "id": "s1", "plane": "xy",
+ "points": [{"id": "p1", "x": 0, "y": 0}, {"id": "p2", "x": 40, "y": 0}, {"id": "p3", "x": 40, "y": 20}, {"id": "p4", "x": 0, "y": 20}, {"id": "c", "x": 20, "y": 10}],
+ "curves": [{"type": "line", "id": "bottom", "a": "p1", "b": "p2"}, {"type": "line", "id": "right", "a": "p2", "b": "p3"},
+            {"type": "line", "id": "top", "a": "p3", "b": "p4"}, {"type": "line", "id": "left", "a": "p4", "b": "p1"},
+            {"type": "circle", "id": "bore", "c": "c", "r": 3}, {"type": "arc", "id": "a1", "c": "c", "a": "p2", "b": "p3"}],
+ "construction": ["a1"],
+ "constraints": [{"type": "horizontal", "line": "bottom"}, {"type": "vertical", "line": "left"}, {"type": "fix", "point": "p1", "x": 0, "y": 0},
+                 {"type": "length", "line": "bottom", "value": "=width", "id": "w"}, {"type": "diameter", "curve": "bore", "value": 6}]}
+```
+Points may be `"fixed": true`. Arcs run anticlockwise from `a` to `b` about `c`. Constraints: coincident {a, b}, horizontal / vertical {line}, horizontal_points / vertical_points {a, b}, parallel / perpendicular / collinear / equal / tangent / concentric {a, b}, point_on_curve {point, curve}, midpoint {point, line}, symmetric {a, b, about}, fix {point, x, y}, distance {a, b, value} (points, point to line, parallel lines, point to circle), horizontal_distance / vertical_distance {a, b, value} (signed), length {line, value}, radius / diameter {curve, value}, angle {a, b, value} (anticlockwise from line a to line b), arc_length {arc, value}. Any may carry an `id`; values may be expressions. Lines and arcs that share a point are joined; give them `tangent` for a smooth blend. A sketch whose constraints conflict stops the part with a message naming them; `get` reports each sketch as fully_constrained or how many ways it can still move (dof), as CAD sketches show black or blue.
+
 ### extrude
 ```json
 {"type": "extrude", "id": "e1", "sketch": "s1", "distance": 8, "extent": "distance", "start": 0, "regions": [0, 2], "operation": "join"}
@@ -87,6 +101,30 @@ Pitch diameter = module × teeth (÷ cos helix). Gears that mesh share module an
 ```
 The pitch line runs along u from the first tooth at `at`, teeth towards +v.
 
+### sweep, loft
+```json
+{"type": "sweep", "id": "spring", "sketch": "wire", "path": {"helix": {"radius": 8, "pitch": 4, "turns": 6, "origin": [0, 0, 0], "axis": [0, 0, 1], "right_hand": true}}}
+{"type": "sweep", "id": "pipe", "sketch": "tube-section", "path": {"sketch": "route"}}
+{"type": "sweep", "id": "rail", "sketch": "profile", "path": {"points": [[0, 0, 0], [0, 0, 40], [30, 0, 60]]}, "smooth": true}
+{"type": "loft", "id": "duct", "sections": ["square-end", "round-end"], "ruled": false}
+```
+A sweep carries the regions of `sketch`, drawn about that sketch's own origin, along the path, stood square to its start: a helix (springs, coils, threads), the lines and arcs of another sketch joined into one path (give corners an arc: a pipe cannot turn a sharp corner), or points. Rings sweep as tubes. A loft runs through one closed outline on each sketch in order (put the sketches on offset planes).
+
+### bevel_gear, worm, worm_wheel
+```json
+{"type": "bevel_gear", "id": "b1", "plane": "xy", "bevel": {"module": 2, "teeth": 20, "mate_teeth": 40, "shaft_angle": 90, "pressure_angle": 20, "face_width": 0, "bore": 6}}
+{"type": "worm", "id": "w", "plane": "yz", "worm": {"module": 1.5, "starts": 1, "diameter_factor": 10, "length": 40, "right_hand": true, "bore": 4}}
+{"type": "worm_wheel", "id": "ww", "worm": {"module": 1.5, "starts": 1, "right_hand": true}, "teeth": 30, "thickness": 8, "bore": 5}
+```
+A bevel gear's heel face lies on its plane and its cone points along the normal, apex on that side; the mate has `teeth` and `mate_teeth` swapped and the same module and shaft angle. A worm runs along its plane's normal from `at`. A worm wheel takes the same worm spec and is centred on its plane (half its thickness each side). Single-start worms with diameter factor 10 or more are self-locking: the load cannot drive the worm back.
+
+### pulley, belt
+```json
+{"type": "pulley", "id": "p", "pulley": {"profile": "GT2", "teeth": 20, "belt_width": 6, "flanges": true, "bore": 5}}
+{"type": "belt", "id": "belt", "a": {"profile": "GT2", "teeth": 20, "belt_width": 6}, "b": {"profile": "GT2", "teeth": 40, "belt_width": 6}, "center_distance": 80}
+```
+Profiles: GT2 (2 mm), GT2-3, HTD3, HTD5, T2.5, T5, MXL, and flat (give `diameter`). A pulley is belt width + 1 mm wide, plus 1 mm flanges each side when asked. A belt is the band round two pulleys, the first centred on `at` and the second `center_distance` along u; make it a part of its own. GT2 pulleys want 16 teeth or more and at least 6 teeth in mesh.
+
 ### pattern, mirror
 ```json
 {"type": "pattern", "id": "holes", "features": ["h1"], "circular": {"origin": [0, 0, 0], "axis": [0, 0, 1], "count": 6, "angle": 360}}
@@ -121,12 +159,21 @@ Kinds and their values: `rigid` (none), `revolute` (angle), `slider` (distance a
 
 The parent of each joint should be `a` and the moving part `b`. Joints placing occurrences form a tree from the grounded ones; a joint between two occurrences already placed closes a loop and is only checked.
 
+### Linkages
+Mark the joints nothing drives `"passive": true`. Joints form a tree from what is grounded; a joint that joins two occurrences already placed closes a loop, and the passive joints' values are found so every loop closes. That is how a four-bar, a slider-crank, a parallel gripper or a pantograph moves when its crank is driven. If the crank is driven where the linkage cannot reach, the result warns and keeps the nearest pose. Lay out the closing joint's anchors where the parts really connect.
+```json
+{"id": "crank", "kind": "revolute", "a": {"occurrence": "ground", "origin": [0, 0, 0]}, "b": {"occurrence": "crank"}, "values": [30]}
+{"id": "pin1", "kind": "revolute", "a": {"occurrence": "crank", "origin": [20, 0, 0]}, "b": {"occurrence": "coupler"}, "passive": true}
+{"id": "pin2", "kind": "revolute", "a": {"occurrence": "coupler", "origin": [70, 0, 0]}, "b": {"occurrence": "rocker", "origin": [50, 0, 0]}, "passive": true}
+{"id": "pivot", "kind": "revolute", "a": {"occurrence": "ground", "origin": [60, 0, 0]}, "b": {"occurrence": "rocker"}, "passive": true}
+```
+
 ### Links
 One joint's first value follows another's: `follower = ratio × leader + offset`.
 ```json
 {"id": "drive", "kind": "gear", "leader": "motor-shaft", "follower": "output-shaft", "ratio": "=-12 / 36"}
 ```
-Kinds: `gear` (degrees per degree; negative for an external pair), `rack_pinion` (mm per degree: π × pitch diameter ÷ 360), `screw` (mm per degree: lead ÷ 360), `ratio` (belts, pulleys, linkages). For gears and racks, let `mesh_gears` make the link: it also sets the centre distance and the tooth phase.
+Kinds: `gear` (degrees per degree; negative for an external pair), `rack_pinion` (mm per degree: π × pitch diameter ÷ 360), `screw` (mm per degree: lead ÷ 360), `ratio` (belts, pulleys, linkages). Let `mesh_gears` make the link for every drive: spur, helical and internal gears and racks (it sets the centre distance and the tooth phase from the tooth outlines), pulleys on a belt (ratio, belt length and tooth count), bevel pairs (it brings the cones' apexes together and checks the shaft angle) and a worm and its wheel (centre distance, ratio, whether it self-locks). Each turning part must already have its revolute joint (its axle).
 
 ## A gearbox, start to finish
 

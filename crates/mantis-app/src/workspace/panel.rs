@@ -268,7 +268,7 @@ impl Workspace {
         let behind = self.derived.is_some() && self.current().is_none();
         let tab = if self.tab == Tab::Model && !has_model { Tab::Checks } else { self.tab };
         // The tabs there are for this project, in order.
-        let tabs: Vec<(Tab, &'static str)> = [(Tab::Checks, "Checks"), (Tab::Parts, "Parts"), (Tab::Model, "Model"), (Tab::Files, "Files"), (Tab::Memory, "Memory")].into_iter().filter(|(t, _)| *t != Tab::Model || has_model).collect();
+        let tabs: Vec<(Tab, &'static str)> = [(Tab::Checks, "Checks"), (Tab::Design, "Design"), (Tab::Parts, "Parts"), (Tab::Model, "Model"), (Tab::Files, "Files"), (Tab::Memory, "Memory")].into_iter().filter(|(t, _)| *t != Tab::Model || has_model).collect();
         let index = tabs.iter().position(|(t, _)| *t == tab).unwrap_or(0);
         let body = match tab {
             Tab::Checks => self.checks(cx),
@@ -276,6 +276,7 @@ impl Workspace {
             Tab::Model => self.model(cx),
             Tab::Files => self.files(cx),
             Tab::Memory => self.memory(cx),
+            Tab::Design => self.design_tab(cx),
         };
         let order: Vec<Tab> = tabs.iter().map(|(t, _)| *t).collect();
         let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -297,12 +298,16 @@ impl Workspace {
                         if matches!(this.tab, Tab::Files | Tab::Memory) {
                             this.refresh_workspace(cx);
                         }
+                        if this.tab == Tab::Design {
+                            this.refresh_versions(cx);
+                        }
                     })))
                     .child(div().flex_1())
                     .when(behind, |d| d.child(Badge::new("Checking").variant(BadgeVariant::Secondary).spinner("checking")))
                     .when(errors > 0, |d| d.child(Badge::new(count(errors, "error", "errors")).variant(BadgeVariant::Destructive)))
                     .when(warnings > 0, |d| d.child(Badge::new(count(warnings, "warning", "warnings")))),
             )
-            .child(div().flex().flex_col().flex_1().min_h_0().child(ScrollArea::new("panel-scroll").size_full().child(body)))
+            // The Design tab scrolls its browser and inspector on their own.
+            .child(div().flex().flex_col().flex_1().min_h_0().map(|d| if tab == Tab::Design { d.child(body) } else { d.child(ScrollArea::new("panel-scroll").size_full().child(body)) }))
     }
 }

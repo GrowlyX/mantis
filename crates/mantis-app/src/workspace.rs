@@ -26,6 +26,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod browser;
 mod edit;
 mod markdown;
 mod panel;
@@ -59,6 +60,8 @@ enum Tab {
     Files,
     /// What the agent has noted.
     Memory,
+    /// The parametric design: its browser and inspector.
+    Design,
 }
 
 struct Drag {
@@ -145,6 +148,8 @@ pub struct Workspace {
     param_generation: u64,
     /// How many background runs of the CAD program are under way.
     rebuilding: usize,
+    /// The Design tab's browser and inspector.
+    browser: browser::Browser,
     // The sidebar.
     sidebar_collapsed: bool,
     searching: bool,
@@ -204,6 +209,8 @@ pub(crate) struct Derived {
     gravity: Option<Arc<mantis_sim::Report>>,
     quote: bom::Quote,
     built: Option<Arc<mantis_cad::Built>>,
+    /// The parametric design, built and posed, for the Design tab.
+    cad: Option<browser::CadInfo>,
 }
 
 /// A batch of a turn's events as the trace keeps them. Text and thinking that arrived in
@@ -309,6 +316,9 @@ impl Workspace {
         let search_input = bare("Search projects", window, cx);
         let rename_input = bare("", window, cx);
         let rename_focus = rename_input.focus_handle(cx);
+        let browser = browser::Browser::new(window, cx);
+        let (field, field_focus) = (browser.field.clone(), browser.field.focus_handle(cx));
+        let commit = browser.commit.clone();
         let subs = vec![
             cx.subscribe(&input, |this, _, ev: &Submitted, cx| this.submit(ev.0.clone(), cx)),
             // What is typed decides whether the button sends or stops.
@@ -316,6 +326,15 @@ impl Workspace {
             cx.subscribe(&key_input, |this, _, ev: &Submitted, cx| this.save_key(ev.0.clone(), cx)),
             cx.subscribe(&search_input, |this, _, _: &Changed, cx| this.touch(Column::Rail, cx)),
             cx.subscribe(&rename_input, |this, _, ev: &Submitted, cx| this.commit_rename(ev.0.clone(), cx)),
+            // A value edited in the Design tab is kept on Return, or on leaving the field.
+            cx.subscribe(&field, |this, _, ev: &Submitted, cx| this.submit_field(ev.0.clone(), cx)),
+            cx.on_blur(&field_focus, window, |this, _, cx| {
+                if this.browser.editing.is_some() {
+                    let text = this.browser.field.read(cx).text().to_string();
+                    this.submit_field(text, cx);
+                }
+            }),
+            cx.subscribe(&commit, |this, _, _: &Submitted, cx| this.commit_version(cx)),
             // Leaving the name keeps it, as pressing Return does.
             cx.on_blur(&rename_focus, window, |this, _, cx| {
                 let text = this.rename_input.read(cx).text().to_string();
@@ -374,6 +393,7 @@ impl Workspace {
             upload_zip: None,
             confirm_upload: false,
             param_edits: Default::default(),
+            browser,
             param_generation: 0,
             rebuilding: 0,
             sidebar_collapsed: false,
@@ -496,7 +516,8 @@ impl Workspace {
         let work = cx.background_executor().spawn(async move {
             let built = mantis_cad::built(&board);
             let (report, gravity) = mantis_sim::check(&board);
-            Derived { version, report, gravity: gravity.map(Arc::new), quote: bom::quote(&board, 5), built }
+            let cad = browser::cad_info(&board);
+            Derived { version, report, gravity: gravity.map(Arc::new), quote: bom::quote(&board, 5), built, cad }
         });
         cx.spawn(async move |this, cx| {
             let derived = work.await;
@@ -509,6 +530,8 @@ impl Workspace {
                     this.derive(cx);
                     return;
                 }
+                // Parts that reach beyond the board are framed with it.
+                this.view.borrow_mut().set_extent(derived.cad.as_ref().and_then(|c| c.extent));
                 this.derived = Some(Arc::new(derived));
                 this.derive(cx);
                 if this.current().is_some()
@@ -931,6 +954,23 @@ impl Workspace {
                 }
                 Some(("tab", "parts")) => self.tab = Tab::Parts,
                 Some(("tab", "model")) => self.tab = Tab::Model,
+                Some(("tab", "design")) => {
+                    self.tab = Tab::Design;
+                    self.refresh_versions(cx);
+                }
+                // A thing in the Design tab: `dsel=feature:part:id`, `dsel=joint:id`, `dsel=part:id`.
+                Some(("dsel", what)) => {
+                    let bits: Vec<&str> = what.split(':').collect();
+                    self.browser.sel = match bits.as_slice() {
+                        ["feature", p, f] => browser::Sel::Feature(p.to_string(), f.to_string()),
+                        ["part", p] => browser::Sel::Part(p.to_string()),
+                        ["joint", j] => browser::Sel::Joint(j.to_string()),
+                        ["occurrence", o] => browser::Sel::Occurrence(o.to_string()),
+                        ["param", n] => browser::Sel::Parameter(n.to_string()),
+                        ["link", l] => browser::Sel::Link(l.to_string()),
+                        _ => browser::Sel::None,
+                    };
+                }
                 // Replay the gravity test: `gravity=worst` or `gravity=4` for one way up.
                 Some(("gravity", way)) => self.gravity(way.parse().ok(), cx),
                 // Take hold of a wire and pull it toward a point, as a drag would,

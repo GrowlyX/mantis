@@ -196,11 +196,14 @@ impl Workspace {
             .border_color(ink.line)
             .child(div().flex().flex_col().flex_1().min_w_0().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(ink.ink).child(ChatText::new(name).truncate()))
             .child(self.board_actions(cx));
-        let body = ResizablePanelGroup::vertical("board")
+        // The Design tab is a CAD browser and inspector, and gets half the column to itself; the
+        // split is remembered for it apart from the other tabs.
+        let design = self.tab == Tab::Design;
+        let body = ResizablePanelGroup::vertical(if design { "board-design" } else { "board" })
             .size_full()
-            .panel(ResizablePanel::new().default_size(70.).min_size(35.).child(self.stage(cx)))
+            .panel(ResizablePanel::new().default_size(if design { 52. } else { 70. }).min_size(30.).child(self.stage(cx)))
             .handle(ResizableHandle::new())
-            .panel(ResizablePanel::new().default_size(30.).min_size(12.).child(self.panel(cx)));
+            .panel(ResizablePanel::new().default_size(if design { 48. } else { 30. }).min_size(12.).child(self.panel(cx)));
         // Beside the conversation it is ruled off from it; filling the window it has no neighbour.
         let panel = div().relative().flex().flex_col().size_full().min_w_0().bg(ink.canvas).when(!self.board_wide, |d| d.border_l_1().border_color(ink.line));
         let _ = window;

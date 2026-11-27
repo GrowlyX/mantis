@@ -18,12 +18,14 @@
 // Matrix and vector code indexes several arrays by axis in one loop.
 #![allow(clippy::needless_range_loop)]
 
+pub mod drive;
 pub mod expr;
 pub mod feature;
 pub mod files;
 pub mod gear;
 pub mod kin;
 pub mod robot;
+pub mod solve;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -179,6 +181,10 @@ pub struct JointDoc {
     /// Top speed: degrees or millimetres per second, for simulators.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub velocity: Option<Value>,
+    /// Nothing drives it: its values are found so that loops close (the coupler and rocker
+    /// of a four-bar linkage). Its `values` are where the search starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

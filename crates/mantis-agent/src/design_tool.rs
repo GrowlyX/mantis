@@ -15,7 +15,7 @@ use mantis_design::{AssemblyDoc, Design, JointDoc, JointKind, LinkDoc, LinkKind,
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub const DESCRIPTION: &str = r###"Design parts and assemblies parametrically, in the Mantis design format: the product's custom parts as feature trees (sketch, extrude, revolve, hole, fillet, chamfer, shell, pattern, mirror, primitive, gear, rack), placed in an assembly with joints (revolute, slider, cylindrical, ball, planar, rigid) and links between joints (gears, rack and pinion, lead screws). Use it for anything with moving parts or several custom parts: gearboxes, robot arms, grippers, legged robots, mechanisms, brackets and mounts. It works alongside the board and alongside a `cad` program. Every number may be an expression over parameters, so the user can change one value and the whole design follows. Read `reference` before your first edit.
+pub const DESCRIPTION: &str = r###"Design parts and assemblies parametrically, in the Mantis design format: the product's custom parts as feature trees (constrained sketches, extrude, revolve, sweep, loft, hole, fillet, chamfer, shell, pattern, mirror, primitive, spur/helical/internal gears, racks, bevel gears, worms and worm wheels, timing pulleys and belts, sheet metal), placed in an assembly with joints (revolute, slider, cylindrical, ball, planar, rigid; passive joints close linkages such as four-bars) and links between joints (gears, rack and pinion, belts, bevel and worm drives, lead screws). Use it for anything with moving parts or several custom parts: gearboxes, robot arms, grippers, legged robots, mechanisms, brackets and mounts. It works alongside the board and alongside a `cad` program. Every number may be an expression over parameters, so the user can change one value and the whole design follows. Read `reference` before your first edit.
 
 Actions
 - reference: the format, every feature and joint, worked examples. Read it first.
@@ -24,7 +24,7 @@ Actions
 - put_part {part: {id, name, material, color, process, features, why}}: add or replace a whole part.
 - add_feature {part, feature, before?}, update_feature {part, id, feature (whole) or changes (fields to change)}, remove_feature {part, id}, remove_part {id}.
 - put_occurrence {occurrence}, put_joint {joint}, put_link {link}, remove_occurrence|remove_joint|remove_link {id}: edit the top-level assembly.
-- mesh_gears {a, b, place}: put two gear occurrences in mesh. Each must already turn on a revolute joint (its axle), or a rack slide on a slider joint. Sets the exact centre distance (moves b's axle when place is true, the default), the ratio and the tooth phase, as a link from a's joint to b's.
+- mesh_gears {a, b, place}: put two drive occurrences in mesh: gear and gear or rack, pulley and pulley (belt), bevel and bevel, worm and wheel. Each must already turn on a revolute joint (its axle), or a rack slide on a slider joint. Sets the spacing (moves b's axle when place is true, the default), the ratio and direction, and for spur gears the tooth phase, as a link from a's joint to b's.
 - drive {values: {joint: value or [values]}}: set joint positions, keep them, and report where everything is.
 - check: build every part and solve the assembly; errors, warnings, and clashes: placed parts that run into each other where the joints now put them (drive the joints through their range and check again).
 - view {views, look_at, case, explode}: pictures of the product, as `cad` view.
@@ -376,6 +376,10 @@ pub fn run(s: &mut Session, input: &Value) -> Result<Value> {
 enum Teeth {
     Gear(gear::GearSpec),
     Rack(gear::RackSpec),
+    Pulley(mantis_design::drive::PulleySpec),
+    Bevel(mantis_design::drive::BevelSpec),
+    Worm(mantis_design::drive::WormSpec),
+    WormWheel(mantis_design::drive::WormSpec, u32),
 }
 
 /// A gear or rack in its part: the teeth, the centre, the axis, the direction its
@@ -393,6 +397,14 @@ fn teeth_of(d: &Design, env: &mantis_design::expr::Env, occ: &Occurrence) -> Res
         let (teeth, plane, at, angle, thickness) = match f {
             Feature::Gear { gear: g, plane, at, angle, thickness, .. } => (Teeth::Gear(serde_json::from_value(g.clone()).map_err(|e| anyhow!("gear: {e}"))?), plane, at, angle, thickness),
             Feature::Rack { rack, plane, at, angle, thickness, .. } => (Teeth::Rack(serde_json::from_value(rack.clone()).map_err(|e| anyhow!("rack: {e}"))?), plane, at, angle, thickness),
+            Feature::Pulley { pulley, plane, at, angle, .. } => {
+                let p: mantis_design::drive::PulleySpec = serde_json::from_value(pulley.clone()).map_err(|e| anyhow!("pulley: {e}"))?;
+                let w = p.belt_width + 1.0;
+                (Teeth::Pulley(p), plane, at, angle, &w.clone())
+            }
+            Feature::BevelGear { bevel, plane, at, angle, .. } => (Teeth::Bevel(serde_json::from_value(bevel.clone()).map_err(|e| anyhow!("bevel gear: {e}"))?), plane, at, angle, &0.0),
+            Feature::Worm { worm, plane, at, angle, .. } => (Teeth::Worm(serde_json::from_value(worm.clone()).map_err(|e| anyhow!("worm: {e}"))?), plane, at, angle, &0.0),
+            Feature::WormWheel { worm, teeth, plane, at, angle, thickness, .. } => (Teeth::WormWheel(serde_json::from_value(worm.clone()).map_err(|e| anyhow!("worm: {e}"))?, *teeth), plane, at, angle, thickness),
             _ => continue,
         };
         let fr = plane.frame().map_err(|e| anyhow!(e))?;
@@ -430,6 +442,9 @@ fn mesh_gears(s: &mut Session, input: &Value) -> Result<Value> {
     let (oa, ob) = (occ(&a_id)?, occ(&b_id)?);
     let ga_teeth = teeth_of(&d, &env, &oa)?;
     let gb_teeth = teeth_of(&d, &env, &ob)?;
+    if !matches!(ga_teeth.0, Teeth::Gear(_)) || !matches!(gb_teeth.0, Teeth::Gear(_) | Teeth::Rack(_)) {
+        return mesh_other(s, &a_id, &b_id, place, ga_teeth, gb_teeth, &asm, &solved);
+    }
     let Teeth::Gear(ga) = &ga_teeth.0 else { bail!("`{a_id}` must be the gear that drives; a rack goes second") };
     let pose = |sv: &kin::Solved, id: &str| -> Mat { sv.poses.get(id).copied().unwrap_or(kin::IDENTITY) };
     let (pa, pb) = (pose(&solved, &a_id), pose(&solved, &b_id));
@@ -467,6 +482,7 @@ fn mesh_gears(s: &mut Session, input: &Value) -> Result<Value> {
             // Moving the rack by -dir × (needed - h) brings the pitch line to the right height.
             (m.center_distance, h, up.map(|x| -x), m)
         }
+        _ => unreachable!("only gears and racks are meshed here"),
     };
     let mut moved = 0.0;
     if place && (distance - needed).abs() > 1e-6 {
@@ -481,10 +497,12 @@ fn mesh_gears(s: &mut Session, input: &Value) -> Result<Value> {
     let size = match &gb_teeth.0 {
         Teeth::Gear(_) => m.ratio.abs(),
         Teeth::Rack(_) => std::f64::consts::PI * gear::pitch_diameter(ga) / 360.0,
+        _ => unreachable!("only gears and racks are meshed here"),
     };
     let pitch_b = match &gb_teeth.0 {
         Teeth::Gear(gb) => 360.0 / gb.teeth as f64,
         Teeth::Rack(rk) => std::f64::consts::PI * rk.module / rk.helix_angle.to_radians().cos(),
+        _ => unreachable!("only gears and racks are meshed here"),
     };
     let pitch_a = 360.0 / ga.teeth as f64;
     // The tooth outlines in each part, as points, and which side of each outline is material.
@@ -492,6 +510,7 @@ fn mesh_gears(s: &mut Session, input: &Value) -> Result<Value> {
         let (loops, internal) = match &t.0 {
             Teeth::Gear(g) => (gear::gear_outline(g).map_err(|e| anyhow!(e))?, g.internal),
             Teeth::Rack(r) => (gear::rack_outline(r).map_err(|e| anyhow!(e))?, false),
+            _ => bail!("only gears and racks have tooth outlines here"),
         };
         // A ring gear's teeth are its hole; anything else's are its outline.
         let toothed = if internal { loops.get(1).cloned().unwrap_or_default() } else { loops[0].clone() };
@@ -592,6 +611,128 @@ fn mesh_gears(s: &mut Session, input: &Value) -> Result<Value> {
     Ok(v)
 }
 
+/// The direction in the assembly about which a joint's positive value turns `occ`
+/// anticlockwise.
+fn turn_axis(j: &kin::Joint, occ: &str, solved: &kin::Solved) -> [f64; 3] {
+    let pa = solved.poses.get(&j.a.occurrence).copied().unwrap_or(kin::IDENTITY);
+    let axis = unit(kin::apply_dir(&pa, j.a.axis)).unwrap_or([0.0, 0.0, 1.0]);
+    if j.b.occurrence == occ { axis } else { axis.map(|x| -x) }
+}
+
+fn sign(v: f64) -> f64 {
+    if v < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// Belts, bevel pairs and worm drives: check (and, with `place`, set) how the two sit, and
+/// link their joints at the right ratio and direction.
+#[allow(clippy::too_many_arguments)]
+fn mesh_other(s: &mut Session, a_id: &str, b_id: &str, place: bool, ta: Toothed, tb: Toothed, asm: &kin::Assembly, solved: &kin::Solved) -> Result<Value> {
+    let pose = |id: &str| -> Mat { solved.poses.get(id).copied().unwrap_or(kin::IDENTITY) };
+    let (pa, pb) = (pose(a_id), pose(b_id));
+    let (ca, cb) = (kin::apply(&pa, ta.1), kin::apply(&pb, tb.1));
+    let (na, nb) = (unit(kin::apply_dir(&pa, ta.2)).unwrap(), unit(kin::apply_dir(&pb, tb.2)).unwrap());
+    let ja = turning_joint(asm, a_id, JointKind::Revolute)?.clone();
+    let jb = turning_joint(asm, b_id, JointKind::Revolute)?.clone();
+    let (sa, sb) = (turn_axis(&ja, a_id, solved), turn_axis(&jb, b_id, solved));
+    let mut notes: Vec<String> = Vec::new();
+    let mut facts = serde_json::Map::new();
+    let (ratio, kind, moved) = match (&ta.0, &tb.0) {
+        (Teeth::Pulley(x), Teeth::Pulley(y)) => {
+            if dot(na, nb).abs() < 0.9995 {
+                bail!("a belt needs the two pulleys' axes parallel");
+            }
+            let gap = sub3(cb, ca);
+            let flat = sub3(gap, na.map(|v| v * dot(gap, na)));
+            let c = dot(flat, flat).sqrt();
+            let belt = mantis_design::drive::belt_for_distance(x, y, c).map_err(|e| anyhow!(e))?;
+            facts.insert("belt_length_mm".into(), json!(r3(belt.length)));
+            facts.insert("belt_teeth".into(), json!(belt.teeth));
+            facts.insert("center_distance_mm".into(), json!(r3(c)));
+            facts.insert("wrap_on_small_deg".into(), json!(r3(belt.wrap_small)));
+            notes.extend(belt.warnings);
+            if dot(gap, na).abs() > 0.5 {
+                notes.push(format!("the pulleys are {:.2} mm apart along their axes; line them up so the belt runs true", dot(gap, na)));
+            }
+            // Both pulleys turn the same way round a belt.
+            ((mantis_design::drive::pitch_diameter(x) / mantis_design::drive::pitch_diameter(y)) * sign(dot(sa, sb)), LinkKind::Ratio, 0.0)
+        }
+        (Teeth::Bevel(x), Teeth::Bevel(y)) => {
+            let m = mantis_design::drive::bevel_mesh(x, y).map_err(|e| anyhow!(e))?;
+            let (gx, gy) = (mantis_design::drive::bevel(x).map_err(|e| anyhow!(e))?, mantis_design::drive::bevel(y).map_err(|e| anyhow!(e))?);
+            let angle = dot(na, nb).clamp(-1.0, 1.0).acos().to_degrees();
+            if (angle - m.shaft_angle).abs() > 0.1 {
+                bail!("the bevel gears' axes are {angle:.2}° apart and this pair is cut for {:.2}°: turn `{b_id}` so its axis meets `{a_id}`'s at that angle", m.shaft_angle);
+            }
+            // Both cones must share their apex.
+            let (apex_a, apex_b) = ([0, 1, 2].map(|k| ca[k] + na[k] * gx.apex_height), [0, 1, 2].map(|k| cb[k] + nb[k] * gy.apex_height));
+            let off = sub3(apex_a, apex_b);
+            let miss = dot(off, off).sqrt();
+            let mut moved = 0.0;
+            if miss > 0.01 {
+                if place {
+                    move_axle(s, &jb, b_id, solved, off)?;
+                    moved = miss;
+                } else {
+                    notes.push(format!("the cones' apexes are {miss:.2} mm apart; move `{b_id}` by {:?} mm", off.map(r3)));
+                }
+            }
+            notes.push("the tooth phase is not set: if the teeth clash where they meet, turn one gear by half a tooth".into());
+            facts.insert("shaft_angle".into(), json!(m.shaft_angle));
+            // Each turns the other way about its own axis toward the apex.
+            (-m.ratio * sign(dot(sa, na)) * sign(dot(sb, nb)), LinkKind::Gear, moved)
+        }
+        (Teeth::Worm(w), Teeth::WormWheel(w2, teeth)) => {
+            let m = mantis_design::drive::worm_mesh(w, *teeth).map_err(|e| anyhow!(e))?;
+            if w2.module != w.module || w2.starts != w.starts || w2.right_hand != w.right_hand {
+                notes.push("the wheel was cut for a different worm (module, starts or hand); give both the same worm spec".into());
+            }
+            if dot(na, nb).abs() > 0.01 {
+                bail!("a worm's axis must be square to its wheel's");
+            }
+            // The wheel's centre square off the worm's axis, and how far it should be.
+            let rel = sub3(cb, ca);
+            let perp = sub3(rel, na.map(|v| v * dot(rel, na)));
+            let d = dot(perp, perp).sqrt();
+            let mut moved = 0.0;
+            if (d - m.center_distance).abs() > 0.01 {
+                let by = unit(perp).unwrap_or(feature::square_to(na)).map(|v| v * (m.center_distance - d));
+                if place {
+                    move_axle(s, &jb, b_id, solved, by)?;
+                    moved = m.center_distance - d;
+                } else {
+                    notes.push(format!("the wheel is {d:.2} mm from the worm's axis and needs {:.2} mm", m.center_distance));
+                }
+            }
+            // The thread at the contact pushes the wheel's teeth along the worm's axis: back
+            // for a right-hand worm turning anticlockwise.
+            let toward = unit(perp.map(|v| -v)).unwrap_or(feature::square_to(na));
+            let push = na.map(|v| if w.right_hand { -v } else { v });
+            let spin = feature::cross(toward, push);
+            facts.insert("self_locking".into(), json!(m.self_locking));
+            facts.insert("efficiency".into(), json!(r3(m.efficiency_estimate)));
+            facts.insert("lead_angle".into(), json!(r3(m.lead_angle)));
+            notes.extend(m.warnings);
+            (m.ratio * sign(dot(sa, na)) * sign(dot(sb, spin)), LinkKind::Gear, moved)
+        }
+        (Teeth::WormWheel(..), Teeth::Worm(..)) => bail!("put the worm first: a worm drives its wheel"),
+        _ => bail!("`{a_id}` and `{b_id}` do not mesh with each other: pair gears with gears or racks, pulleys with pulleys, bevel gears with bevel gears, and a worm with its wheel"),
+    };
+    let link = LinkDoc { id: format!("{a_id}-{b_id}"), kind, leader: ja.id.clone(), follower: jb.id.clone(), ratio: json!(r6(ratio)), offset: json!(0) };
+    edit(s, "mesh_gears", json!({"a": a_id, "b": b_id}), |d| {
+        let a = root_mut(d);
+        a.links.retain(|l| l.follower != jb.id);
+        upsert(&mut a.links, link.clone(), |x| &x.id);
+        Ok(())
+    })?;
+    let mut v = done(s, &format!("{a_id} drives {b_id}"), Vec::new());
+    facts.insert("ratio".into(), json!(r6(ratio)));
+    facts.insert("moved_b_mm".into(), json!(r3(moved)));
+    facts.insert("link".into(), json!(link.id));
+    facts.insert("notes".into(), json!(notes));
+    v["mesh"] = Value::Object(facts);
+    Ok(v)
+}
+
 /// How far a point lies from the nearest edge of a polygon.
 fn depth(p: [f64; 2], poly: &[[f64; 2]]) -> f64 {
     let mut best = f64::MAX;
@@ -652,19 +793,44 @@ fn board_mass(s: &Session) -> mantis_design::robot::MassProps {
     mantis_design::robot::MassProps { volume_mm3: w * h * t, mass_kg: mass, com_mm: [w / 2.0, h / 2.0, -t / 2.0], inertia: [k * (h * h + t * t), k * (w * w + t * t), k * (w * w + h * h), 0.0, 0.0, 0.0] }
 }
 
-fn bundle(s: &Session) -> Bundle {
-    let mut pcb = serde_json::to_value(&s.board).unwrap_or(Value::Null);
+/// A board and everything on it, ready to be written as the design's files.
+pub fn bundle_of(board: &mantis_core::Board) -> Bundle {
+    let mut pcb = serde_json::to_value(board).unwrap_or(Value::Null);
     if let Some(o) = pcb.as_object_mut() {
         o.remove("design");
         o.remove("cad");
         o.remove("log");
     }
     Bundle {
-        name: s.board.name.clone(),
-        design: s.board.design.clone().unwrap_or_default(),
+        name: board.name.clone(),
+        design: board.design.clone().unwrap_or_default(),
         pcb: Some(pcb),
-        program: s.board.cad.as_ref().map(|c| json!({"code": c.code, "params": c.params, "why": c.why})),
+        program: board.cad.as_ref().map(|c| json!({"code": c.code, "params": c.params, "why": c.why})),
     }
+}
+
+fn bundle(s: &Session) -> Bundle {
+    bundle_of(&s.board)
+}
+
+/// Put a version's files back onto a board: the board itself, the design and any CAD
+/// program. The board's edit log is kept, since it is history and not design.
+pub fn restore(board: &mut mantis_core::Board, b: &Bundle) -> Result<()> {
+    if let Some(pcb) = &b.pcb {
+        let mut pcb = pcb.clone();
+        if let Some(o) = pcb.as_object_mut() {
+            o.entry("log").or_insert(json!([]));
+        }
+        let mut restored: mantis_core::Board = serde_json::from_value(pcb).context("that version's board cannot be read")?;
+        restored.log = std::mem::take(&mut board.log);
+        *board = restored;
+    }
+    board.design = Some(b.design.clone());
+    board.cad = match &b.program {
+        Some(p) => Some(serde_json::from_value(p.clone()).context("that version's CAD program cannot be read")?),
+        None => None,
+    };
+    Ok(())
 }
 
 fn export(s: &mut Session, input: &Value) -> Result<Value> {
@@ -752,21 +918,7 @@ fn versions(s: &mut Session, action: &str, input: &Value) -> Result<Value> {
             let n = input.get("version").and_then(Value::as_u64).context("`version` is needed")?;
             let b = files::from_files(&store.revision_files(project, n)?).map_err(|e| anyhow!(e))?;
             s.edit(|board, _| {
-                if let Some(pcb) = &b.pcb {
-                    // The edit log is history, not design, so versions leave it out.
-                    let mut pcb = pcb.clone();
-                    if let Some(o) = pcb.as_object_mut() {
-                        o.entry("log").or_insert(json!([]));
-                    }
-                    let mut restored: mantis_core::Board = serde_json::from_value(pcb).context("that version's board cannot be read")?;
-                    restored.log = std::mem::take(&mut board.log);
-                    *board = restored;
-                }
-                board.design = Some(b.design.clone());
-                board.cad = match &b.program {
-                    Some(p) => Some(serde_json::from_value(p.clone()).context("that version's CAD program cannot be read")?),
-                    None => None,
-                };
+                restore(board, &b)?;
                 board.record("claude", "checkout", json!({"version": n}));
                 Ok(())
             })?;
@@ -843,6 +995,36 @@ mod tests {
             let (p, w) = (asm.pieces.iter().find(|p| p.name == "pinion").unwrap(), asm.pieces.iter().find(|p| p.name == "wheel").unwrap());
             assert!(overlap(p, w) < 1e-3, "teeth clash at {deg}°");
         }
+    }
+
+    #[test]
+    fn belts_bevel_pairs_and_worms_are_linked_at_the_right_ratio() {
+        let mut s = session();
+        let part = |id: &str, f: Value| json!({"action": "put_part", "part": {"id": id, "name": id, "features": [f]}});
+        call(&mut s, part("frame", json!({"type": "primitive", "id": "b", "shape": "box", "min": [-80, -80, -20], "max": [80, 80, -10]})));
+        call(&mut s, part("p20", json!({"type": "pulley", "id": "p", "pulley": {"profile": "GT2", "teeth": 20, "belt_width": 6, "bore": 5}})));
+        call(&mut s, part("p40", json!({"type": "pulley", "id": "p", "pulley": {"profile": "GT2", "teeth": 40, "belt_width": 6, "bore": 5}})));
+        call(&mut s, part("worm", json!({"type": "worm", "id": "w", "plane": "yz", "worm": {"module": 1.5, "length": 30}})));
+        call(&mut s, part("wheel", json!({"type": "worm_wheel", "id": "ww", "worm": {"module": 1.5}, "teeth": 30, "thickness": 8})));
+        call(&mut s, json!({"action": "put_occurrence", "occurrence": {"id": "frame", "component": "part:frame", "grounded": true}}));
+        for (id, of) in [("small", "p20"), ("big", "p40"), ("worm", "worm"), ("wheel", "wheel")] {
+            call(&mut s, json!({"action": "put_occurrence", "occurrence": {"id": id, "component": format!("part:{of}")}}));
+        }
+        call(&mut s, json!({"action": "put_joint", "joint": {"id": "motor", "kind": "revolute", "a": {"occurrence": "frame", "origin": [-40, 0, 0]}, "b": {"occurrence": "small"}}}));
+        call(&mut s, json!({"action": "put_joint", "joint": {"id": "out", "kind": "revolute", "a": {"occurrence": "frame", "origin": [40, 0, 0]}, "b": {"occurrence": "big"}}}));
+        let v = call(&mut s, json!({"action": "mesh_gears", "a": "small", "b": "big"}));
+        assert!((v["mesh"]["ratio"].as_f64().unwrap() - 0.5).abs() < 1e-9, "{v}");
+        assert!(v["mesh"]["belt_length_mm"].as_f64().unwrap() > 160.0 + 60.0, "{v}");
+        // A worm along x at y = 0, and its wheel about z, somewhere near.
+        call(&mut s, json!({"action": "put_joint", "joint": {"id": "spin", "kind": "revolute", "a": {"occurrence": "frame", "origin": [-15, 50, 20], "axis": [1, 0, 0]}, "b": {"occurrence": "worm"}}}));
+        call(&mut s, json!({"action": "put_joint", "joint": {"id": "turn", "kind": "revolute", "a": {"occurrence": "frame", "origin": [0, 20, 20]}, "b": {"occurrence": "wheel"}}}));
+        let v = call(&mut s, json!({"action": "mesh_gears", "a": "worm", "b": "wheel"}));
+        assert!((v["mesh"]["ratio"].as_f64().unwrap().abs() - 1.0 / 30.0).abs() < 1e-6, "{v}");
+        assert_eq!(v["mesh"]["self_locking"], true);
+        // The wheel was moved to the worm's centre distance: (q + z) m / 2 = (10 + 30) × 1.5 / 2.
+        let wheel = v["occurrences"].as_array().unwrap().iter().find(|o| o["occurrence"] == "wheel").unwrap();
+        assert!((50.0 - wheel["at"][1].as_f64().unwrap() - 30.0).abs() < 1e-6, "{wheel}");
+        assert!(run(&mut s, &json!({"action": "mesh_gears", "a": "wheel", "b": "worm"})).unwrap_err().to_string().contains("worm first"));
     }
 
     /// How deep the two pieces' outlines run into each other in the xy plane, by sampling.

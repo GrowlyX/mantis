@@ -235,7 +235,14 @@ impl Kernel {
                 }
                 let fail = |e: cadrum::Error| format!("sweep failed: {e}. Keep the profile smaller than the tightest bend of the path");
                 let smooth = a.get("smooth").and_then(Value::as_bool).unwrap_or(false) && path.len() > 2;
-                let spine: Vec<Edge> = if smooth { vec![Edge::bspline(&path, BSplineEnd::NotAKnot).map_err(fail)?] } else { path.windows(2).map(|w| Edge::line(w[0], w[1])).collect::<Result<_, _>>().map_err(fail)? };
+                // The real lines and arcs of a sketch, when given, so the spine has no kinks.
+                let spine: Vec<Edge> = if let Some(segments) = a.get("segments").filter(|s| s.is_array()) {
+                    loop_edges(segments)?
+                } else if smooth {
+                    vec![Edge::bspline(&path, BSplineEnd::NotAKnot).map_err(fail)?]
+                } else {
+                    path.windows(2).map(|w| Edge::line(w[0], w[1])).collect::<Result<_, _>>().map_err(fail)?
+                };
                 let orient = if path.len() == 2 { ProfileOrient::Fixed } else { ProfileOrient::Up(up) };
                 self.keep(vec![Solid::sweep(&profile, &spine, orient).map_err(fail)?], "sweep")
             }

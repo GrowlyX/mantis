@@ -242,6 +242,10 @@ pub struct Viewport {
     pub case: CaseView,
     pub exploded: bool,
     pub camera: Option<Camera>,
+    /// Everything there is to see, when parts reach beyond the board: `[x0, y0, z0, x1, y1, z1]`.
+    pub extent: Option<[f32; 6]>,
+    /// The camera the view chose for itself, so it can choose again until it is moved by hand.
+    auto: Option<Camera>,
     pub selected: Pick,
     pub hovered: Pick,
     /// The object being dragged. It is drawn in the overlay so the scene stays put.
@@ -294,6 +298,8 @@ impl Viewport {
             case: CaseView::Closed,
             exploded: false,
             camera: None,
+            extent: None,
+            auto: None,
             selected: Pick::None,
             hovered: Pick::None,
             dragging: Pick::None,
@@ -396,7 +402,20 @@ impl Viewport {
     }
 
     /// Reframe the board on the next draw.
+    /// Say how far the things on show reach. A view that has not been moved by hand frames them anew.
+    pub fn set_extent(&mut self, extent: Option<[f32; 6]>) {
+        if extent == self.extent {
+            return;
+        }
+        self.extent = extent;
+        if self.camera.is_none() || self.camera == self.auto {
+            self.camera = None;
+            self.auto = None;
+        }
+    }
+
     pub fn refit(&mut self) {
+        self.auto = None;
         self.camera = None;
     }
 
@@ -459,7 +478,14 @@ impl Viewport {
             self.stop_play();
         }
         let (bw, bh) = (to_mm(design.board.outline.w) as f32, to_mm(design.board.outline.h) as f32);
-        let camera = *self.camera.get_or_insert_with(|| Camera::fit(bw, bh, w as f32 / h as f32, self.mode == ViewMode::Layout));
+        let (extent, top_down) = (self.extent, self.mode == ViewMode::Layout);
+        let camera = *self.camera.get_or_insert_with(|| match extent {
+            Some(e) if !top_down => Camera::fit_box([e[0].min(0.0), e[1].min(0.0), e[2]], [e[3].max(bw), e[4].max(bh), e[5]], w as f32 / h as f32),
+            _ => Camera::fit(bw, bh, w as f32 / h as f32, top_down),
+        });
+        if self.auto.is_none() {
+            self.auto = Some(camera);
+        }
         let key = Key { version: design.version, wires: design.wire_version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage, case: self.case, exploded: self.exploded, dragging: self.dragging, tick: self.tick };
         if self.asked == Some(key) {
             return;

@@ -24,6 +24,7 @@ core-graphics = "0.24"
 raw-window-handle = "0.6"
 mantis-core.workspace = true
 mantis-cad.workspace = true
+mantis-design.workspace = true
 mantis-sim.workspace = true
 mantis-fab.workspace = true
 mantis-render.workspace = true

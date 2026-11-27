@@ -30,7 +30,9 @@ type Res<T> = Result<T, String>;
 struct Build<'k> {
     k: &'k mut Kernel,
     body: Option<u64>,
-    sketches: BTreeMap<String, (Frame, Vec<Region>)>,
+    sketches: BTreeMap<String, (Frame, Vec<Entity>)>,
+    /// How each constrained sketch solved.
+    states: BTreeMap<String, feature::SketchState>,
     /// What each feature added or removed, so later features can repeat it.
     tools: BTreeMap<String, Vec<(u64, Op)>>,
 }
@@ -91,12 +93,15 @@ impl Build<'_> {
     fn feature(&mut self, ft: &Feature) -> Res<()> {
         let mut made: Vec<(u64, Op)> = Vec::new();
         match ft {
-            Feature::Sketch { id, plane, entities, .. } => {
-                let regions = feature::profiles(entities)?;
-                self.sketches.insert(id.clone(), (plane.frame()?, regions));
+            Feature::Sketch { id, plane, .. } => {
+                let (entities, state) = feature::sketch_entities(ft)?;
+                if let Some(state) = state {
+                    self.states.insert(id.clone(), state);
+                }
+                self.sketches.insert(id.clone(), (plane.frame()?, entities));
             }
             Feature::Extrude { sketch, distance, extent, start, regions, operation, .. } => {
-                let (f, all) = self.sketches.get(sketch).cloned().ok_or_else(|| format!("there is no sketch `{sketch}` before this"))?;
+                let (f, all) = self.regions(sketch)?;
                 let chosen = pick(&all, regions)?;
                 let (s, len) = match extent {
                     Extent::Distance if distance.abs() < 1e-9 => return Err("an extrude needs a distance that is not zero".into()),
@@ -111,7 +116,7 @@ impl Build<'_> {
                 made.push((tool, *operation));
             }
             Feature::Revolve { sketch, axis, angle, regions, operation, .. } => {
-                let (f, all) = self.sketches.get(sketch).cloned().ok_or_else(|| format!("there is no sketch `{sketch}` before this"))?;
+                let (f, all) = self.regions(sketch)?;
                 let chosen = pick(&all, regions)?;
                 let (p0, p1) = (f.at(axis[0]), f.at(axis[1]));
                 let dir = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
@@ -222,6 +227,148 @@ impl Build<'_> {
                 unit(*normal).ok_or("a mirror needs a normal that is not zero")?;
                 made = self.repeat(names, &[json!({"kind": "mirror", "origin": origin, "normal": normal})])?;
             }
+            Feature::Sweep { sketch, path, smooth, regions, operation, .. } => {
+                let (_, all) = self.regions(sketch)?;
+                let chosen = pick(&all, regions)?;
+                let mut segments = Value::Null;
+                let (pts, smooth) = match path {
+                    feature::SweepPath::Points { points } => (points.clone(), *smooth),
+                    feature::SweepPath::Helix { helix } => {
+                        if helix.radius <= 0.0 || helix.pitch <= 0.0 || helix.turns <= 0.0 {
+                            return Err("a helix needs a radius, pitch and number of turns above zero".into());
+                        }
+                        (helix.points(36), true)
+                    }
+                    feature::SweepPath::Sketch { sketch: p } => {
+                        let (f, entities) = self.sketches.get(p).cloned().ok_or_else(|| format!("there is no sketch `{p}` before this"))?;
+                        let chains = feature::chains(&entities)?;
+                        if chains.len() != 1 {
+                            return Err(format!("sketch `{p}` has {} separate paths; a sweep follows one", chains.len()));
+                        }
+                        segments = Value::Array(chains[0].iter().map(|s| s.on(&f)).collect());
+                        (feature::path_points(&chains[0], &f), *smooth)
+                    }
+                };
+                if pts.len() < 2 {
+                    return Err("a sweep's path needs at least two points".into());
+                }
+                // The profile is drawn about its sketch's origin, in the sketch's own coordinates.
+                let flat = Frame { o: [0.0; 3], u: [1.0, 0.0, 0.0], v: [0.0, 1.0, 0.0], n: [0.0, 0.0, 1.0] };
+                let mut made = Vec::new();
+                // The kernel sweeps one closed outline at a time: sweep the region's outline,
+                // then each hole, and cut the holes away (a tube from a ring).
+                let sweep_loop = |b: &mut Self, l: &feature::Loop| -> Res<u64> { id(b.call("sweep", json!({"loops": [l.iter().map(|s| s.on(&flat)).collect::<Vec<_>>()], "path": pts, "smooth": smooth, "segments": segments}))?) };
+                for r in &chosen {
+                    let mut solid = sweep_loop(self, &r.outer)?;
+                    for h in &r.holes {
+                        let hole = sweep_loop(self, h)?;
+                        solid = id(self.call("boolean", json!({"op": "cut", "a": solid, "b": [hole]}))?)?;
+                    }
+                    made.push(solid);
+                }
+                let tool = self.union(made)?;
+                return self.finish(ft, vec![(tool, *operation)]);
+            }
+            Feature::Loft { sections, ruled, operation, .. } => {
+                let mut loops = Vec::new();
+                for name in sections {
+                    let (f, all) = self.regions(name)?;
+                    let [r] = all.as_slice() else { return Err(format!("loft section `{name}` must be one closed outline, and has {} regions", all.len())) };
+                    if !r.holes.is_empty() {
+                        return Err(format!("loft section `{name}` has a hole; loft the outline, then cut the hole"));
+                    }
+                    loops.push(Value::Array(r.outer.iter().map(|s| s.on(&f)).collect()));
+                }
+                let tool = id(self.call("loft", json!({"sections": loops, "ruled": ruled}))?)?;
+                return self.finish(ft, vec![(tool, *operation)]);
+            }
+            Feature::BevelGear { bevel, plane, at, angle, operation, .. } => {
+                let spec: mantis_design::drive::BevelSpec = serde_json::from_value(bevel.clone()).map_err(|e| format!("bevel gear: {e}"))?;
+                let g = mantis_design::drive::bevel(&spec)?;
+                let f = turned_frame(plane, *at, *angle)?;
+                let sections: Vec<Value> = g.sections.iter().map(|ring| Value::Array(polyline(&ring.iter().map(|p| f.up([p[0], p[1]], p[2])).collect::<Vec<_>>()))).collect();
+                let mut tool = id(self.call("loft", json!({"sections": sections, "ruled": true}))?)?;
+                if g.bore > 0.0 {
+                    let hole = self.extrude_regions(&f, &[Region { outer: vec![Seg::Circle { c: [0.0, 0.0], r: g.bore / 2.0 }], holes: vec![] }], -1.0, g.apex_height + 2.0)?;
+                    tool = id(self.call("boolean", json!({"op": "cut", "a": tool, "b": [hole]}))?)?;
+                }
+                return self.finish(ft, vec![(tool, *operation)]);
+            }
+            Feature::Worm { worm, plane, at, angle, operation, .. } => {
+                let spec: mantis_design::drive::WormSpec = serde_json::from_value(worm.clone()).map_err(|e| format!("worm: {e}"))?;
+                let g = mantis_design::drive::worm(&spec)?;
+                let rings = mantis_design::drive::worm_rings(&spec)?;
+                let f = turned_frame(plane, *at, *angle)?;
+                // A ruled loft through the worm's cross-sections, threads and core together.
+                let sections: Vec<Value> = rings.iter().map(|ring| Value::Array(polyline(&ring.iter().map(|p| f.up([p[0], p[1]], p[2])).collect::<Vec<_>>()))).collect();
+                let mut tool = id(self.call("loft", json!({"sections": sections, "ruled": true}))?)?;
+                if g.bore > 0.0 {
+                    let hole = self.extrude_regions(&f, &[Region { outer: vec![Seg::Circle { c: [0.0, 0.0], r: g.bore / 2.0 }], holes: vec![] }], -1.0, g.length + 2.0)?;
+                    tool = id(self.call("boolean", json!({"op": "cut", "a": tool, "b": [hole]}))?)?;
+                }
+                return self.finish(ft, vec![(tool, *operation)]);
+            }
+            Feature::WormWheel { worm, teeth, thickness, bore, plane, at, angle, operation, .. } => {
+                let spec: mantis_design::drive::WormSpec = serde_json::from_value(worm.clone()).map_err(|e| format!("worm: {e}"))?;
+                let mut gear = mantis_design::drive::worm_wheel(&spec, *teeth, *thickness)?;
+                gear.bore = *bore;
+                let outline = mantis_design::gear::gear_outline(&gear)?;
+                let twist = (thickness * gear.helix_angle.to_radians().tan() / (mantis_design::gear::pitch_diameter(&gear) / 2.0)).to_degrees();
+                // Centred on the plane, as the worm's mesh puts the wheel's middle on the worm's axis.
+                let shifted = Plane::Frame { origin: plane.frame()?.up([0.0, 0.0], -thickness / 2.0), normal: plane.frame()?.n, x: Some(plane.frame()?.u) };
+                let tool = self.toothed(&outline, &shifted, *at, *angle, *thickness, twist)?;
+                return self.finish(ft, vec![(tool, *operation)]);
+            }
+            Feature::Pulley { pulley, plane, at, angle, operation, .. } => {
+                let spec: mantis_design::drive::PulleySpec = serde_json::from_value(pulley.clone()).map_err(|e| format!("pulley: {e}"))?;
+                let outline = mantis_design::drive::pulley_outline(&spec)?;
+                let width = spec.belt_width.max(1.0) + 1.0;
+                let f = plane.frame()?;
+                let mut parts = Vec::new();
+                let flange = if spec.flanges { 1.0 } else { 0.0 };
+                let raised = Plane::Frame { origin: f.up([0.0, 0.0], flange), normal: f.n, x: Some(f.u) };
+                parts.push(self.toothed(&outline, &raised, *at, *angle, width, 0.0)?);
+                if spec.flanges {
+                    let d = mantis_design::drive::flange_diameter(&spec);
+                    let mut disc = vec![Seg::Circle { c: *at, r: d / 2.0 }];
+                    let hole = if spec.bore > 0.0 { vec![vec![Seg::Circle { c: *at, r: spec.bore / 2.0 }]] } else { vec![] };
+                    let r = Region { outer: std::mem::take(&mut disc), holes: hole };
+                    parts.push(self.extrude_regions(&f, std::slice::from_ref(&r), 0.0, flange)?);
+                    parts.push(self.extrude_regions(&f, &[r], flange + width, flange)?);
+                }
+                let tool = self.union(parts)?;
+                return self.finish(ft, vec![(tool, *operation)]);
+            }
+            Feature::Belt { a, b, center_distance, thickness, plane, at, angle, operation, .. } => {
+                let (pa, pb): (mantis_design::drive::PulleySpec, mantis_design::drive::PulleySpec) = (serde_json::from_value(a.clone()).map_err(|e| format!("belt: {e}"))?, serde_json::from_value(b.clone()).map_err(|e| format!("belt: {e}"))?);
+                let belt = mantis_design::drive::belt_for_distance(&pa, &pb, *center_distance)?;
+                let t = thickness.unwrap_or(if pa.profile.starts_with("GT2") { 1.38 } else { 1.0 });
+                // The pitch line runs inside the belt's back, 0.254 mm out from the pulleys' tooth
+                // tips (GT2). The band is drawn from just clear of the tips out to the belt's back;
+                // its teeth sit in the pulleys' grooves and are left out.
+                let (s, c) = angle.to_radians().sin_cos();
+                let place = |p: [f64; 2]| [at[0] + p[0] * c - p[1] * s, at[1] + p[0] * s + p[1] * c];
+                let n = belt.path.len();
+                let offset = |d: f64| -> Vec<[f64; 2]> {
+                    (0..n)
+                        .map(|i| {
+                            let (p, q, r) = (belt.path[(i + n - 1) % n], belt.path[i], belt.path[(i + 1) % n]);
+                            let (tx, ty) = (r[0] - p[0], r[1] - p[1]);
+                            let l = (tx * tx + ty * ty).sqrt().max(1e-12);
+                            // The path runs anticlockwise, so outward is to the right of it.
+                            place([q[0] + ty / l * d, q[1] - tx / l * d])
+                        })
+                        .collect()
+                };
+                let outer = offset(t - 0.254);
+                let inner: Vec<[f64; 2]> = offset(-0.2).into_iter().rev().collect();
+                let ring = |pts: Vec<[f64; 2]>| -> feature::Loop { (0..pts.len()).map(|i| Seg::Line { a: pts[i], b: pts[(i + 1) % pts.len()] }).collect() };
+                let f = plane.frame()?;
+                let width = pa.belt_width.max(1.0);
+                let flange = if pa.flanges { 1.0 } else { 0.0 };
+                let tool = self.extrude_regions(&f, &[Region { outer: ring(outer), holes: vec![ring(inner)] }], flange + 0.5, width)?;
+                return self.finish(ft, vec![(tool, *operation)]);
+            }
             Feature::Move { translate, rotate, .. } => {
                 let mut b = self.body.ok_or("there is no solid yet to move")?;
                 if let Some(t) = rotate {
@@ -233,11 +380,22 @@ impl Build<'_> {
                 self.body = Some(b);
             }
         }
+        self.finish(ft, made)
+    }
+
+    /// Combine what a feature made into the part, and keep it for patterns and mirrors.
+    fn finish(&mut self, ft: &Feature, made: Vec<(u64, Op)>) -> Res<()> {
         for (tool, op) in &made {
             self.apply(*tool, *op)?;
         }
         self.tools.insert(ft.id().to_string(), made);
         Ok(())
+    }
+
+    /// A sketch's closed regions, and its plane.
+    fn regions(&self, sketch: &str) -> Res<(Frame, Vec<Region>)> {
+        let (f, entities) = self.sketches.get(sketch).ok_or_else(|| format!("there is no sketch `{sketch}` before this"))?;
+        Ok((*f, feature::profiles(entities)?))
     }
 
     /// Copies of earlier features' tools, each moved one way, applied as those features
@@ -336,6 +494,24 @@ impl Build<'_> {
     }
 }
 
+/// A plane moved to `at` and turned by `angle` about its normal.
+fn turned_frame(plane: &Plane, at: [f64; 2], angle: f64) -> Res<Frame> {
+    let f = plane.frame()?;
+    let (s, c) = angle.to_radians().sin_cos();
+    let u = [0, 1, 2].map(|k| f.u[k] * c + f.v[k] * s);
+    let v = [0, 1, 2].map(|k| -f.u[k] * s + f.v[k] * c);
+    Ok(Frame { o: f.at(at), u, v, n: f.n })
+}
+
+/// A closed loop of 3D points as the kernel's line segments.
+fn polyline(pts: &[[f64; 3]]) -> Vec<Value> {
+    let mut pts = pts.to_vec();
+    if pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    (0..pts.len()).map(|i| json!({"k": "line", "a": pts[i], "b": pts[(i + 1) % pts.len()]})).collect()
+}
+
 fn pick(all: &[Region], chosen: &Option<Vec<usize>>) -> Res<Vec<Region>> {
     match chosen {
         None => Ok(all.to_vec()),
@@ -356,12 +532,15 @@ pub struct PartBuilt {
     pub error: Option<FeatureError>,
     /// Features that ran, in order.
     pub built: Vec<String>,
+    /// How each constrained sketch solved, by sketch id.
+    #[serde(default)]
+    pub sketches: BTreeMap<String, feature::SketchState>,
 }
 
 /// Build one part on the kernel, in this process.
 pub fn build_part(job: &PartJob) -> PartBuilt {
     let mut k = Kernel::default();
-    let mut b = Build { k: &mut k, body: None, sketches: BTreeMap::new(), tools: BTreeMap::new() };
+    let mut b = Build { k: &mut k, body: None, sketches: BTreeMap::new(), states: BTreeMap::new(), tools: BTreeMap::new() };
     let mut out = PartBuilt { id: job.id.clone(), ..Default::default() };
     for f in job.features.iter().filter(|f| !f.suppressed()) {
         let before = b.body;
@@ -374,6 +553,7 @@ pub fn build_part(job: &PartJob) -> PartBuilt {
             }
         }
     }
+    out.sketches = std::mem::take(&mut b.states);
     if let Some(body) = b.body {
         let shape = k.shapes[body as usize].clone();
         out.tris = kernel::triangles(&shape, false).unwrap_or_default();
@@ -1104,5 +1284,142 @@ mod clash_tests {
         assert_eq!(c.len(), 1, "{c:?}");
         assert_eq!((c[0].a.as_str(), c[0].b.as_str(), c[0].jointed), ("one", "two", false));
         assert!((c[0].volume - 4.0 * 5.0 * 10.0).abs() < 2.0, "{}", c[0].volume);
+    }
+}
+
+#[cfg(test)]
+mod sweep_loft_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn job(features: serde_json::Value) -> PartJob {
+        PartJob { id: "p".into(), features: serde_json::from_value(features).unwrap() }
+    }
+
+    #[test]
+    fn a_spring_is_a_circle_swept_along_a_helix() {
+        let b = build_part(&job(json!([
+            {"type": "sketch", "id": "wire", "entities": [{"type": "circle", "d": 1.5}]},
+            {"type": "sweep", "id": "coil", "sketch": "wire", "path": {"helix": {"radius": 8, "pitch": 4, "turns": 5}}},
+        ])));
+        assert!(b.error.is_none(), "{:?}", b.error);
+        let length = 5.0 * ((std::f64::consts::TAU * 8.0).powi(2) + 16.0).sqrt();
+        let want = std::f64::consts::PI * 0.75 * 0.75 * length;
+        assert!((b.volume - want).abs() / want < 0.02, "{} vs {want}", b.volume);
+        // Five turns of 4 mm, plus the wire, tilted where it starts and ends.
+        let height = b.bounds[5] - b.bounds[2];
+        assert!(height > 21.0 && height < 24.0, "{:?}", b.bounds);
+    }
+
+    #[test]
+    fn a_loft_runs_from_a_square_to_a_circle_and_a_pipe_follows_a_sketch() {
+        let b = build_part(&job(json!([
+            {"type": "sketch", "id": "bottom", "entities": [{"type": "rect", "w": 20, "h": 20}]},
+            {"type": "sketch", "id": "top", "plane": {"plane": "xy", "offset": 30}, "entities": [{"type": "circle", "d": 10}]},
+            {"type": "loft", "id": "l", "sections": ["bottom", "top"], "ruled": true},
+        ])));
+        assert!(b.error.is_none(), "{:?}", b.error);
+        assert!((b.bounds[5] - 30.0).abs() < 1e-6 && (b.bounds[3] - 10.0).abs() < 1e-6);
+        // Between a 20 mm square prism and a 10 mm cylinder of the same height.
+        assert!(b.volume < 400.0 * 30.0 && b.volume > std::f64::consts::PI * 25.0 * 30.0, "{}", b.volume);
+        let pipe = build_part(&job(json!([
+            {"type": "sketch", "id": "section", "entities": [{"type": "circle", "d": 6}, {"type": "circle", "d": 4}]},
+            {"type": "sketch", "id": "route", "plane": "xz", "entities": [{"type": "line", "a": [0, 0], "b": [0, 30]}, {"type": "arc", "c": [10, 30], "r": 10, "start": 90, "end": 180}, {"type": "line", "a": [10, 40], "b": [30, 40]}]},
+            {"type": "sweep", "id": "s", "sketch": "section", "path": {"sketch": "route"}},
+        ])));
+        assert!(pipe.error.is_none(), "{:?}", pipe.error);
+        let ring = std::f64::consts::PI * (9.0 - 4.0);
+        let length = 30.0 + std::f64::consts::FRAC_PI_2 * 10.0 + 20.0;
+        assert!((pipe.volume - ring * length).abs() / (ring * length) < 0.03, "{} vs {}", pipe.volume, ring * length);
+        let open = build_part(&job(json!([
+            {"type": "sketch", "id": "bad", "entities": [{"type": "line", "a": [0, 0], "b": [10, 0]}]},
+            {"type": "extrude", "id": "e", "sketch": "bad", "distance": 5},
+        ])));
+        assert!(open.error.unwrap().message.contains("open end"));
+    }
+}
+
+#[cfg(test)]
+mod constrained_sketch_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn plate(width: serde_json::Value, extra: serde_json::Value) -> PartJob {
+        let mut constraints = json!([
+            {"type": "horizontal", "line": "bottom"}, {"type": "horizontal", "line": "top"},
+            {"type": "vertical", "line": "left"}, {"type": "vertical", "line": "right"},
+            {"type": "fix", "point": "p1", "x": 0, "y": 0},
+            {"type": "length", "line": "bottom", "value": width, "id": "width"},
+            {"type": "length", "line": "left", "value": 20, "id": "height"},
+            {"type": "concentric", "a": "hole", "b": "mid"},
+            {"type": "diameter", "curve": "hole", "value": 6},
+            {"type": "midpoint", "point": "mid", "line": "diag"},
+        ]);
+        constraints.as_array_mut().unwrap().extend(extra.as_array().unwrap().iter().cloned());
+        PartJob {
+            id: "p".into(),
+            features: serde_json::from_value(json!([
+                {"type": "sketch", "id": "s",
+                 "points": [{"id": "p1", "x": 0.3, "y": -0.2}, {"id": "p2", "x": 38, "y": 1}, {"id": "p3", "x": 41, "y": 19}, {"id": "p4", "x": -1, "y": 22}, {"id": "mid", "x": 15, "y": 12}],
+                 "curves": [{"type": "line", "id": "bottom", "a": "p1", "b": "p2"}, {"type": "line", "id": "right", "a": "p2", "b": "p3"}, {"type": "line", "id": "top", "a": "p3", "b": "p4"}, {"type": "line", "id": "left", "a": "p4", "b": "p1"},
+                            {"type": "line", "id": "diag", "a": "p1", "b": "p3"}, {"type": "circle", "id": "hole", "c": "mid", "r": 2}],
+                 "construction": ["diag"],
+                 "constraints": constraints},
+                {"type": "extrude", "id": "e", "sketch": "s", "distance": 5},
+            ]))
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_sloppy_sketch_is_solved_by_its_constraints_before_it_is_extruded() {
+        let b = build_part(&plate(json!(40), json!([])));
+        assert!(b.error.is_none(), "{:?}", b.error);
+        let want = (40.0 * 20.0 - std::f64::consts::PI * 9.0) * 5.0;
+        assert!((b.volume - want).abs() < 0.05, "{} vs {want}", b.volume);
+        assert!((b.bounds[3] - 40.0).abs() < 1e-6 && (b.bounds[4] - 20.0).abs() < 1e-6, "{:?}", b.bounds);
+        let state = &b.sketches["s"];
+        assert_eq!((state.status.as_str(), state.dof), ("fully_constrained", 0), "{state:?}");
+    }
+
+    #[test]
+    fn conflicting_dimensions_stop_the_sketch_and_name_both() {
+        let b = build_part(&plate(json!(40), json!([{"type": "length", "line": "top", "value": 50, "id": "top-width"}])));
+        let e = b.error.unwrap();
+        assert_eq!(e.feature, "s");
+        assert!(e.message.contains("top-width") && e.message.contains("width"), "{}", e.message);
+    }
+}
+
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn one(feature: serde_json::Value) -> PartBuilt {
+        let started = std::time::Instant::now();
+        let b = build_part(&PartJob { id: "p".into(), features: serde_json::from_value(json!([feature])).unwrap() });
+        eprintln!("{}: {:.2} s, {:.1} cm³", b.built.first().map(String::as_str).unwrap_or("failed"), started.elapsed().as_secs_f64(), b.volume / 1000.0);
+        b
+    }
+
+    #[test]
+    fn bevel_gears_worms_wheels_pulleys_and_belts_build() {
+        let bevel = one(json!({"type": "bevel_gear", "id": "b", "bevel": {"module": 2, "teeth": 20, "mate_teeth": 40, "bore": 6}}));
+        assert!(bevel.error.is_none(), "{:?}", bevel.error);
+        // A cone frustum's worth of material, smaller than the pitch cylinder round it.
+        assert!(bevel.volume > 1000.0 && bevel.bounds[3] < 22.5, "{} {:?}", bevel.volume, bevel.bounds);
+        let worm = one(json!({"type": "worm", "id": "w", "worm": {"module": 1.5, "length": 30, "bore": 4}}));
+        assert!(worm.error.is_none(), "{:?}", worm.error);
+        assert!((worm.bounds[5] - worm.bounds[2] - 30.0).abs() < 0.5, "{:?}", worm.bounds);
+        let wheel = one(json!({"type": "worm_wheel", "id": "ww", "worm": {"module": 1.5}, "teeth": 30, "thickness": 8, "bore": 5}));
+        assert!(wheel.error.is_none(), "{:?}", wheel.error);
+        assert!((wheel.bounds[5] - wheel.bounds[2] - 8.0).abs() < 1e-3);
+        let pulley = one(json!({"type": "pulley", "id": "p", "pulley": {"profile": "GT2", "teeth": 20, "belt_width": 6, "flanges": true, "bore": 5}}));
+        assert!(pulley.error.is_none(), "{:?}", pulley.error);
+        assert!((pulley.bounds[5] - 9.0).abs() < 1e-6, "{:?}", pulley.bounds);
+        let belt = one(json!({"type": "belt", "id": "belt", "a": {"profile": "GT2", "teeth": 20, "belt_width": 6}, "b": {"profile": "GT2", "teeth": 40, "belt_width": 6}, "center_distance": 80}));
+        assert!(belt.error.is_none(), "{:?}", belt.error);
+        assert!(belt.bounds[3] > 80.0 && belt.bounds[3] < 100.0, "{:?}", belt.bounds);
     }
 }
