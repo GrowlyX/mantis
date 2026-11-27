@@ -296,6 +296,9 @@ pub struct Board {
     pub mechanicals: Vec<Mechanical>,
     #[serde(default)]
     pub mount_holes: Vec<MountHole>,
+    /// The enclosure as declared; its pieces are derived by `mech::build`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosure: Option<crate::mech::EnclosureSpec>,
     pub waivers: Vec<Waiver>,
     pub log: Vec<LogEntry>,
 }
@@ -352,6 +355,7 @@ impl Board {
             vias: vec![],
             mechanicals: vec![],
             mount_holes: vec![],
+            enclosure: None,
             waivers: vec![],
             log: vec![],
         }

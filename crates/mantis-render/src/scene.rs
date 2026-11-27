@@ -20,6 +20,32 @@ pub struct Tri {
     pub color: [u8; 3],
     pub id: u32,
     pub lit: bool,
+    /// 255 is solid; lower values are see-through and cannot be picked.
+    pub alpha: u8,
+}
+
+/// How the enclosure is drawn.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CaseView {
+    /// As built, in its materials.
+    Closed,
+    /// Faint, so the board inside can be seen and clicked.
+    Ghost,
+    Hidden,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SceneOptions {
+    pub mode: ViewMode,
+    pub case: CaseView,
+    /// Millimetres each piece moves apart; 0 is assembled.
+    pub explode: f32,
+}
+
+impl Default for SceneOptions {
+    fn default() -> Self {
+        SceneOptions { mode: ViewMode::Realistic, case: CaseView::Closed, explode: 0.0 }
+    }
 }
 
 #[derive(Default)]
@@ -69,7 +95,7 @@ const NM: f64 = 1e-6;
 
 impl Scene {
     fn tri(&mut self, a: V3, b: V3, c: V3, color: Rgb, id: u32, lit: bool) {
-        self.tris.push(Tri { p: [a, b, c], color, id, lit });
+        self.tris.push(Tri { p: [a, b, c], color, id, lit, alpha: 255 });
     }
 
     /// Flat convex polygon at height `z`. Points are nanometres.
@@ -257,6 +283,33 @@ fn body(scene: &mut Scene, board: &Board, ci: usize, c: &Component, part: &Part,
     }
 }
 
+/// One screw. `seat` is the surface its head bears on and `sign` the way the head faces (+1 up).
+#[allow(clippy::too_many_arguments)]
+fn screw(s: &mut Scene, x: f32, y: f32, thread: f32, head_r: f32, head_h: f32, len: f32, seat: f32, sign: f32, head: ScrewHead, id: u32) {
+    let z = |d: f32| seat + sign * d;
+    let steel = if head == ScrewHead::Socket { [52, 54, 58] } else { [196, 198, 203] };
+    let dark = [40, 41, 45];
+    s.frustum(x, y, thread, z(0.0), thread, z(-len), [170, 172, 178], id);
+    match head {
+        ScrewHead::Pan => {
+            s.frustum(x, y, head_r, z(0.04), head_r, z(head_h * 0.55), steel, id);
+            s.frustum(x, y, head_r, z(head_h * 0.55), head_r * 0.72, z(head_h), steel, id);
+            cross(s, x, y, head_r * 0.62, z(head_h + 0.015), dark, id);
+        }
+        ScrewHead::Socket => {
+            s.frustum(x, y, head_r, z(0.04), head_r, z(head_h), steel, id);
+            s.frustum(x, y, head_r * 0.5, z(head_h), head_r * 0.5, z(head_h + 0.02), [16, 16, 18], id);
+        }
+        ScrewHead::Countersunk => {
+            // Flush with the surface: the cone is inside the material, only its face shows.
+            s.frustum(x, y, head_r, z(0.05), thread, z(-head_h), steel, id);
+            s.frustum(x, y, head_r, z(0.04), head_r, z(0.06), steel, id);
+            cross(s, x, y, head_r * 0.62, z(0.075), dark, id);
+        }
+        ScrewHead::None => {}
+    }
+}
+
 /// A cross-head drive: two thin slots.
 fn cross(s: &mut Scene, x: f32, y: f32, half: f32, z: f32, color: Rgb, id: u32) {
     let w = half * 0.2;
@@ -266,7 +319,8 @@ fn cross(s: &mut Scene, x: f32, y: f32, half: f32, z: f32, color: Rgb, id: u32) 
     }
 }
 
-pub fn build_scene(board: &Board, mode: ViewMode, models: &ModelStore) -> Scene {
+pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> Scene {
+    let mode = opts.mode;
     let pal = palette(board, mode);
     let real = mode == ViewMode::Realistic;
     let mut s = Scene::default();
@@ -333,13 +387,13 @@ pub fn build_scene(board: &Board, mode: ViewMode, models: &ModelStore) -> Scene 
             }
         }
     }
-    // Screws in mounting holes.
+    // Screws in mounting holes. An enclosure brings its own, drawn with it below.
+    let assembly = mantis_core::mech::build(board);
     for (mi, m) in board.mount_holes.iter().enumerate() {
         let Some(spec) = m.spec() else { continue };
         let id = Pick::Mount(mi).encode();
         let f = |v: i64| (v as f64 * NM) as f32;
         let (x, y) = (f(m.pos.x), f(m.pos.y));
-        let (thread, head_r, head_h, len) = (f(spec.thread) / 2.0, f(spec.head_dia) / 2.0, f(spec.head_height), f(m.length));
         if !real {
             // Show the head's footprint, which is what parts and copper must clear.
             if m.head != ScrewHead::None {
@@ -351,31 +405,40 @@ pub fn build_scene(board: &Board, mode: ViewMode, models: &ModelStore) -> Scene 
             }
             continue;
         }
-        if m.head == ScrewHead::None {
+        if m.head == ScrewHead::None || assembly.is_some() {
             continue;
         }
-        // Heights are measured outward from the surface the head sits on.
-        let z = |d: f32| if m.side == Layer::Top { d } else { -t - d };
-        let steel = if m.head == ScrewHead::Socket { [52, 54, 58] } else { [196, 198, 203] };
-        let dark = [40, 41, 45];
-        s.frustum(x, y, thread, z(0.0), thread, z(-len), [170, 172, 178], id);
-        match m.head {
-            ScrewHead::Pan => {
-                s.frustum(x, y, head_r, z(0.04), head_r, z(head_h * 0.55), steel, id);
-                s.frustum(x, y, head_r, z(head_h * 0.55), head_r * 0.72, z(head_h), steel, id);
-                cross(&mut s, x, y, head_r * 0.62, z(head_h + 0.015), dark, id);
+        let (seat, sign) = if m.side == Layer::Top { (0.0, 1.0) } else { (-t, -1.0) };
+        screw(&mut s, x, y, f(spec.thread) / 2.0, f(spec.head_dia) / 2.0, f(spec.head_height), f(m.length), seat, sign, m.head, id);
+    }
+    // The enclosure: pieces, spacers and the screws that hold it together.
+    if let (true, Some(asm)) = (real && opts.case != CaseView::Hidden, &assembly) {
+        for (pi, piece) in asm.pieces.iter().enumerate() {
+            let (rgb, mut alpha) = piece.fab.appearance();
+            if opts.case == CaseView::Ghost {
+                alpha = alpha.min(56);
             }
-            ScrewHead::Socket => {
-                s.frustum(x, y, head_r, z(0.04), head_r, z(head_h), steel, id);
-                s.frustum(x, y, head_r * 0.5, z(head_h), head_r * 0.5, z(head_h + 0.02), [16, 16, 18], id);
+            let dz = piece.explode * opts.explode;
+            let id = Pick::Piece(pi).encode();
+            for tri in piece.mesh() {
+                let p = tri.map(|v| [v[0], v[1], v[2] + dz]);
+                s.tris.push(Tri { p, color: rgb, id, lit: true, alpha });
             }
-            ScrewHead::Countersunk => {
-                // Flush with the surface: the cone is inside the board, only its face shows.
-                s.frustum(x, y, head_r, z(0.05), thread, z(-head_h), steel, id);
-                s.frustum(x, y, head_r, z(0.04), head_r, z(0.06), steel, id);
-                cross(&mut s, x, y, head_r * 0.62, z(0.075), dark, id);
+        }
+        let ghost = opts.case == CaseView::Ghost;
+        for sp in &asm.spacers {
+            let dz = sp.explode * opts.explode;
+            let before = s.tris.len();
+            s.frustum(sp.pos[0] as f32, sp.pos[1] as f32, sp.radius as f32, sp.z0 as f32 + dz, sp.radius as f32, sp.z1 as f32 + dz, [206, 176, 96], board_id);
+            if ghost {
+                s.tris[before..].iter_mut().for_each(|t| t.alpha = 120);
             }
-            ScrewHead::None => {}
+        }
+        for fa in &asm.fasteners {
+            let Some(spec) = mantis_core::board::screw_spec(&fa.thread, fa.head) else { continue };
+            let f = |v: i64| (v as f64 * NM) as f32;
+            let dz = fa.explode * opts.explode;
+            screw(&mut s, fa.pos[0] as f32, fa.pos[1] as f32, f(spec.thread) / 2.0, f(spec.head_dia) / 2.0, f(spec.head_height), fa.length as f32, fa.seat as f32 + dz, if fa.down { 1.0 } else { -1.0 }, fa.head, board_id);
         }
     }
     // Off-board items: display modules, batteries and the like.

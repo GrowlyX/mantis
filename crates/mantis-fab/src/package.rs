@@ -36,6 +36,8 @@ pub struct ExportResult {
     pub measured: Measured,
     pub quote: Quote,
     pub forced_past_errors: usize,
+    /// Enclosure fabrication files, when the board has an enclosure.
+    pub mechanical: Vec<PathBuf>,
 }
 
 fn mil_bucket(nm: i64) -> &'static str {
@@ -102,7 +104,8 @@ pub fn export_pcbway(board: &Board, dir: &Path, opts: &ExportOptions) -> Result<
     let measured = check::measure(board);
     let quote = bom::quote(board, opts.boards);
     let order_sheet = dir.join(format!("{name}-order.txt"));
-    std::fs::write(&order_sheet, order_sheet_text(board, &measured, &quote, &report, &fab))?;
+    let (mechanical, case_text) = crate::mechanical::export(board, &dir.join("enclosure"))?.unwrap_or_default();
+    std::fs::write(&order_sheet, order_sheet_text(board, &measured, &quote, &report, &fab).replacen("Checks against", &format!("{case_text}Checks against"), 1))?;
 
     Ok(ExportResult {
         dir: dir.to_path_buf(),
@@ -114,6 +117,7 @@ pub fn export_pcbway(board: &Board, dir: &Path, opts: &ExportOptions) -> Result<
         measured,
         quote,
         forced_past_errors: errors,
+        mechanical,
     })
 }
 

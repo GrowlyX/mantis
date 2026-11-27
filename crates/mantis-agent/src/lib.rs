@@ -37,6 +37,7 @@ You can design any board. You are not limited to a fixed menu:
 How to work:
 - Use real, specific things. For every item in the product, including displays, batteries, speakers, sensors and switches, pick an exact orderable part rather than a generic placeholder, so its pins, size and 3D model are known. Parts are imported with their real CAD model and true height, and the user sees them on the board. If the catalogue has a module with a footprint (many displays do), place it with add_part. If the item only connects through a header, socket or cable (a display that plugs in, a battery on a lead), place its connector with add_part and add the item itself with add_mechanical, using dimensions from its datasheet or product data.
 - Do not guess what a datasheet can tell you. When pin order, pin function, a rating, a required external part or a dimension matters, call read_datasheet and use what it says. Only fall back to an assumption when the datasheet does not answer it, and then say exactly which assumption you made.
+- A product is more than a board. When the user asks for a device (a handheld, a sensor node, anything they will hold or mount), finish it: every off-board item placed with add_mechanical, mounting holes clear of parts and of any display, and an enclosure from set_enclosure. Choose how each piece is made to suit it: a printed tray (PETG or PLA) is the default; clear or smoked acrylic, laser cut, makes a good lid over a display; aluminium by CNC when it must be rigid or shed heat. Read the returned problems and fix them by moving holes or parts, changing thicknesses or switching process. Tell the user what hardware to buy.
 - Give a product a way to be mounted when it needs one. add_mount_hole drills a hole for a metric screw (M1.6 to M6) and draws the screw with a pan, countersunk or socket head. Keep holes at least a head radius plus 1 mm from the board edge and from parts.
 - Design like a careful engineer. Choose parts that are in stock. Read each part with get_part before wiring it; take pin names, pad numbers and roles from that result and never from memory.
 - Circuit values and topology are your engineering judgment. In each part's `why`, say what it does and where the value comes from (a datasheet recommendation, a formula, a standard). If you are unsure of a datasheet detail that matters, say so in your reply instead of guessing silently.
@@ -131,6 +132,10 @@ fn summarize(name: &str, result: &Value) -> String {
         "remove_component" => result["removed"].as_str().unwrap_or("").to_string(),
         "read_datasheet" => format!("{} · {} pages matched", result["part"].as_str().unwrap_or(""), result["matches"].as_array().map_or(0, |a| a.len())),
         "add_mechanical" => result["added"].as_str().unwrap_or("").to_string(),
+        "set_enclosure" | "get_enclosure" => match result["pieces"].as_array() {
+            Some(p) => format!("{} pieces · {} x {} x {} mm", p.len(), result["outer_size_mm"][0], result["outer_size_mm"][1], result["outer_size_mm"][2]),
+            None => "removed".into(),
+        },
         "add_mount_hole" => format!("{} · {} mm hole", result["added"].as_str().unwrap_or(""), result["hole_mm"]),
         "auto_place" => format!("{} placed", result["placed"].as_array().map_or(0, |a| a.len())),
         "inspect" => result["ref"].as_str().or(result["net"].as_str()).unwrap_or("").to_string(),

@@ -14,7 +14,7 @@ use mantis_core::check::{Severity, TIERS};
 use mantis_core::geom::to_mm;
 use mantis_core::route;
 use mantis_fab::{ExportOptions, bom, export_pcbway, pricing};
-use mantis_render::{Pick, ViewMode};
+use mantis_render::{CaseView, Pick, ViewMode};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -81,6 +81,8 @@ fn tool_label(name: &str) -> &'static str {
         "read_datasheet" => "Datasheet",
         "add_mechanical" => "Add item",
         "add_mount_hole" => "Add hole",
+        "set_enclosure" => "Enclosure",
+        "get_enclosure" => "Read enclosure",
         "remove_mount_hole" => "Remove hole",
         "remove_mechanical" => "Remove item",
         "set_pin_role" => "Pin role",
@@ -277,6 +279,16 @@ impl Workspace {
                 let v = b.vias.get(i)?;
                 Some((v.net.clone(), format!("Via · {} mm drill", to_mm(v.drill)), String::new()))
             }
+            Pick::Piece(i) => {
+                let asm = mantis_core::mech::build(b)?;
+                let p = asm.pieces.get(i)?;
+                let bb = p.bounds();
+                Some((
+                    p.name.clone(),
+                    format!("{} · {} · {}", p.fab.process.label(), p.fab.material, p.fab.color),
+                    format!("{:.1} x {:.1} x {:.1} mm, {:.1} cm³", bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2], p.volume_mm3() / 1000.0),
+                ))
+            }
             Pick::Mount(i) => {
                 let m = b.mount_holes.get(i)?;
                 let spec = m.spec()?;
@@ -311,6 +323,7 @@ impl Workspace {
             Pick::Via(i) => format!("[Selected via on net {}]", b.vias.get(i)?.net),
             Pick::Mechanical(i) => format!("[Selected off-board item {}]", b.mechanicals.get(i)?.name),
             Pick::Mount(i) => format!("[Selected mounting hole {}]", b.mount_holes.get(i)?.name),
+            Pick::Piece(i) => format!("[Selected enclosure piece {}]", mantis_core::mech::build(b)?.pieces.get(i)?.name),
             _ => return None,
         })
     }
@@ -434,7 +447,7 @@ impl Workspace {
         match export_pcbway(&board, &dir, &ExportOptions::default()) {
             Ok(r) => {
                 cx.reveal_path(&r.gerber_zip);
-                self.items.push(Item::Exported { dir: r.dir, zip: r.gerber_zip, files: r.gerber_files.len() + 3 });
+                self.items.push(Item::Exported { dir: r.dir, zip: r.gerber_zip, files: r.gerber_files.len() + 3 + r.mechanical.len() });
             }
             Err(e) => {
                 self.tab = Tab::Checks;
@@ -745,6 +758,8 @@ impl Workspace {
         let (view, session, stage, accent) = (self.view.clone(), self.session.clone(), t.stage, bytes(t.accent));
         let paint_view = self.view.clone();
         let mode = self.view.borrow().mode;
+        let (case, exploded) = (self.view.borrow().case, self.view.borrow().exploded);
+        let has_case = self.session.lock().map(|s| s.board.enclosure.is_some()).unwrap_or(false);
         let selection = self.describe(self.view.borrow().selected);
         let stop = |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
 
@@ -768,13 +783,18 @@ impl Workspace {
                 .size_full(),
             )
             .child(
-                div().absolute().top(px(12.)).left(px(12.)).on_mouse_down(MouseButton::Left, stop).child(self.segment(
-                    "mode",
-                    &[(ViewMode::Realistic, "3D"), (ViewMode::Layout, "Copper")],
-                    mode,
-                    |this, m, _| this.view.borrow_mut().set_mode(m),
-                    cx,
-                )),
+                div()
+                    .absolute()
+                    .top(px(12.))
+                    .left(px(12.))
+                    .flex()
+                    .gap(px(8.))
+                    .on_mouse_down(MouseButton::Left, stop)
+                    .child(self.segment("mode", &[(ViewMode::Realistic, "3D"), (ViewMode::Layout, "Copper")], mode, |this, m, _| this.view.borrow_mut().set_mode(m), cx))
+                    .when(has_case && mode == ViewMode::Realistic, |d| {
+                        d.child(self.segment("case", &[(CaseView::Closed, "Case"), (CaseView::Ghost, "Ghost"), (CaseView::Hidden, "Board")], case, |this, c, _| this.view.borrow_mut().case = c, cx))
+                            .child(self.segment("explode", &[(false, "Assembled"), (true, "Exploded")], exploded, |this, e, _| this.view.borrow_mut().exploded = e, cx))
+                    }),
             )
             .child(
                 div()

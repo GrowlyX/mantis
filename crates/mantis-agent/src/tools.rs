@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use mantis_core::board::{Layer, MechKind, Mechanical, MountHole, NetKind, ScrewHead, Waiver};
 use mantis_core::check::Severity;
 use mantis_core::geom::{Pt, mm, to_mm};
+use mantis_core::mech::{self, CaseStyle, EnclosureSpec, Fabrication, LidHole, Process, WallOpening};
 use mantis_core::parts::PinKind;
 use mantis_core::{blocks, place, route};
 use mantis_fab::{ExportOptions, bom, export_pcbway, pricing};
@@ -100,6 +101,29 @@ pub fn definitions() -> Vec<Value> {
             }),
             &["name", "x_mm", "y_mm", "screw", "head"],
         ),
+        tool(
+            "set_enclosure",
+            "Declare the product's enclosure. You state the design intent here (style, wall, materials, fasteners, openings) and the pieces are generated from the board, so they always fit it: the cavity follows the board outline, the lid height follows the tallest part or the display face, bosses and posts land on the mounting holes, wall openings follow connectors at the board edge, and a window is cut over any display. Call it again to change anything; the pieces regenerate. Requires mounting holes in the board (add_mount_hole) because the case screws pass through them. Returns the generated pieces, the hardware to buy, and any fit or process problems.",
+            json!({
+                "style": {"type": "string", "enum": ["shell", "sandwich", "none"], "description": "shell: tray with walls plus a lid, fully enclosed. sandwich: two flat plates on threaded spacers, sides open. none: remove the enclosure."},
+                "wall_mm": num("Wall thickness (shell). Default 2"),
+                "floor_mm": num("Floor or bottom plate thickness. Default 2"),
+                "lid_mm": num("Lid or top plate thickness. Default 3"),
+                "clearance_mm": num("Gap between board edge and inner wall. Default 0.5"),
+                "standoff_mm": num("Least space under the board; grows by itself to fit a battery or parts underneath. Default 4"),
+                "headroom_mm": num("Space above the tallest part when no display sets the lid height. Default 1"),
+                "lid_screw_head": {"type": "string", "enum": ["socket", "pan", "countersunk"]},
+                "bottom": {"type": "object", "description": "How the tray or bottom plate is made", "properties": {"process": {"type": "string", "enum": ["3d_print", "laser_cut", "cnc"]}, "material": text("e.g. PETG, PLA, resin, acrylic, plywood, aluminium 6061"), "color": text("e.g. black, white, clear, smoke, natural")}, "required": ["process", "material", "color"], "additionalProperties": false},
+                "top": {"type": "object", "description": "How the lid or top plate is made. A laser-cut clear acrylic lid over a printed tray is a common mix.", "properties": {"process": {"type": "string", "enum": ["3d_print", "laser_cut", "cnc"]}, "material": text("Material"), "color": text("Colour")}, "required": ["process", "material", "color"], "additionalProperties": false},
+                "window_inset_mm": num("How far the lid overlaps each edge of a display. Default 1.5"),
+                "auto_openings": {"type": "boolean", "description": "Open the wall for every connector at the board edge. Default true"},
+                "openings": {"type": "array", "description": "Extra wall openings for parts near an edge, e.g. a slide switch", "items": {"type": "object", "properties": {"refdes": text("Component"), "margin_mm": num("Clearance around it")}, "required": ["refdes"], "additionalProperties": false}},
+                "lid_holes": {"type": "array", "description": "Holes through the lid: button caps, vents, light pipes. Buttons tall enough to reach the lid get one automatically.", "items": {"type": "object", "properties": {"refdes": text("Centre on this component"), "x_mm": num("Or a position"), "y_mm": num("Or a position"), "diameter_mm": num("Round hole"), "width_mm": num("Rectangular hole"), "length_mm": num("Rectangular hole")}, "additionalProperties": false}},
+                "why": text("One or two sentences on the design intent"),
+            }),
+            &["style", "why"],
+        ),
+        tool("get_enclosure", "Read the generated enclosure: each piece with its size, volume, process and material, the hardware list, generator notes and problems.", json!({}), &[]),
         tool("remove_mount_hole", "Remove a mounting hole by name.", json!({"name": text("Hole name")}), &["name"]),
         tool("remove_mechanical", "Remove an off-board item by name.", json!({"name": text("Name given in add_mechanical")}), &["name"]),
         tool("remove_component", "Remove one component. Routing is cleared.", json!({"refdes": text("Reference designator")}), &["refdes"]),
@@ -248,6 +272,7 @@ pub fn board_summary(s: &mut Session) -> Value {
         .collect();
     let blocks: Vec<Value> = b.blocks.iter().map(|k| json!({"id": k.id, "kind": k.kind, "x_mm": to_mm(k.origin.x), "y_mm": to_mm(k.origin.y), "why": k.why})).collect();
     let (tracks, vias) = (b.tracks.len(), b.vias.len());
+    let enclosure = b.enclosure.as_ref().map(|e| json!({"style": format!("{:?}", e.style), "bottom": format!("{} {} {}", e.bottom.process.label(), e.bottom.material, e.bottom.color), "top": format!("{} {} {}", e.top.process.label(), e.top.material, e.top.color), "detail": "call get_enclosure"}));
     let head = json!({
         "name": b.name,
         "purpose": b.intent.purpose,
@@ -259,7 +284,7 @@ pub fn board_summary(s: &mut Session) -> Value {
         "fab": b.fab_profile,
     });
     let checks = check_summary(s);
-    json!({"board": head, "blocks": blocks, "components": components, "off_board_items": mechanicals, "mount_holes": holes, "nets": nets, "routing": {"tracks": tracks, "vias": vias}, "checks": checks})
+    json!({"board": head, "blocks": blocks, "components": components, "off_board_items": mechanicals, "mount_holes": holes, "enclosure": enclosure, "nets": nets, "routing": {"tracks": tracks, "vias": vias}, "checks": checks})
 }
 
 fn diagnostics(s: &mut Session) -> Value {
@@ -324,6 +349,29 @@ fn export_dir(s: &Session) -> PathBuf {
         Some(p) => p.with_extension("").with_file_name(format!("{}-pcbway", p.file_stem().and_then(|f| f.to_str()).unwrap_or("board"))),
         None => std::env::temp_dir().join("mantis-pcbway"),
     }
+}
+
+/// The generated enclosure, as Claude and the user need to see it.
+pub fn enclosure_summary(s: &Session) -> Value {
+    let Some(asm) = mech::build(&s.board) else { return json!({"enclosure": "none"}) };
+    let pieces: Vec<Value> = asm
+        .pieces
+        .iter()
+        .map(|p| {
+            let b = p.bounds();
+            json!({
+                "piece": p.name, "process": p.fab.process.label(), "material": p.fab.material, "color": p.fab.color,
+                "size_mm": [r2(b[3] - b[0]), r2(b[4] - b[1]), r2(b[5] - b[2])], "volume_cm3": r2(p.volume_mm3() / 1000.0), "flat_sheet": p.is_flat(),
+            })
+        })
+        .collect();
+    json!({
+        "outer_size_mm": asm.size.map(r2),
+        "pieces": pieces,
+        "hardware": asm.hardware,
+        "notes": asm.notes,
+        "problems": asm.problems.iter().map(|p| json!({"severity": format!("{:?}", p.severity), "check": p.check, "subject": p.subject, "message": p.message})).collect::<Vec<_>>(),
+    })
 }
 
 /// A part by library part number or LCSC code, if it is already loaded.
@@ -550,6 +598,86 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
             })?;
             Ok(json!({"added": name, "hole_mm": to_mm(spec.hole), "head_diameter_mm": to_mm(spec.head_dia), "head_height_mm": to_mm(spec.head_height), "routing": "cleared", "checks": check_summary(s)}))
         }
+        "set_enclosure" => {
+            let style = need_str(input, "style")?;
+            if style == "none" {
+                s.edit(|b, _| {
+                    b.enclosure = None;
+                    b.record("claude", "set_enclosure", json!({"style": "none"}));
+                    Ok(())
+                })?;
+                return Ok(json!({"enclosure": "removed"}));
+            }
+            let prev = s.board.enclosure.clone();
+            let n = |k: &str, prev: Option<i64>, default: f64| input.get(k).and_then(Value::as_f64).map(mm).or(prev).unwrap_or(mm(default));
+            let fab = |k: &str, prev: Option<&Fabrication>, default: (&str, &str)| -> Result<Fabrication> {
+                match input.get(k) {
+                    Some(v) if v.is_object() => Ok(Fabrication {
+                        process: match need_str(v, "process")? {
+                            "3d_print" => Process::Print3d,
+                            "laser_cut" => Process::LaserCut,
+                            "cnc" => Process::Cnc,
+                            other => bail!("unknown process `{other}`"),
+                        },
+                        material: need_str(v, "material")?.to_string(),
+                        color: need_str(v, "color")?.to_string(),
+                    }),
+                    _ => Ok(prev.cloned().unwrap_or(Fabrication { process: Process::Print3d, material: default.0.into(), color: default.1.into() })),
+                }
+            };
+            let p = prev.as_ref();
+            let spec = EnclosureSpec {
+                style: match style {
+                    "shell" => CaseStyle::Shell,
+                    "sandwich" => CaseStyle::Sandwich,
+                    other => bail!("unknown style `{other}`"),
+                },
+                wall: n("wall_mm", p.map(|x| x.wall), 2.0),
+                floor: n("floor_mm", p.map(|x| x.floor), 2.0),
+                lid: n("lid_mm", p.map(|x| x.lid), 3.0),
+                clearance: n("clearance_mm", p.map(|x| x.clearance), 0.5),
+                standoff: n("standoff_mm", p.map(|x| x.standoff), 4.0),
+                headroom: n("headroom_mm", p.map(|x| x.headroom), 1.0),
+                lid_head: match input.get("lid_screw_head").and_then(Value::as_str) {
+                    Some("pan") => ScrewHead::Pan,
+                    Some("countersunk") => ScrewHead::Countersunk,
+                    Some("socket") => ScrewHead::Socket,
+                    _ => p.map_or(ScrewHead::Socket, |x| x.lid_head),
+                },
+                bottom: fab("bottom", p.map(|x| &x.bottom), ("PETG", "black"))?,
+                top: fab("top", p.map(|x| &x.top), ("PETG", "black"))?,
+                window_inset: n("window_inset_mm", p.map(|x| x.window_inset), 1.5),
+                auto_openings: input.get("auto_openings").and_then(Value::as_bool).or(p.map(|x| x.auto_openings)).unwrap_or(true),
+                openings: match input.get("openings").and_then(Value::as_array) {
+                    Some(a) => a.iter().filter_map(|o| Some(WallOpening { refdes: o["refdes"].as_str()?.to_string(), margin: mm(o["margin_mm"].as_f64().unwrap_or(0.6)) })).collect(),
+                    None => p.map(|x| x.openings.clone()).unwrap_or_default(),
+                },
+                lid_holes: match input.get("lid_holes").and_then(Value::as_array) {
+                    Some(a) => a
+                        .iter()
+                        .map(|h| {
+                            let round = h.get("diameter_mm").is_some();
+                            let size = if round { [mm(h["diameter_mm"].as_f64().unwrap_or(3.0)); 2] } else { [mm(h["width_mm"].as_f64().unwrap_or(3.0)), mm(h["length_mm"].as_f64().unwrap_or(3.0))] };
+                            LidHole { refdes: h["refdes"].as_str().map(String::from), pos: h["x_mm"].as_f64().zip(h["y_mm"].as_f64()).map(|(x, y)| Pt::mm(x, y)), size, round }
+                        })
+                        .collect(),
+                    None => p.map(|x| x.lid_holes.clone()).unwrap_or_default(),
+                },
+                why: need_str(input, "why")?.to_string(),
+            };
+            if [spec.wall, spec.floor, spec.lid].iter().any(|v| *v <= 0) || spec.clearance < 0 {
+                bail!("thicknesses must be positive and clearance zero or more");
+            }
+            s.edit(|b, _| {
+                b.record("claude", "set_enclosure", json!({"style": style, "why": spec.why}));
+                b.enclosure = Some(spec.clone());
+                Ok(())
+            })?;
+            let mut out = enclosure_summary(s);
+            out["checks"] = check_summary(s);
+            Ok(out)
+        }
+        "get_enclosure" => Ok(enclosure_summary(s)),
         "remove_mount_hole" => {
             let name = need_str(input, "name")?.to_string();
             s.edit(|b, _| {
@@ -814,5 +942,5 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
 
 /// True for tools that can change the board, so the view knows to redraw.
 pub fn mutates(name: &str) -> bool {
-    !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "read_datasheet" | "inspect" | "run_checks" | "quote" | "export_pcbway")
+    !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "read_datasheet" | "get_enclosure" | "inspect" | "run_checks" | "quote" | "export_pcbway")
 }

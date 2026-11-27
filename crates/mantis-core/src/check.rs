@@ -31,13 +31,14 @@ pub struct Diagnostic {
     pub waived: Option<String>,
 }
 
-pub const TIERS: [(u8, &str, &str); 6] = [
+pub const TIERS: [(u8, &str, &str); 7] = [
     (1, "Integrity", "exact check of the board data"),
     (2, "Part data", "compared against the stored vendor data"),
     (3, "Hardware contract", "rule-based"),
     (4, "Electrical rules", "rule-based"),
     (5, "Power", "calculated, not simulated"),
     (6, "Manufacturing", "geometry checked against the fab's published limits"),
+    (7, "Enclosure", "fit and process rules, not a tolerance analysis"),
 ];
 
 /// Hard manufacturing limits for one fab service.
@@ -138,6 +139,14 @@ pub fn run(board: &Board) -> Report {
     erc(&mut o);
     power(&mut o);
     manufacturing(&mut o, &FabProfile::for_board(board));
+    if let Some(asm) = crate::mech::build(board) {
+        for p in asm.problems {
+            o.push(7, p.check, p.severity, &p.subject, None, p.message);
+        }
+        for note in asm.notes {
+            o.push(7, "case-note", Severity::Info, "enclosure", None, note);
+        }
+    }
     o.diags.sort_by(|a, b| (a.tier, a.severity, &a.subject).cmp(&(b.tier, b.severity, &b.subject)));
     Report { diagnostics: o.diags }
 }

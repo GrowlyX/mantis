@@ -7,7 +7,7 @@
 
 mod scene;
 
-pub use scene::{Scene, ViewMode, build_scene};
+pub use scene::{CaseView, Scene, SceneOptions, ViewMode, build_scene};
 
 /// What a pixel belongs to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -22,6 +22,8 @@ pub enum Pick {
     Mechanical(usize),
     /// A mounting hole and its screw.
     Mount(usize),
+    /// A piece of the enclosure.
+    Piece(usize),
 }
 
 impl Pick {
@@ -35,6 +37,7 @@ impl Pick {
             Pick::Via(i) => 5 << 28 | i as u32,
             Pick::Mechanical(i) => 6 << 28 | i as u32,
             Pick::Mount(i) => 7 << 28 | i as u32,
+            Pick::Piece(i) => 8 << 28 | i as u32,
         }
     }
 
@@ -48,6 +51,7 @@ impl Pick {
             5 => Pick::Via(body as usize),
             6 => Pick::Mechanical(body as usize),
             7 => Pick::Mount(body as usize),
+            8 => Pick::Piece(body as usize),
             _ => Pick::None,
         }
     }
@@ -215,6 +219,7 @@ impl Default for RenderOptions {
 struct ScreenTri {
     p: [[f32; 3]; 3],
     color: [u8; 3],
+    alpha: u8,
     id: u32,
     min_y: i32,
     max_y: i32,
@@ -246,7 +251,7 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOpti
             } else {
                 t.color
             };
-            out.push(ScreenTri { p: [a, b, c], color, id: t.id, min_y, max_y });
+            out.push(ScreenTri { p: [a, b, c], color, alpha: t.alpha, id: t.id, min_y, max_y });
         }
         out
     };
@@ -303,37 +308,49 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOpti
 fn raster_band(tris: &[ScreenTri], color: &mut [u8], ids: &mut [u32], depth: &mut [f32], sw: usize, y0: usize) {
     let rows = ids.len() / sw;
     let (band_min, band_max) = (y0 as i32, (y0 + rows) as i32 - 1);
-    for t in tris {
-        if t.max_y < band_min || t.min_y > band_max {
-            continue;
-        }
-        let [a, b, c] = t.p;
-        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        if area.abs() < 1e-7 {
-            continue;
-        }
-        let inv = 1.0 / area;
-        let x_lo = (a[0].min(b[0]).min(c[0]).floor() as i32).max(0);
-        let x_hi = (a[0].max(b[0]).max(c[0]).ceil() as i32).min(sw as i32 - 1);
-        let y_lo = t.min_y.max(band_min);
-        let y_hi = t.max_y.min(band_max);
-        for y in y_lo..=y_hi {
-            let py = y as f32 + 0.5;
-            let row = (y as usize - y0) * sw;
-            for x in x_lo..=x_hi {
-                let px = x as f32 + 0.5;
-                let w0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) * inv;
-                let w1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) * inv;
-                let w2 = 1.0 - w0 - w1;
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                    continue;
-                }
-                let z = w0 * a[2] + w1 * b[2] + w2 * c[2];
-                let i = row + x as usize;
-                if z > depth[i] {
-                    depth[i] = z;
-                    ids[i] = t.id;
-                    color[i * 3..i * 3 + 3].copy_from_slice(&t.color);
+    // Solid geometry first, then see-through geometry blended over it.
+    for clear in [false, true] {
+        for t in tris.iter().filter(|t| (t.alpha < 255) == clear) {
+            if t.max_y < band_min || t.min_y > band_max {
+                continue;
+            }
+            let [a, b, c] = t.p;
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if area.abs() < 1e-7 {
+                continue;
+            }
+            let inv = 1.0 / area;
+            let x_lo = (a[0].min(b[0]).min(c[0]).floor() as i32).max(0);
+            let x_hi = (a[0].max(b[0]).max(c[0]).ceil() as i32).min(sw as i32 - 1);
+            let y_lo = t.min_y.max(band_min);
+            let y_hi = t.max_y.min(band_max);
+            let k = t.alpha as u32;
+            for y in y_lo..=y_hi {
+                let py = y as f32 + 0.5;
+                let row = (y as usize - y0) * sw;
+                for x in x_lo..=x_hi {
+                    let px = x as f32 + 0.5;
+                    let w0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) * inv;
+                    let w1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) * inv;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                        continue;
+                    }
+                    let z = w0 * a[2] + w1 * b[2] + w2 * c[2];
+                    let i = row + x as usize;
+                    if z <= depth[i] {
+                        continue;
+                    }
+                    if clear {
+                        // Blend without claiming the pixel, so what is inside stays clickable.
+                        for ch in 0..3 {
+                            color[i * 3 + ch] = ((t.color[ch] as u32 * k + color[i * 3 + ch] as u32 * (255 - k)) / 255) as u8;
+                        }
+                    } else {
+                        depth[i] = z;
+                        ids[i] = t.id;
+                        color[i * 3..i * 3 + 3].copy_from_slice(&t.color);
+                    }
                 }
             }
         }
@@ -399,7 +416,7 @@ mod tests {
     #[test]
     fn centre_of_a_top_down_frame_hits_the_module() {
         let board = blocks::demo_board(&Library::builtin()).unwrap();
-        let scene = build_scene(&board, ViewMode::Realistic, &Default::default());
+        let scene = build_scene(&board, &SceneOptions::default(), &Default::default());
         let cam = Camera::fit(34.0, 50.0, 1.0, true);
         let frame = render(&scene, &cam, 300, 300, &RenderOptions { ssaa: 1, ..Default::default() });
         // The module body sits over (17, 40) mm.

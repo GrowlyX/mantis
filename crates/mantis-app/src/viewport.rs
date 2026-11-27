@@ -3,7 +3,7 @@
 use gpui::{Bounds, Corners, Pixels, RenderImage, Window, point, px, size};
 use mantis_agent::Session;
 use mantis_core::geom::to_mm;
-use mantis_render::{Camera, Frame, Pick, RenderOptions, Scene, ViewMode, build_scene, render};
+use mantis_render::{Camera, CaseView, Frame, Pick, RenderOptions, Scene, SceneOptions, ViewMode, build_scene, render};
 use smallvec::SmallVec;
 use std::sync::{Arc, Mutex};
 
@@ -18,11 +18,16 @@ struct Key {
     hovered: Pick,
     stage: [u8; 3],
     models: usize,
+    case: CaseView,
+    exploded: bool,
 }
 
 /// Everything the view remembers between frames.
 pub struct Viewport {
     pub mode: ViewMode,
+    /// How the enclosure is drawn, and whether its pieces are pulled apart.
+    pub case: CaseView,
+    pub exploded: bool,
     pub camera: Option<Camera>,
     pub selected: Pick,
     pub hovered: Pick,
@@ -35,7 +40,7 @@ pub struct Viewport {
     /// Set by a background download so the next frame picks up new models.
     pub fetched: Arc<std::sync::atomic::AtomicBool>,
     fetching: Arc<std::sync::atomic::AtomicBool>,
-    scene: Option<(u64, ViewMode, usize, Scene)>,
+    scene: Option<(u64, SceneOptions, usize, Scene)>,
     frame: Option<Frame>,
     image: Option<Arc<RenderImage>>,
     /// Images replaced since the last paint; their atlas tiles are freed then.
@@ -46,6 +51,8 @@ impl Viewport {
     pub fn new() -> Viewport {
         Viewport {
             mode: ViewMode::Realistic,
+            case: CaseView::Closed,
+            exploded: false,
             camera: None,
             selected: Pick::None,
             hovered: Pick::None,
@@ -123,12 +130,13 @@ impl Viewport {
                 });
             }
         }
-        let key = Key { version: s.version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage, models: self.models.len() };
+        let key = Key { version: s.version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage, models: self.models.len(), case: self.case, exploded: self.exploded };
         if self.key == Some(key) {
             return;
         }
-        if self.scene.as_ref().is_none_or(|(v, m, n, _)| *v != s.version || *m != self.mode || *n != self.models.len()) {
-            self.scene = Some((s.version, self.mode, self.models.len(), build_scene(&s.board, self.mode, &self.models)));
+        let opts = SceneOptions { mode: self.mode, case: self.case, explode: if self.exploded { 16.0 } else { 0.0 } };
+        if self.scene.as_ref().is_none_or(|(v, o, n, _)| *v != s.version || *o != opts || *n != self.models.len()) {
+            self.scene = Some((s.version, opts, self.models.len(), build_scene(&s.board, &opts, &self.models)));
         }
         drop(s);
         let scene = &self.scene.as_ref().unwrap().3;

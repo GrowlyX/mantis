@@ -1,0 +1,858 @@
+//! Enclosures, derived from the board.
+//!
+//! The board stores only an [`EnclosureSpec`]: style, wall, materials,
+//! fasteners. The pieces themselves are rebuilt from the board on demand, the
+//! way a layout is rebuilt from a schematic, so a moved connector moves its
+//! opening and a taller part deepens the case.
+//!
+//! Every piece is a stack of flat layers, each a 2D region with a height
+//! range. That covers trays, lids, plates, bosses, posts, windows, wall
+//! openings and stepped countersinks, and it maps directly onto 3D printing,
+//! laser cutting and three-axis milling.
+
+use crate::board::{Board, Layer as Side, MechKind, ScrewHead, screw_spec};
+use crate::check::Severity;
+use crate::geom::{Nm, Pt, to_mm};
+use geo::{Area, BooleanOps, Coord, LineString, MultiPolygon, Polygon, TriangulateEarcut};
+use serde::{Deserialize, Serialize};
+
+pub type Region = MultiPolygon<f64>;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Process {
+    /// Fused-filament or resin printing.
+    Print3d,
+    /// Cut from flat sheet: acrylic, plywood, thin metal.
+    LaserCut,
+    /// Milled from solid.
+    Cnc,
+}
+
+impl Process {
+    pub fn label(self) -> &'static str {
+        match self {
+            Process::Print3d => "3D print",
+            Process::LaserCut => "Laser cut",
+            Process::Cnc => "CNC",
+        }
+    }
+    /// Thinnest wall the process makes reliably, in millimetres.
+    fn min_wall(self) -> f64 {
+        match self {
+            Process::Print3d => 1.2,
+            Process::LaserCut => 2.0,
+            Process::Cnc => 1.0,
+        }
+    }
+    /// Extra diameter a hole needs so a screw passes freely.
+    fn hole_allowance(self) -> f64 {
+        match self {
+            Process::Print3d => 0.3,
+            Process::LaserCut => 0.0,
+            Process::Cnc => 0.1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fabrication {
+    pub process: Process,
+    /// PLA, PETG, ABS, resin, acrylic, plywood, aluminium 6061, and so on.
+    pub material: String,
+    pub color: String,
+}
+
+impl Fabrication {
+    /// Display colour and opacity (255 is solid).
+    pub fn appearance(&self) -> ([u8; 3], u8) {
+        let c = self.color.to_lowercase();
+        let m = self.material.to_lowercase();
+        let clear = c.contains("clear") || c.contains("transparent") || c.contains("smoke") || c.contains("tint");
+        let metal = m.contains("alumin") || m.contains("steel") || m.contains("brass") || m.contains("metal");
+        let rgb = if c.contains("smoke") {
+            [40, 44, 52]
+        } else if clear {
+            [196, 222, 236]
+        } else if c.contains("black") {
+            [34, 35, 38]
+        } else if c.contains("white") {
+            [232, 232, 228]
+        } else if c.contains("red") {
+            [196, 44, 40]
+        } else if c.contains("blue") {
+            [38, 92, 190]
+        } else if c.contains("green") {
+            [40, 140, 78]
+        } else if c.contains("yellow") {
+            [232, 196, 40]
+        } else if c.contains("orange") {
+            [232, 120, 30]
+        } else if c.contains("purple") {
+            [120, 70, 180]
+        } else if m.contains("brass") {
+            [200, 168, 84]
+        } else if metal || c.contains("silver") || c.contains("natural") && metal {
+            [176, 180, 186]
+        } else if m.contains("wood") || m.contains("ply") {
+            [206, 170, 116]
+        } else if c.contains("grey") || c.contains("gray") {
+            [128, 132, 138]
+        } else {
+            [58, 60, 66]
+        };
+        (rgb, if clear { 90 } else { 255 })
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaseStyle {
+    /// A tray with walls and a lid.
+    Shell,
+    /// Two flat plates held apart by threaded spacers; the sides stay open.
+    Sandwich,
+}
+
+/// An opening through the lid: a button hole, a vent, a light pipe.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LidHole {
+    /// Centre on this component, when given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refdes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<Pt>,
+    /// Diameter when round, else width and length.
+    pub size: [Nm; 2],
+    pub round: bool,
+}
+
+/// An opening through a wall for a component near the board edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WallOpening {
+    pub refdes: String,
+    pub margin: Nm,
+}
+
+/// The enclosure as declared. Everything else is derived from it and the board.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnclosureSpec {
+    pub style: CaseStyle,
+    pub wall: Nm,
+    pub floor: Nm,
+    pub lid: Nm,
+    /// Gap between the board edge and the inner wall.
+    pub clearance: Nm,
+    /// Least space under the board. Grows on its own to fit what is mounted there.
+    pub standoff: Nm,
+    /// Space left above the tallest part when nothing sets the lid height.
+    pub headroom: Nm,
+    pub lid_head: ScrewHead,
+    pub bottom: Fabrication,
+    pub top: Fabrication,
+    /// How far the lid overlaps each edge of a display.
+    pub window_inset: Nm,
+    /// Open the wall for every connector at the board edge.
+    pub auto_openings: bool,
+    #[serde(default)]
+    pub openings: Vec<WallOpening>,
+    #[serde(default)]
+    pub lid_holes: Vec<LidHole>,
+    pub why: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Slab {
+    pub z0: f64,
+    pub z1: f64,
+    pub region: Region,
+}
+
+#[derive(Clone, Debug)]
+pub struct Piece {
+    pub name: String,
+    pub fab: Fabrication,
+    pub slabs: Vec<Slab>,
+    /// Which way it moves in an exploded view: -1 down, +1 up.
+    pub explode: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Fastener {
+    pub pos: [f64; 2],
+    pub thread: String,
+    pub head: ScrewHead,
+    /// Height of the surface the head bears on, and which way the screw points.
+    pub seat: f64,
+    pub down: bool,
+    pub length: f64,
+    pub explode: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Spacer {
+    pub pos: [f64; 2],
+    pub z0: f64,
+    pub z1: f64,
+    pub radius: f64,
+    pub explode: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Hardware {
+    pub item: String,
+    pub qty: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Problem {
+    pub severity: Severity,
+    pub check: &'static str,
+    pub subject: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Assembly {
+    pub pieces: Vec<Piece>,
+    pub fasteners: Vec<Fastener>,
+    pub spacers: Vec<Spacer>,
+    pub hardware: Vec<Hardware>,
+    /// Choices the generator made that the user should know about.
+    pub notes: Vec<String>,
+    pub problems: Vec<Problem>,
+    /// Outer size of the closed case, millimetres.
+    pub size: [f64; 3],
+}
+
+// Shapes -----------------------------------------------------------------------
+
+fn poly(pts: Vec<[f64; 2]>) -> Region {
+    let ring: Vec<Coord<f64>> = pts.into_iter().map(|p| Coord { x: p[0], y: p[1] }).collect();
+    MultiPolygon(vec![Polygon::new(LineString(ring), vec![])])
+}
+
+pub fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Region {
+    poly(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+}
+
+pub fn circle(cx: f64, cy: f64, r: f64) -> Region {
+    let n = 48;
+    poly((0..n).map(|i| {
+        let a = i as f64 / n as f64 * std::f64::consts::TAU;
+        [cx + r * a.cos(), cy + r * a.sin()]
+    }).collect())
+}
+
+pub fn rounded_rect(x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> Region {
+    let r = r.max(0.0).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0);
+    if r < 0.01 {
+        return rect(x0, y0, x1, y1);
+    }
+    let mut pts = Vec::new();
+    for (cx, cy, start) in [(x1 - r, y0 + r, -90.0f64), (x1 - r, y1 - r, 0.0), (x0 + r, y1 - r, 90.0), (x0 + r, y0 + r, 180.0)] {
+        for i in 0..=10 {
+            let a = (start + 9.0 * i as f64).to_radians();
+            pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+        }
+    }
+    poly(pts)
+}
+
+fn empty() -> Region {
+    MultiPolygon(vec![])
+}
+
+/// One solid feature of a piece: material added or removed over a height range.
+struct Feature {
+    add: bool,
+    z0: f64,
+    z1: f64,
+    region: Region,
+}
+
+/// Slice a feature list into slabs: within each height band, everything added minus everything removed.
+fn slabs(features: &[Feature]) -> Vec<Slab> {
+    let mut cuts: Vec<f64> = features.iter().flat_map(|f| [f.z0, f.z1]).collect();
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    let mut out = Vec::new();
+    for band in cuts.windows(2) {
+        let (z0, z1) = (band[0], band[1]);
+        let mid = (z0 + z1) / 2.0;
+        let live = |add: bool| features.iter().filter(move |f| f.add == add && f.z0 < mid && f.z1 > mid);
+        let mut region = empty();
+        for f in live(true) {
+            region = region.union(&f.region);
+        }
+        for f in live(false) {
+            region = region.difference(&f.region);
+        }
+        if region.unsigned_area() > 1e-6 {
+            out.push(Slab { z0, z1, region });
+        }
+    }
+    out
+}
+
+impl Piece {
+    pub fn volume_mm3(&self) -> f64 {
+        self.slabs.iter().map(|s| s.region.unsigned_area() * (s.z1 - s.z0)).sum()
+    }
+
+    /// Lowest point, highest point and plan bounds: `[x0, y0, z0, x1, y1, z1]`.
+    pub fn bounds(&self) -> [f64; 6] {
+        let mut b = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
+        for s in &self.slabs {
+            b[2] = b[2].min(s.z0);
+            b[5] = b[5].max(s.z1);
+            for c in s.region.iter().flat_map(|p| p.exterior().coords()) {
+                b[0] = b[0].min(c.x);
+                b[1] = b[1].min(c.y);
+                b[3] = b[3].max(c.x);
+                b[4] = b[4].max(c.y);
+            }
+        }
+        b
+    }
+
+    /// True when the piece is one flat sheet, so it can be cut from stock.
+    pub fn is_flat(&self) -> bool {
+        self.slabs.len() == 1
+    }
+
+    /// The outer skin as triangles with outward normals. Faces buried between
+    /// two slabs are left out, so the result is a closed shell.
+    pub fn mesh(&self) -> Vec<[[f32; 3]; 3]> {
+        let mut tris = Vec::new();
+        let mut flat = |region: &Region, z: f64, up: bool| {
+            for p in region.iter() {
+                for t in p.earcut_triangles() {
+                    let v = |c: Coord<f64>| [c.x as f32, c.y as f32, z as f32];
+                    let (a, b, c) = (v(t.v1()), v(t.v2()), v(t.v3()));
+                    // Wind counter-clockwise seen from outside.
+                    let ccw = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0.0;
+                    tris.push(if ccw == up { [a, b, c] } else { [a, c, b] });
+                }
+            }
+        };
+        for (i, s) in self.slabs.iter().enumerate() {
+            let touching = |z: f64, above: bool| {
+                self.slabs.iter().enumerate().filter(|(j, o)| *j != i && ((if above { o.z0 } else { o.z1 }) - z).abs() < 1e-6).fold(empty(), |acc, (_, o)| acc.union(&o.region))
+            };
+            flat(&s.region.difference(&touching(s.z1, true)), s.z1, true);
+            flat(&s.region.difference(&touching(s.z0, false)), s.z0, false);
+        }
+        for s in &self.slabs {
+            for p in s.region.iter() {
+                for (ring, is_outer) in std::iter::once((p.exterior(), true)).chain(p.interiors().iter().map(|r| (r, false))) {
+                    // Walk outlines counter-clockwise and holes clockwise, so material is
+                    // always on the left and the wall faces right, away from it.
+                    let forward = is_outer == (signed_area(ring) > 0.0);
+                    let pts: Vec<Coord<f64>> = if forward { ring.coords().cloned().collect() } else { ring.coords().rev().cloned().collect() };
+                    for w in pts.windows(2) {
+                        let (a, b) = (w[0], w[1]);
+                        let v = |c: Coord<f64>, z: f64| [c.x as f32, c.y as f32, z as f32];
+                        tris.push([v(a, s.z0), v(b, s.z0), v(b, s.z1)]);
+                        tris.push([v(a, s.z0), v(b, s.z1), v(a, s.z1)]);
+                    }
+                }
+            }
+        }
+        tris
+    }
+}
+
+fn signed_area(ring: &LineString<f64>) -> f64 {
+    ring.0.windows(2).map(|w| w[0].x * w[1].y - w[1].x * w[0].y).sum::<f64>() / 2.0
+}
+
+const SCREW_LENGTHS: [f64; 17] = [4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 60.0];
+const SPACER_LENGTHS: [f64; 13] = [3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 18.0, 20.0, 25.0, 30.0, 40.0];
+const SHEET_THICKNESSES: [f64; 7] = [1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0];
+
+/// Drill size for cutting a thread, by thread diameter in millimetres.
+fn tap_drill(thread: f64) -> f64 {
+    match (thread * 10.0).round() as i32 {
+        16 => 1.25,
+        20 => 1.6,
+        25 => 2.05,
+        30 => 2.5,
+        40 => 3.3,
+        50 => 4.2,
+        _ => thread * 0.8,
+    }
+}
+
+fn head_name(h: ScrewHead) -> &'static str {
+    match h {
+        ScrewHead::Pan => "pan head",
+        ScrewHead::Countersunk => "countersunk",
+        ScrewHead::Socket => "socket cap",
+        ScrewHead::None => "",
+    }
+}
+
+/// Build the enclosure for a board, or `None` when it has no enclosure spec.
+pub fn build(board: &Board) -> Option<Assembly> {
+    let spec = board.enclosure.as_ref()?;
+    let mut asm = Assembly::default();
+    let mm = to_mm;
+    let (w, h, r, t) = (mm(board.outline.w), mm(board.outline.h), mm(board.outline.r), mm(board.stackup.thickness));
+    let (wall, floor, lid, gap) = (mm(spec.wall), mm(spec.floor), mm(spec.lid), mm(spec.clearance));
+    let mut problem = |severity, check: &'static str, subject: &str, message: String| asm.problems.push(Problem { severity, check, subject: subject.to_string(), message });
+
+    // What stands on each side of the board.
+    struct Body {
+        refdes: String,
+        prefix: String,
+        rect: [f64; 4],
+        height: f64,
+        top: bool,
+    }
+    let bodies: Vec<Body> = board
+        .components
+        .iter()
+        .filter_map(|c| {
+            let (part, fp) = (board.part_of(c)?, board.footprint_of(c)?);
+            let b = c.xf().rect(&fp.body);
+            Some(Body { refdes: c.refdes.clone(), prefix: part.prefix.clone(), rect: [mm(b.min.x), mm(b.min.y), mm(b.max.x), mm(b.max.y)], height: mm(part.body.size[2]), top: c.side == Side::Top })
+        })
+        .collect();
+    let display = board.mechanicals.iter().find(|m| m.kind == MechKind::Display && m.side == Side::Top);
+
+    // Lid holes: stated ones first, then one for every button tall enough to reach the lid.
+    let mut holes: Vec<(String, [f64; 2], [f64; 2], bool)> = Vec::new();
+    for hole in &spec.lid_holes {
+        let centre = match (&hole.refdes, hole.pos) {
+            (Some(r), _) => bodies.iter().find(|b| &b.refdes == r).map(|b| [(b.rect[0] + b.rect[2]) / 2.0, (b.rect[1] + b.rect[3]) / 2.0]),
+            (None, Some(p)) => Some([mm(p.x), mm(p.y)]),
+            _ => None,
+        };
+        match centre {
+            Some(c) => holes.push((hole.refdes.clone().unwrap_or_default(), c, [mm(hole.size[0]), mm(hole.size[1])], hole.round)),
+            None => problem(Severity::Error, "lid-hole", hole.refdes.as_deref().unwrap_or("lid"), format!("A lid hole names {}, which is not on the board", hole.refdes.as_deref().unwrap_or("nothing"))),
+        }
+    }
+
+    // Height of the cavity above the board.
+    let ordinary = bodies.iter().filter(|b| b.top && !(b.prefix == "SW" || holes.iter().any(|h| h.0 == b.refdes))).map(|b| b.height).fold(0.0, f64::max);
+    let over_board = board.mechanicals.iter().filter(|m| m.side == Side::Top && m.kind != MechKind::Display).map(|m| mm(m.gap + m.size[2])).fold(0.0, f64::max);
+    let mut ceiling = ordinary.max(over_board) + mm(spec.headroom);
+    if let Some(d) = display {
+        let face = mm(d.gap + d.size[2]);
+        if ceiling - mm(spec.headroom) > face {
+            asm.notes.push(format!("{} sits {:.1} mm below the lid because other parts are taller than it", d.name, ceiling - face));
+        } else {
+            ceiling = face + 0.2;
+        }
+    }
+    let reaching: Vec<&Body> = bodies.iter().filter(|b| b.top && b.prefix == "SW" && b.height > ceiling - 2.5 && !holes.iter().any(|h| h.0 == b.refdes)).collect();
+    for b in reaching {
+        let d = ((b.rect[2] - b.rect[0]).min(b.rect[3] - b.rect[1]) * 0.6 + 1.0).max(3.0);
+        holes.push((b.refdes.clone(), [(b.rect[0] + b.rect[2]) / 2.0, (b.rect[1] + b.rect[3]) / 2.0], [d, d], true));
+        asm.notes.push(format!("{} gets a {:.1} mm hole in the lid, sized from its body; set it explicitly if its cap is a different size", b.refdes, d));
+    }
+    for b in bodies.iter().filter(|b| b.top && b.height > ceiling + 0.01 && !holes.iter().any(|h| h.0 == b.refdes)) {
+        problem(Severity::Error, "case-height", &b.refdes, format!("{} is {:.1} mm tall but the lid sits {:.1} mm above the board", b.refdes, b.height, ceiling));
+    }
+
+    // Space under the board.
+    let under = bodies.iter().filter(|b| !b.top).map(|b| b.height).fold(0.0, f64::max).max(board.mechanicals.iter().filter(|m| m.side == Side::Bottom).map(|m| mm(m.gap + m.size[2])).fold(0.0, f64::max));
+    let mut standoff = mm(spec.standoff).max(under + 0.5).max(3.0);
+
+    let thread_name = board.mount_holes.first().map(|m| m.thread.clone()).unwrap_or_else(|| "M2.5".into());
+    let Some(screw) = screw_spec(&thread_name, spec.lid_head) else {
+        problem(Severity::Error, "case-screw", "enclosure", format!("{thread_name} is not a known screw size"));
+        return Some(asm);
+    };
+    let (thread, head_d, head_h) = (mm(screw.thread), mm(screw.head_dia), mm(screw.head_height));
+    if board.mount_holes.len() < 2 {
+        problem(Severity::Error, "case-mounting", "enclosure", "The enclosure needs mounting holes in the board to hold it. Add at least two, ideally four near the corners.".into());
+    }
+    if board.mount_holes.iter().any(|m| m.thread != thread_name) {
+        problem(Severity::Warning, "case-screw", "enclosure", format!("Mounting holes use mixed screw sizes; the enclosure uses {thread_name} for all of them"));
+    }
+    let posts: Vec<[f64; 2]> = board.mount_holes.iter().map(|m| [mm(m.pos.x), mm(m.pos.y)]).collect();
+
+    let (ix0, iy0, ix1, iy1) = (-gap, -gap, w + gap, h + gap);
+    let inner = rounded_rect(ix0, iy0, ix1, iy1, r + gap);
+    let (ox0, oy0, ox1, oy1) = (ix0 - wall, iy0 - wall, ix1 + wall, iy1 + wall);
+    let outer = rounded_rect(ox0, oy0, ox1, oy1, r + gap + wall);
+
+    // Lid features shared by both styles.
+    let through = thread + 0.4 + spec.top.process.hole_allowance();
+    let mut lid_cuts: Vec<Region> = Vec::new();
+    if let Some(d) = display {
+        let rc = d.rect();
+        let inset = mm(spec.window_inset);
+        let (x0, y0, x1, y1) = (mm(rc.min.x) + inset, mm(rc.min.y) + inset, mm(rc.max.x) - inset, mm(rc.max.y) - inset);
+        if x1 - x0 > 2.0 && y1 - y0 > 2.0 {
+            lid_cuts.push(rounded_rect(x0, y0, x1, y1, 1.0));
+        }
+    }
+    for (_, c, size, round) in &holes {
+        lid_cuts.push(if *round { circle(c[0], c[1], size[0] / 2.0) } else { rect(c[0] - size[0] / 2.0, c[1] - size[1] / 2.0, c[0] + size[0] / 2.0, c[1] + size[1] / 2.0) });
+    }
+
+    let display_rect_mm = display.map(|d| { let rc = d.rect(); [mm(rc.min.x), mm(rc.min.y), mm(rc.max.x), mm(rc.max.y)] });
+    let mut opened_refs: Vec<String> = Vec::new();
+    let mut lid_height = ceiling;
+    let screw_name = |len: f64, head: ScrewHead| format!("{thread_name} x {len:.0} mm {} screw", head_name(head));
+
+    match spec.style {
+        CaseStyle::Shell => {
+            let lid_top = ceiling + lid;
+            // Pick the screw first: the space under the board grows until a
+            // standard length reaches the tray with at least 3 mm of thread.
+            let pocket = spec.top.process != Process::LaserCut && lid >= head_h + 0.8 && spec.lid_head != ScrewHead::None;
+            let seat = if pocket && spec.lid_head != ScrewHead::Countersunk { lid_top - head_h } else { lid_top };
+            let grip = if spec.lid_head == ScrewHead::Countersunk { lid } else { seat - ceiling } + ceiling + t;
+            let length = SCREW_LENGTHS.iter().find(|l| **l >= grip + 3.0).copied();
+            if let Some(len) = length {
+                let need = len - grip + 0.6;
+                if need > standoff + 1e-6 {
+                    asm.notes.push(format!("Space under the board raised from {standoff:.1} to {need:.1} mm so a standard {len:.0} mm screw fits"));
+                    standoff = need;
+                }
+            }
+            let (floor_top, floor_bot) = (-t - standoff, -t - standoff - floor);
+
+            // Tray: floor, walls, a boss under each mounting hole.
+            let mut tray = vec![
+                Feature { add: true, z0: floor_bot, z1: floor_top, region: outer.clone() },
+                Feature { add: true, z0: floor_top, z1: ceiling, region: outer.difference(&inner) },
+            ];
+            let boss_r = thread / 2.0 + 1.8;
+            let pilot = match spec.bottom.process {
+                Process::Cnc => tap_drill(thread),
+                _ => thread * 0.85,
+            };
+            for p in &posts {
+                tray.push(Feature { add: true, z0: floor_top, z1: -t, region: circle(p[0], p[1], boss_r) });
+                tray.push(Feature { add: false, z0: floor_top, z1: -t, region: circle(p[0], p[1], pilot / 2.0) });
+            }
+            // Wall openings for connectors and anything else named.
+            let mut opened: Vec<(String, f64)> = spec.openings.iter().map(|o| (o.refdes.clone(), mm(o.margin))).collect();
+            if spec.auto_openings {
+                let at_edge: Vec<String> = bodies
+                    .iter()
+                    .filter(|b| b.prefix == "J" && !opened.iter().any(|o| o.0 == b.refdes))
+                    .filter(|b| b.rect[0].min(w - b.rect[2]).min(b.rect[1]).min(h - b.rect[3]) <= 1.5)
+                    .map(|b| b.refdes.clone())
+                    .collect();
+                opened.extend(at_edge.into_iter().map(|r| (r, 0.6)));
+            }
+            opened_refs = opened.iter().map(|o| o.0.clone()).collect();
+            for (refdes, margin) in &opened {
+                let Some(b) = bodies.iter().find(|b| &b.refdes == refdes) else {
+                    problem(Severity::Error, "case-opening", refdes, format!("An opening names {refdes}, which is not on the board"));
+                    continue;
+                };
+                let d = [b.rect[0], w - b.rect[2], b.rect[1], h - b.rect[3]];
+                let side = (0..4).min_by(|a, c| d[*a].total_cmp(&d[*c])).unwrap();
+                if d[side] > 6.0 {
+                    problem(Severity::Warning, "case-opening", refdes, format!("{refdes} is {:.1} mm from the board edge, so its wall opening would be a deep tunnel", d[side]));
+                }
+                let cut = match side {
+                    0 => rect(ox0 - 1.0, b.rect[1] - margin, ix0 + 0.05, b.rect[3] + margin),
+                    1 => rect(ix1 - 0.05, b.rect[1] - margin, ox1 + 1.0, b.rect[3] + margin),
+                    2 => rect(b.rect[0] - margin, oy0 - 1.0, b.rect[2] + margin, iy0 + 0.05),
+                    _ => rect(b.rect[0] - margin, iy1 - 0.05, b.rect[2] + margin, oy1 + 1.0),
+                };
+                let (z0, z1) = if b.top { (-0.3, (b.height + margin).min(ceiling)) } else { ((-t - b.height - margin).max(floor_top), -t + 0.3) };
+                tray.push(Feature { add: false, z0, z1, region: cut });
+            }
+            asm.pieces.push(Piece { name: "Tray".into(), fab: spec.bottom.clone(), slabs: slabs(&tray), explode: -1.0 });
+
+            // Lid: a plate, with a post down to the board at each mounting hole when the process can make one.
+            let integral_posts = spec.top.process != Process::LaserCut && ceiling > 0.8;
+            let mut top = vec![Feature { add: true, z0: ceiling, z1: lid_top, region: outer.clone() }];
+            let post_r = through / 2.0 + 1.6;
+            for p in &posts {
+                if integral_posts {
+                    top.push(Feature { add: true, z0: 0.05, z1: ceiling, region: circle(p[0], p[1], post_r) });
+                }
+                top.push(Feature { add: false, z0: 0.0, z1: lid_top, region: circle(p[0], p[1], through / 2.0) });
+            }
+            for cut in &lid_cuts {
+                top.push(Feature { add: false, z0: ceiling, z1: lid_top, region: cut.clone() });
+            }
+            // Recess the heads when the lid is thick enough and the process can cut a pocket.
+            if pocket {
+                for p in &posts {
+                    if spec.lid_head == ScrewHead::Countersunk {
+                        // A cone, cut as four steps.
+                        for k in 0..4 {
+                            let (f0, f1) = (k as f64 / 4.0, (k + 1) as f64 / 4.0);
+                            let rad = through / 2.0 + (head_d / 2.0 + 0.15 - through / 2.0) * f1;
+                            top.push(Feature { add: false, z0: lid_top - head_h * (1.0 - f0), z1: lid_top - head_h * (1.0 - f1), region: circle(p[0], p[1], rad) });
+                        }
+                    } else {
+                        top.push(Feature { add: false, z0: lid_top - head_h, z1: lid_top, region: circle(p[0], p[1], head_d / 2.0 + 0.25) });
+                    }
+                }
+            } else if spec.lid_head == ScrewHead::Countersunk {
+                problem(Severity::Warning, "case-countersink", "Lid", format!("The lid is too thin or the process cannot cut a countersink for {thread_name}; the heads will stand proud. Use a thicker lid or a pan head."));
+            }
+            asm.pieces.push(Piece { name: "Lid".into(), fab: spec.top.clone(), slabs: slabs(&top), explode: 1.0 });
+
+            // One screw per hole clamps lid, board and tray together.
+            match length {
+                Some(len) => {
+                    for p in &posts {
+                        asm.fasteners.push(Fastener { pos: *p, thread: thread_name.clone(), head: spec.lid_head, seat: if spec.lid_head == ScrewHead::Countersunk { lid_top } else { seat }, down: true, length: len, explode: 2.0 });
+                    }
+                    if !posts.is_empty() {
+                        asm.hardware.push(Hardware { item: screw_name(len, spec.lid_head), qty: posts.len() });
+                    }
+                }
+                None => problem(Severity::Error, "case-screw-length", "enclosure", format!("The case needs a {thread_name} screw longer than {:.0} mm, which is not a standard length", grip + 3.0)),
+            }
+            if !integral_posts && !posts.is_empty() && ceiling > 0.8 {
+                // A flat lid cannot carry its own posts, so separate spacers hold it at the exact height.
+                let ring = posts.iter().fold(empty(), |acc, p| acc.union(&circle(p[0], p[1], post_r).difference(&circle(p[0], p[1], through / 2.0))));
+                if spec.bottom.process == Process::LaserCut {
+                    for p in &posts {
+                        asm.spacers.push(Spacer { pos: *p, z0: 0.0, z1: ceiling, radius: thread / 2.0 + 1.2, explode: 0.5 });
+                    }
+                    asm.hardware.push(Hardware { item: format!("{thread_name} clearance spacer, {ceiling:.1} mm, unthreaded"), qty: posts.len() });
+                } else {
+                    asm.pieces.push(Piece { name: "Lid spacers".into(), fab: spec.bottom.clone(), slabs: vec![Slab { z0: 0.0, z1: ceiling, region: ring }], explode: 0.5 });
+                    asm.notes.push(format!("The flat lid rests on {} spacers, {ceiling:.1} mm tall, made with the tray", posts.len()));
+                }
+            }
+            if spec.bottom.process == Process::Cnc {
+                asm.notes.push(format!("Tray bosses are drilled {:.2} mm for tapping {thread_name}", pilot));
+            } else {
+                asm.notes.push(format!("Tray bosses have {pilot:.2} mm pilot holes; {thread_name} screws cut their own thread in plastic. Use heat-set inserts if the case will be opened often."));
+            }
+            asm.size = [ox1 - ox0, oy1 - oy0, lid_top - floor_bot];
+        }
+        CaseStyle::Sandwich => {
+            // Standard spacer lengths decide the gaps.
+            let below = SPACER_LENGTHS.iter().find(|l| **l >= standoff - 0.01).copied().unwrap_or(standoff);
+            let above = SPACER_LENGTHS.iter().find(|l| **l >= ceiling - 0.01).copied().unwrap_or(ceiling);
+            if above - ceiling > 0.3 {
+                asm.notes.push(format!("Top plate sits on {above:.0} mm spacers, {:.1} mm above the ideal height", above - ceiling));
+            }
+            standoff = below;
+            let ceiling = above;
+            lid_height = ceiling;
+            let plate = outer.clone();
+            let hole_b = thread + 0.4 + spec.bottom.process.hole_allowance();
+            let mut bottom = vec![Feature { add: true, z0: -t - standoff - floor, z1: -t - standoff, region: plate.clone() }];
+            let mut top = vec![Feature { add: true, z0: ceiling, z1: ceiling + lid, region: plate }];
+            for p in &posts {
+                bottom.push(Feature { add: false, z0: -t - standoff - floor, z1: -t - standoff, region: circle(p[0], p[1], hole_b / 2.0) });
+                top.push(Feature { add: false, z0: ceiling, z1: ceiling + lid, region: circle(p[0], p[1], through / 2.0) });
+            }
+            for cut in &lid_cuts {
+                top.push(Feature { add: false, z0: ceiling, z1: ceiling + lid, region: cut.clone() });
+            }
+            asm.pieces.push(Piece { name: "Bottom plate".into(), fab: spec.bottom.clone(), slabs: slabs(&bottom), explode: -1.0 });
+            asm.pieces.push(Piece { name: "Top plate".into(), fab: spec.top.clone(), slabs: slabs(&top), explode: 1.0 });
+            let head = if spec.lid_head == ScrewHead::Countersunk { ScrewHead::Pan } else { spec.lid_head };
+            if spec.lid_head == ScrewHead::Countersunk {
+                asm.notes.push("Flat sheet cannot take a countersink, so the plates use pan head screws".into());
+            }
+            let (top_len, bot_len) = (SCREW_LENGTHS.iter().find(|l| **l >= lid + 3.0).copied().unwrap_or(6.0), SCREW_LENGTHS.iter().find(|l| **l >= floor + 3.0).copied().unwrap_or(6.0));
+            for p in &posts {
+                asm.spacers.push(Spacer { pos: *p, z0: -t - standoff, z1: -t, radius: thread / 2.0 + 1.4, explode: -0.5 });
+                asm.spacers.push(Spacer { pos: *p, z0: 0.0, z1: ceiling, radius: thread / 2.0 + 1.4, explode: 0.5 });
+                asm.fasteners.push(Fastener { pos: *p, thread: thread_name.clone(), head, seat: ceiling + lid, down: true, length: top_len, explode: 2.0 });
+                asm.fasteners.push(Fastener { pos: *p, thread: thread_name.clone(), head, seat: -t - standoff - floor, down: false, length: bot_len, explode: -2.0 });
+            }
+            if !posts.is_empty() {
+                asm.hardware.push(Hardware { item: format!("{thread_name} threaded hex standoff, female-female, {below:.0} mm"), qty: posts.len() });
+                asm.hardware.push(Hardware { item: format!("{thread_name} threaded hex standoff, female-female, {above:.0} mm"), qty: posts.len() });
+                if (top_len - bot_len).abs() < 0.01 {
+                    asm.hardware.push(Hardware { item: screw_name(top_len, head), qty: posts.len() * 2 });
+                } else {
+                    asm.hardware.push(Hardware { item: screw_name(top_len, head), qty: posts.len() });
+                    asm.hardware.push(Hardware { item: screw_name(bot_len, head), qty: posts.len() });
+                }
+            }
+            asm.notes.push("A sandwich case leaves the sides open: nothing shields the board edge".into());
+            asm.size = [ox1 - ox0, oy1 - oy0, ceiling + lid + t + standoff + floor];
+        }
+    }
+
+    // Rules of each fabrication process.
+    let mut problem = |severity, check: &'static str, subject: &str, message: String| asm.problems.push(Problem { severity, check, subject: subject.to_string(), message });
+    for (piece, thickness, is_wall) in asm.pieces.iter().flat_map(|p| {
+        let plate = if p.explode < 0.0 { floor } else { lid };
+        [(p, plate, false), (p, wall, true)]
+    }) {
+        let shell_piece = !piece.is_flat();
+        if is_wall && !(shell_piece && piece.explode < 0.0) {
+            continue;
+        }
+        let what = if is_wall { "wall" } else { "plate" };
+        let least = piece.fab.process.min_wall();
+        if thickness < least - 1e-6 {
+            problem(Severity::Error, "case-thickness", &piece.name, format!("{}: {thickness:.1} mm {what} is thinner than {} can make reliably ({least:.1} mm)", piece.name, piece.fab.process.label().to_lowercase()));
+        }
+    }
+    for piece in &asm.pieces {
+        match piece.fab.process {
+            Process::LaserCut => {
+                if !piece.is_flat() {
+                    problem(Severity::Error, "case-process", &piece.name, format!("{} has walls or bosses, which cannot be cut from flat sheet. Print or mill it, or use the sandwich style.", piece.name));
+                } else {
+                    let th = piece.slabs[0].z1 - piece.slabs[0].z0;
+                    if !SHEET_THICKNESSES.iter().any(|s| (s - th).abs() < 0.01) {
+                        problem(Severity::Warning, "case-stock", &piece.name, format!("{}: {th:.1} mm is not a common sheet thickness (1.5, 2, 3, 4, 5, 6, 8 mm)", piece.name));
+                    }
+                }
+            }
+            Process::Cnc => {
+                if !piece.is_flat() && r + gap < 1.5 {
+                    problem(Severity::Warning, "case-corner", &piece.name, format!("{}: inside corners of {:.1} mm radius need a cutter smaller than 3 mm; a radius of 1.5 mm or more is cheaper to mill", piece.name, r + gap));
+                }
+            }
+            Process::Print3d => {}
+        }
+    }
+    // A button under a closed lid cannot be pressed.
+    if asm.pieces.iter().any(|p| p.explode > 0.0) {
+        for b in bodies.iter().filter(|b| b.top && b.prefix == "SW" && !holes.iter().any(|h| h.0 == b.refdes)) {
+            let at_wall = opened_refs.iter().any(|r| r == &b.refdes);
+            let under_display = display_rect_mm.is_some_and(|d| b.rect[0] < d[2] && b.rect[2] > d[0] && b.rect[1] < d[3] && b.rect[3] > d[1]);
+            if !at_wall && !under_display {
+                problem(Severity::Warning, "case-access", &b.refdes, format!("{} is {:.1} mm tall and the lid is {:.1} mm above the board, with no hole over it: it cannot be pressed. Add a lid hole with a cap or plunger, or use a taller button.", b.refdes, b.height, lid_height));
+            }
+        }
+    }
+    // Posts and bosses must not land on parts.
+    let display_rect = display.map(|d| d.rect());
+    for (hole, p) in board.mount_holes.iter().zip(&posts) {
+        let reach = thread / 2.0 + 1.9;
+        let hit = |rc: [f64; 4]| p[0] + reach > rc[0] && p[0] - reach < rc[2] && p[1] + reach > rc[1] && p[1] - reach < rc[3];
+        for b in bodies.iter().filter(|b| hit(b.rect)) {
+            problem(Severity::Error, "case-post", &b.refdes, format!("{} is in the way of the enclosure post at {}", b.refdes, hole.name));
+        }
+        if let Some(d) = display_rect.filter(|d| hit([mm(d.min.x), mm(d.min.y), mm(d.max.x), mm(d.max.y)])) {
+            let _ = d;
+            problem(Severity::Error, "case-post", &hole.name, format!("The enclosure post at {} passes through the display; move the hole clear of it", hole.name));
+        }
+    }
+    Some(asm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{MountHole, ScrewHead};
+    use crate::geom::mm;
+
+    fn spec(style: CaseStyle, top: Process) -> EnclosureSpec {
+        EnclosureSpec {
+            style,
+            wall: mm(2.0),
+            floor: mm(2.0),
+            lid: mm(3.0),
+            clearance: mm(0.5),
+            standoff: mm(4.0),
+            headroom: mm(1.0),
+            lid_head: ScrewHead::Socket,
+            bottom: Fabrication { process: Process::Print3d, material: "PETG".into(), color: "black".into() },
+            top: Fabrication { process: top, material: if top == Process::LaserCut { "acrylic".into() } else { "PETG".into() }, color: "clear".into() },
+            window_inset: mm(1.5),
+            auto_openings: true,
+            openings: vec![],
+            lid_holes: vec![],
+            why: String::new(),
+        }
+    }
+
+    fn board() -> Board {
+        let mut b = crate::blocks::demo_board(&crate::parts::Library::builtin()).unwrap();
+        for (i, (x, y)) in [(3.5, 3.5), (30.5, 3.5), (3.5, 15.0), (30.5, 12.0)].iter().enumerate() {
+            b.mount_holes.push(MountHole { name: format!("H{}", i + 1), pos: Pt::mm(*x, *y), thread: "M2.5".into(), head: ScrewHead::None, length: mm(6.0), side: Side::Top });
+        }
+        b
+    }
+
+    #[test]
+    fn slab_stack_adds_and_subtracts() {
+        let s = slabs(&[
+            Feature { add: true, z0: 0.0, z1: 2.0, region: rect(0.0, 0.0, 10.0, 10.0) },
+            Feature { add: true, z0: 2.0, z1: 5.0, region: rect(0.0, 0.0, 10.0, 10.0).difference(&rect(1.0, 1.0, 9.0, 9.0)) },
+            Feature { add: false, z0: 3.0, z1: 4.0, region: rect(-1.0, 4.0, 2.0, 6.0) },
+        ]);
+        assert_eq!(s.len(), 4);
+        assert!((s[0].region.unsigned_area() - 100.0).abs() < 1e-6);
+        assert!((s[1].region.unsigned_area() - 36.0).abs() < 1e-6);
+        assert!((s[2].region.unsigned_area() - 34.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shell_encloses_the_board_and_opens_for_usb() {
+        let mut b = board();
+        b.enclosure = Some(spec(CaseStyle::Shell, Process::Print3d));
+        let a = build(&b).unwrap();
+        assert_eq!(a.pieces.len(), 2);
+        let tray = &a.pieces[0];
+        let bb = tray.bounds();
+        // 34 x 50 board, 0.5 clearance, 2 mm wall.
+        assert!((bb[3] - bb[0] - 39.0).abs() < 1e-6 && (bb[4] - bb[1] - 55.0).abs() < 1e-6, "{bb:?}");
+        // The USB-C connector at the bottom edge gets a notch: some wall band has less area than a full ring.
+        let ring = rounded_rect(-2.5, -2.5, 36.5, 52.5, 4.5).difference(&rounded_rect(-0.5, -0.5, 34.5, 50.5, 2.5)).unsigned_area();
+        assert!(tray.slabs.iter().any(|s| s.z0 >= -0.31 && s.region.unsigned_area() < ring - 10.0));
+        assert_eq!(a.fasteners.len(), 4);
+        assert!(a.hardware[0].item.starts_with("M2.5 x "));
+        let errors: Vec<_> = a.problems.iter().filter(|p| p.severity == Severity::Error).map(|p| &p.message).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(tray.volume_mm3() > 1000.0);
+    }
+
+    #[test]
+    fn mesh_is_a_closed_shell() {
+        let mut b = board();
+        b.enclosure = Some(spec(CaseStyle::Shell, Process::Print3d));
+        for piece in build(&b).unwrap().pieces {
+            let tris = piece.mesh();
+            // Divergence theorem: a closed, outward-facing mesh encloses the piece's volume.
+            let vol: f64 = tris
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]);
+                    (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
+                })
+                .sum();
+            let want = piece.volume_mm3();
+            assert!((vol - want).abs() / want < 0.01, "{}: mesh {vol:.1} vs solid {want:.1}", piece.name);
+        }
+    }
+
+    #[test]
+    fn laser_cut_tray_is_rejected_but_laser_lid_is_fine() {
+        let mut b = board();
+        let mut s = spec(CaseStyle::Shell, Process::LaserCut);
+        b.enclosure = Some(s.clone());
+        let a = build(&b).unwrap();
+        assert!(!a.problems.iter().any(|p| p.check == "case-process"), "{:?}", a.problems);
+        assert!(a.pieces[1].is_flat());
+        // A flat lid cannot carry posts, so made-to-length spacers come with the tray.
+        assert!(a.pieces.iter().any(|p| p.name == "Lid spacers" && p.is_flat()));
+        s.bottom.process = Process::LaserCut;
+        b.enclosure = Some(s);
+        assert!(build(&b).unwrap().problems.iter().any(|p| p.check == "case-process"));
+    }
+
+    #[test]
+    fn sandwich_uses_standard_spacers() {
+        let mut b = board();
+        b.enclosure = Some(spec(CaseStyle::Sandwich, Process::LaserCut));
+        let a = build(&b).unwrap();
+        assert!(a.pieces.iter().all(Piece::is_flat));
+        assert_eq!(a.spacers.len(), 8);
+        assert_eq!(a.fasteners.len(), 8);
+    }
+
+    #[test]
+    fn no_mounting_holes_is_an_error() {
+        let mut b = crate::blocks::demo_board(&crate::parts::Library::builtin()).unwrap();
+        b.enclosure = Some(spec(CaseStyle::Shell, Process::Print3d));
+        assert!(build(&b).unwrap().problems.iter().any(|p| p.check == "case-mounting"));
+    }
+}

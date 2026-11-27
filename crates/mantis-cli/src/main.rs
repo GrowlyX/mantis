@@ -7,7 +7,7 @@ use mantis_fab::{ExportOptions, export_pcbway, pricing};
 use mantis_agent::{Agent, AgentEvent, ModelChoice, Session};
 use mantis_core::geom::to_mm;
 use std::sync::{Arc, Mutex};
-use mantis_render::{Camera, RenderOptions, ViewMode, build_scene, render};
+use mantis_render::{Camera, CaseView, RenderOptions, SceneOptions, ViewMode, build_scene, render};
 use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
@@ -151,7 +151,9 @@ fn main() -> Result<()> {
             let mode = if flat { ViewMode::Layout } else { ViewMode::Realistic };
             let mut models = mantis_fab::models::ModelStore::new();
             mantis_fab::models::load_for_board(&b, &mut models, true);
-            let scene = build_scene(&b, mode, &models);
+            let case = if args.iter().any(|a| a == "--ghost") { CaseView::Ghost } else if args.iter().any(|a| a == "--no-case") { CaseView::Hidden } else { CaseView::Closed };
+            let explode = if args.iter().any(|a| a == "--explode") { 14.0 } else { 0.0 };
+            let scene = build_scene(&b, &SceneOptions { mode, case, explode }, &models);
             let mut cam = Camera::fit(to_mm(b.outline.w) as f32, to_mm(b.outline.h) as f32, w as f32 / h as f32, flat);
             if let Some(i) = args.iter().position(|a| a == "--yaw") {
                 cam.yaw = args[i + 1].parse()?;
