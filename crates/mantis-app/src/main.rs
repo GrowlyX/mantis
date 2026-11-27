@@ -1,23 +1,26 @@
 //! Mantis: describe a board, watch it take shape, order it from PCBWay.
 
+mod assets;
+mod projects;
 mod snapshot;
+mod transcript;
 mod viewport;
 mod workspace;
 
-use gpui::{App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
 use mantis_agent::Session;
 use mantis_core::{Board, Library, blocks, route};
 use std::path::PathBuf;
 use workspace::{DeleteSelection, Deselect, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, Quit, RotateSelection, Undo, Workspace};
 
-/// Open the board named on the command line, or the reference design.
+/// Open the project named on the command line, else the one open last time, else the most
+/// recent one, else the reference design.
 fn open_session() -> anyhow::Result<Session> {
     let path = match std::env::args().nth(1) {
         Some(p) => PathBuf::from(p),
-        None => {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-            home.join("Mantis/ESP32-C3 dev board.mantis")
-        }
+        None => workspace::last_project()
+            .or_else(|| projects::list(&projects::home()).into_iter().next().map(|p| p.path))
+            .unwrap_or_else(|| projects::home().join("ESP32-C3 dev board.mantis")),
     };
     let board = if path.join("board.json").exists() {
         Board::load(&path)?
@@ -44,7 +47,7 @@ fn main() {
     };
     // A snapshot run must not take the keyboard from whoever is using this Mac.
     let quiet = std::env::var_os("MANTIS_SNAPSHOT").is_some();
-    Application::new().with_assets(mantis_ui::Assets).run(move |cx: &mut App| {
+    Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
         // Fonts, the kit's keys and its theme. The window sets light or dark once it knows its appearance.
         mantis_ui::init(cx, mantis_ui::Mode::Dark);
         cx.bind_keys([KeyBinding::new("cmd-z", Undo, Some("Workspace")), KeyBinding::new("cmd-q", Quit, None)]);
@@ -67,7 +70,9 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Mantis".into()), ..Default::default() }),
+            // No bar of its own: the window's buttons sit in the top band, beside the sidebar's
+            // control and the logo.
+            titlebar: Some(TitlebarOptions { title: Some("Mantis".into()), appears_transparent: true, traffic_light_position: Some(point(px(workspace::LIGHTS_X), px(workspace::LIGHTS_Y))) }),
             window_min_size: Some(size(px(900.), px(600.))),
             focus: !quiet,
             ..Default::default()

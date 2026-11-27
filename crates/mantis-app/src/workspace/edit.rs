@@ -112,7 +112,7 @@ impl Workspace {
 
     /// Take hold of the selected object, if the pointer is on it.
     pub(super) fn begin_grab(&mut self, pos: Point<Pixels>, subject: Pick) -> Option<Grab> {
-        if self.busy || !Self::movable(subject) || subject != self.view.borrow().selected {
+        if self.busy() || !Self::movable(subject) || subject != self.view.borrow().selected {
             return None;
         }
         let s = self.session.lock().ok()?;
@@ -254,7 +254,7 @@ impl Workspace {
 
     /// Run `f` as one undoable edit, then save.
     fn change(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Board) -> anyhow::Result<()>) {
-        if self.busy {
+        if self.busy() {
             return;
         }
         if let Ok(mut s) = self.session.lock() {

@@ -296,9 +296,15 @@ fn main() -> Result<()> {
                 prompt,
                 &session,
                 Arc::new(|e| match e {
-                    AgentEvent::Text(t) => println!("{t}"),
-                    AgentEvent::ToolStart { name } => println!("  > {name}"),
-                    AgentEvent::ToolDone { name, ok, summary } => println!("  {} {name} {summary}", if ok { "ok" } else { "FAILED" }),
+                    AgentEvent::Text(t) => {
+                        print!("{t}");
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                    }
+                    // The model's reasoning goes to the other stream, so the reply can be piped on its own.
+                    AgentEvent::Thinking(t) => eprint!("{t}"),
+                    AgentEvent::ToolInput { .. } => {}
+                    AgentEvent::ToolStart { name, .. } => println!("\n  > {name}"),
+                    AgentEvent::ToolDone { name, ok, summary, .. } => println!("  {} {name} {summary}", if ok { "ok" } else { "FAILED" }),
                     AgentEvent::Error(e) => println!("error: {e}"),
                     AgentEvent::BoardChanged | AgentEvent::Done => {}
                 }),

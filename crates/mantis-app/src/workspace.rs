@@ -1,46 +1,49 @@
-//! The main window: chat on the left, the live board on the right.
+//! The main window: projects down the left, the conversation in the middle,
+//! the live board on the right.
 
+use crate::projects;
+use crate::transcript::{Call, Chat, Part, Step, Turn, Working};
 use crate::viewport::Viewport;
 use futures::StreamExt;
 use gpui::{
     App, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent,
-    Subscription, Window, actions, prelude::*,
+    Subscription, Window, actions, prelude::*, px,
 };
-use mantis_ui::{MessageScrollerHandle, Mode, ResizableHandle, ResizablePanel, ResizablePanelGroup, Submitted, TextInput, Toast};
 use mantis_agent::{Agent, AgentEvent, ModelChoice, Session};
 use mantis_core::board::Layer;
 use mantis_core::check::{Severity, TIERS};
 use mantis_core::geom::to_mm;
-use mantis_core::route;
+use mantis_core::{Board, route};
 use mantis_fab::{ExportOptions, bom, export_pcbway, pricing};
 use mantis_render::{CaseView, Pick, ViewMode};
-use std::cell::RefCell;
-use std::path::PathBuf;
+use mantis_ui::{Changed, MessageScrollerHandle, Mode, Submitted, TextInput, Textarea, Toast, tween};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-mod chat;
 mod edit;
+mod markdown;
 mod panel;
+mod shell;
+mod sidebar;
 mod stage;
+mod thread;
+mod ui;
+
+use thread::Effort;
+
+/// The band across the top of the window. It holds the window's own buttons, the sidebar's
+/// control and the logo, then each column's title, and it is what the window is dragged by.
+const BAND: f32 = 44.;
+/// Where the window's close, minimise and zoom buttons are put, and how much room they take.
+pub const LIGHTS_X: f32 = 16.;
+pub const LIGHTS_Y: f32 = 14.;
+const LIGHTS_WIDTH: f32 = 52.;
 
 actions!(mantis, [Undo, Quit, DeleteSelection, RotateSelection, Deselect, NudgeLeft, NudgeRight, NudgeUp, NudgeDown]);
-
-#[derive(Clone, Copy, PartialEq)]
-enum ToolState {
-    Running,
-    Ok,
-    Failed,
-}
-
-enum Item {
-    User(String),
-    Assistant(String),
-    Tool { name: String, state: ToolState, summary: String },
-    Error(String),
-    Exported { dir: PathBuf, zip: PathBuf, files: usize },
-    Link(String),
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -60,18 +63,37 @@ struct Drag {
     grab: Option<edit::Grab>,
 }
 
-pub struct Workspace {
+/// A project that has been opened this run: its design, and the agent working on it.
+/// One stays loaded when another is opened, so a turn can finish in the background.
+#[derive(Clone)]
+struct Loaded {
     session: Arc<Mutex<Session>>,
     agent: Arc<Mutex<Option<Agent>>>,
+    /// Set to end the running turn.
+    stop: Arc<AtomicBool>,
+}
+
+pub struct Workspace {
+    /// The project that is open, and what is loaded for it.
+    path: PathBuf,
+    session: Arc<Mutex<Session>>,
+    agent: Arc<Mutex<Option<Agent>>>,
+    stop: Arc<AtomicBool>,
+    /// Every project opened this run, the open one included, and each one's conversation.
+    loaded: HashMap<PathBuf, Loaded>,
+    chats: HashMap<PathBuf, Chat>,
+    /// What the sidebar lists.
+    projects: Vec<projects::Entry>,
     has_key: bool,
     key_error: Option<String>,
-    items: Vec<Item>,
-    busy: bool,
-    /// Set to end the running turn after its current step.
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    input: Entity<TextInput>,
+    input: Entity<Textarea>,
     /// The field the API key is pasted into before there is one.
     key_input: Entity<TextInput>,
+    search_input: Entity<TextInput>,
+    rename_input: Entity<TextInput>,
+    /// A message typed while a turn was running, sent once it has stopped.
+    queued: Option<(PathBuf, String)>,
+    effort: Effort,
     view: Rc<RefCell<Viewport>>,
     tab: Tab,
     drag: Option<Drag>,
@@ -89,6 +111,29 @@ pub struct Workspace {
     param_generation: u64,
     /// How many background runs of the CAD program are under way.
     rebuilding: usize,
+    // The sidebar.
+    sidebar_collapsed: bool,
+    searching: bool,
+    renaming: Option<PathBuf>,
+    /// The project the right-click menu is about, and the one waiting on "Delete this project?".
+    menu_project: Option<PathBuf>,
+    pending_delete: Option<PathBuf>,
+    /// The row under the pointer, which the sliding highlight follows.
+    hovered_row: Option<(sidebar::Rail, usize)>,
+    last_row_top: Cell<f32>,
+    sidebar_width: Cell<f32>,
+    // The board panel.
+    board_open: bool,
+    /// The board has the whole window and the conversation is out of the way.
+    board_wide: bool,
+    /// The width the panel was dragged to; an even split until it is.
+    board_width: Option<f32>,
+    resizing: Option<shell::Resize>,
+    panel_width_now: Rc<Cell<f32>>,
+    /// How tall the composer is, which the transcript keeps clear under its last turn.
+    dock_height: Rc<Cell<f32>>,
+    /// The reply and the kind of copy last taken from it, so its button can show a tick.
+    copied: Option<(usize, u8, std::time::Instant)>,
     _subs: Vec<Subscription>,
 }
 
@@ -100,6 +145,23 @@ pub fn scripted_mode() -> Option<Mode> {
         "theme=dark" => Some(Mode::Dark),
         _ => None,
     })
+}
+
+/// True for a run that only takes a picture, which must leave what is saved alone.
+fn scripted() -> bool {
+    std::env::var_os("MANTIS_SNAPSHOT").is_some() || std::env::var_os("MANTIS_STATE").is_some()
+}
+
+/// Where the window's layout is remembered between runs.
+fn layout_path() -> Option<PathBuf> {
+    Some(mantis_agent::config_path()?.with_file_name("window.json"))
+}
+
+/// The project to open when none is named: the one open last time, if it is still there.
+pub fn last_project() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(layout_path()?).ok()?;
+    let saved: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(PathBuf::from(saved["project"].as_str()?)).filter(|p| p.join("board.json").exists())
 }
 
 /// A colour as the three bytes the board renderer takes.
@@ -132,48 +194,10 @@ fn chosen(cx: &Context<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut 
     move |window, cx| act((), window, cx)
 }
 
-fn tool_label(name: &str) -> &'static str {
-    match name {
-        "get_board" => "Read board",
-        "list_blocks" => "List blocks",
-        "search_parts" => "Search parts",
-        "get_part" => "Read part",
-        "add_part" => "Add part",
-        "connect" => "Connect",
-        "remove_component" => "Remove",
-        "read_datasheet" => "Datasheet",
-        "add_mechanical" => "Add item",
-        "add_mount_hole" => "Add hole",
-        "cad" => "CAD",
-        "add_wire" => "Add wire",
-        "remove_wire" => "Remove wire",
-        "remove_mount_hole" => "Remove hole",
-        "remove_mechanical" => "Remove item",
-        "set_pin_role" => "Pin role",
-        "auto_place" => "Place",
-        "add_block" => "Add block",
-        "remove_block" => "Remove block",
-        "move_component" => "Move",
-        "set_board" => "Board",
-        "set_intent" => "Intent",
-        "connect_pin" => "Connect",
-        "inspect" => "Inspect",
-        "autoroute" => "Route",
-        "run_checks" => "Check",
-        "waive_check" => "Waive",
-        "quote" => "Quote",
-        "refresh_prices" => "Prices",
-        "export_pcbway" => "Export",
-        "undo" => "Undo",
-        _ => "Tool",
-    }
-}
-
 impl Workspace {
     pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let key = mantis_agent::anthropic_key();
         let has_key = key.is_some();
-        // Both fields sit inside an input group, which draws the field around them.
         let bare = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut input = TextInput::new(placeholder, window, cx);
@@ -181,28 +205,61 @@ impl Workspace {
                 input
             })
         };
-        let input = bare("Describe a board or ask about a part", window, cx);
-        let key_input = bare("sk-ant-...", window, cx);
+        // One line tall until more is typed, then up to 200 points before it scrolls.
+        let input = cx.new(|cx| {
+            let mut input = Textarea::new("Describe a board or ask about a part", window, cx);
+            input.bare = true;
+            input.submit_on_enter = true;
+            input.min_height = px(40.);
+            input.max_height = Some(px(200.));
+            input
+        });
+        let key_input = bare("Paste an Anthropic API key", window, cx);
+        let search_input = bare("Search projects", window, cx);
+        let rename_input = bare("", window, cx);
+        let rename_focus = rename_input.focus_handle(cx);
         let subs = vec![
             cx.subscribe(&input, |this, _, ev: &Submitted, cx| this.submit(ev.0.clone(), cx)),
+            // What is typed decides whether the button sends or stops.
+            cx.subscribe(&input, |_, _, _: &Changed, cx| cx.notify()),
             cx.subscribe(&key_input, |this, _, ev: &Submitted, cx| this.save_key(ev.0.clone(), cx)),
+            cx.subscribe(&search_input, |_, _, _: &Changed, cx| cx.notify()),
+            cx.subscribe(&rename_input, |this, _, ev: &Submitted, cx| this.commit_rename(ev.0.clone(), cx)),
+            // Leaving the name keeps it, as pressing Return does.
+            cx.on_blur(&rename_focus, window, |this, _, cx| {
+                let text = this.rename_input.read(cx).text().to_string();
+                this.commit_rename(text, cx);
+            }),
             cx.observe_window_appearance(window, |_, window, cx| {
                 if scripted_mode().is_none() {
                     mantis_ui::set_mode(cx, mantis_ui::mode_for(window.appearance()));
                 }
             }),
         ];
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ws = Workspace {
+        let path = session.path.clone().unwrap_or_else(|| projects::home().join("Untitled.mantis"));
+        let chat = Chat::load(&path);
+        let stop = Arc::new(AtomicBool::new(false));
+        let first = Loaded {
             session: Arc::new(Mutex::new(session)),
-            agent: Arc::new(Mutex::new(key.map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone())))),
+            agent: Arc::new(Mutex::new(key.map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_transcript(chat.spoken())))),
             stop,
+        };
+        let mut ws = Workspace {
+            path: path.clone(),
+            session: first.session.clone(),
+            agent: first.agent.clone(),
+            stop: first.stop.clone(),
+            loaded: HashMap::from([(path.clone(), first)]),
+            chats: HashMap::from([(path, chat)]),
+            projects: Vec::new(),
             has_key,
             key_error: None,
-            items: Vec::new(),
-            busy: false,
             input,
             key_input,
+            search_input,
+            rename_input,
+            queued: None,
+            effort: Effort::Standard,
             view: Rc::new(RefCell::new(Viewport::new())),
             tab: Tab::Checks,
             drag: None,
@@ -215,43 +272,335 @@ impl Workspace {
             param_edits: Default::default(),
             param_generation: 0,
             rebuilding: 0,
+            sidebar_collapsed: false,
+            searching: false,
+            renaming: None,
+            menu_project: None,
+            pending_delete: None,
+            hovered_row: None,
+            last_row_top: Cell::new(0.),
+            sidebar_width: Cell::new(sidebar::EXPANDED),
+            board_open: true,
+            board_wide: false,
+            board_width: None,
+            resizing: None,
+            panel_width_now: Rc::new(Cell::new(0.)),
+            dock_height: Rc::new(Cell::new(72.)),
+            copied: None,
             _subs: subs,
         };
         eprintln!("mantis: drawing with {}", ws.view.borrow().renderer());
-        let fetched = ws.view.borrow().fetched.clone();
-        // Boards saved by an older build get their parts' models and datasheets attached.
-        {
-            let (session, done) = (ws.session.clone(), fetched.clone());
-            std::thread::spawn(move || {
-                let Ok(board) = session.lock().map(|s| s.board.clone()) else { return };
-                let upgraded = pricing::upgrade_parts(&board);
-                if upgraded.is_empty() {
-                    return;
-                }
-                if let Ok(mut s) = session.lock() {
-                    let _ = s.edit(|b, _| {
-                        for p in upgraded {
-                            b.parts.insert(p.mpn.clone(), p);
-                        }
-                        Ok(())
-                    });
-                    let _ = s.save();
-                }
-                done.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
-        }
+        ws.load_layout();
+        ws.refresh_projects();
+        ws.upgrade_parts();
+        // Parts' models and datasheets arrive in the background, and the list of projects
+        // follows what is on disk.
         cx.spawn(async move |this, cx| {
+            let mut ticks = 0u32;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
-                if fetched.swap(false, std::sync::atomic::Ordering::SeqCst) && this.update(cx, |_, cx| cx.notify()).is_err() {
+                ticks += 1;
+                let alive = this.update(cx, |this, cx| {
+                    let fetched = this.view.borrow().fetched.swap(false, Ordering::SeqCst);
+                    if ticks.is_multiple_of(8) {
+                        let before = std::mem::take(&mut this.projects);
+                        this.refresh_projects();
+                        if before != this.projects {
+                            cx.notify();
+                        }
+                    }
+                    if fetched {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
                     return;
                 }
             }
         })
         .detach();
-        let mut ws = ws;
         ws.apply_scripted_state(window, cx);
         ws
+    }
+
+    /// Boards saved by an older build get their parts' models and datasheets attached.
+    fn upgrade_parts(&self) {
+        let (session, done) = (self.session.clone(), self.view.borrow().fetched.clone());
+        std::thread::spawn(move || {
+            let Ok(board) = session.lock().map(|s| s.board.clone()) else { return };
+            let upgraded = pricing::upgrade_parts(&board);
+            if upgraded.is_empty() {
+                return;
+            }
+            if let Ok(mut s) = session.lock() {
+                let _ = s.edit(|b, _| {
+                    for p in upgraded {
+                        b.parts.insert(p.mpn.clone(), p);
+                    }
+                    Ok(())
+                });
+                let _ = s.save();
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+    }
+
+    // The open project's conversation ---------------------------------------------------
+
+    fn chat(&self) -> &Chat {
+        self.chats.get(&self.path).expect("the open project has a conversation")
+    }
+
+    fn chat_mut(&mut self) -> &mut Chat {
+        self.chats.entry(self.path.clone()).or_default()
+    }
+
+    /// A turn is running in the open project.
+    fn busy(&self) -> bool {
+        self.chat().busy
+    }
+
+    fn working_mut(&mut self, turn: usize, part: usize) -> Option<&mut Working> {
+        match self.chat_mut().turns.get_mut(turn)? {
+            Turn::Assistant { parts, .. } => match parts.get_mut(part)? {
+                Part::Working(work) => Some(work),
+                Part::Text(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn call_mut(&mut self, turn: usize, part: usize, step: usize, index: usize) -> Option<&mut Call> {
+        match self.working_mut(turn, part)?.steps.get_mut(step)? {
+            Step::Tools(calls) => calls.get_mut(index),
+            Step::Thought(_) => None,
+        }
+    }
+
+    fn set_effort(&mut self, effort: Effort) {
+        self.effort = effort;
+        self.save_layout();
+    }
+
+    // The window's layout, kept between runs ----------------------------------------------
+
+    fn load_layout(&mut self) {
+        if scripted() {
+            return;
+        }
+        let Some(saved) = layout_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return };
+        self.sidebar_collapsed = saved["sidebar_collapsed"].as_bool().unwrap_or(false);
+        self.board_open = saved["board_open"].as_bool().unwrap_or(true);
+        self.board_wide = saved["board_wide"].as_bool().unwrap_or(false) && self.board_open;
+        self.board_width = saved["board_width"].as_f64().map(|w| w as f32);
+        self.effort = match saved["effort"].as_str() {
+            Some("Fast") => Effort::Fast,
+            Some("Max") => Effort::Max,
+            _ => Effort::Standard,
+        };
+    }
+
+    fn save_layout(&self) {
+        if scripted() {
+            return;
+        }
+        let Some(path) = layout_path() else { return };
+        let saved = serde_json::json!({
+            "sidebar_collapsed": self.sidebar_collapsed,
+            "board_open": self.board_open,
+            "board_wide": self.board_wide,
+            "board_width": self.board_width,
+            "effort": self.effort.label(),
+            "project": self.path,
+        });
+        let _ = path.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(path, saved.to_string());
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.searching = false;
+        self.hovered_row = None;
+        self.save_layout();
+    }
+
+    // Projects -------------------------------------------------------------------------
+
+    fn refresh_projects(&mut self) {
+        self.projects = projects::list(&projects::home());
+        // A project opened from somewhere else is still listed while it is open.
+        if !self.projects.iter().any(|p| p.path == self.path) {
+            self.projects.insert(0, projects::Entry { title: projects::title_of(&self.path), modified: std::time::SystemTime::now(), path: self.path.clone() });
+        }
+    }
+
+    fn set_searching(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = open;
+        if open {
+            window.focus(&self.search_input.focus_handle(cx));
+        } else {
+            self.search_input.update(cx, |input, cx| input.clear(cx));
+        }
+    }
+
+    /// Load a project, or find it if it has been opened before.
+    fn load(&mut self, path: &Path) -> anyhow::Result<Loaded> {
+        if let Some(loaded) = self.loaded.get(path) {
+            return Ok(loaded.clone());
+        }
+        let session = Session::new(Board::load(path)?, Some(path.to_path_buf()));
+        let chat = Chat::load(path);
+        let stop = Arc::new(AtomicBool::new(false));
+        // The agent picks the conversation up from what was said, without the working behind it.
+        let agent = mantis_agent::anthropic_key().map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_transcript(chat.spoken()));
+        let loaded = Loaded { session: Arc::new(Mutex::new(session)), agent: Arc::new(Mutex::new(agent)), stop };
+        self.loaded.insert(path.to_path_buf(), loaded.clone());
+        self.chats.insert(path.to_path_buf(), chat);
+        Ok(loaded)
+    }
+
+    fn open_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if path == self.path {
+            return;
+        }
+        let loaded = match self.load(&path) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                Toast::error("Could not open the project").description(format!("{e:#}")).show(cx);
+                return;
+            }
+        };
+        (self.session, self.agent, self.stop) = (loaded.session, loaded.agent, loaded.stop);
+        self.path = path;
+        self.chat_mut().unseen = false;
+        // The board view, its selection and the transcript's place all belong to the project.
+        self.view = Rc::new(RefCell::new(Viewport::new()));
+        self.scroller = MessageScrollerHandle::new();
+        self.drag = None;
+        self.menu_target = Pick::None;
+        self.param_edits.clear();
+        self.renaming = None;
+        self.copied = None;
+        self.input.update(cx, |input, cx| input.clear(cx));
+        self.upgrade_parts();
+        self.save_layout();
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match projects::create(&projects::home(), "Untitled") {
+            Ok(path) => {
+                self.refresh_projects();
+                self.open_project(path, window, cx);
+            }
+            Err(e) => drop(Toast::error("Could not start a project").description(format!("{e:#}")).show(cx)),
+        }
+    }
+
+    fn begin_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let title = projects::title_of(&path);
+        self.rename_input.update(cx, |input, cx| input.set_text(&title, cx));
+        self.renaming = Some(path);
+        window.focus(&self.rename_input.focus_handle(cx));
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, title: String, cx: &mut Context<Self>) {
+        let Some(path) = self.renaming.take() else { return };
+        if title.trim().is_empty() || title.trim() == projects::title_of(&path) {
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.move_project(&path, &title) {
+            Toast::error("Could not rename the project").description(format!("{e:#}")).show(cx);
+        }
+        cx.notify();
+    }
+
+    /// Give a project a new name: its folder, and everything here that knows it by the old one.
+    fn move_project(&mut self, path: &Path, title: &str) -> anyhow::Result<PathBuf> {
+        if self.chats.get(path).is_some_and(|c| c.busy) {
+            anyhow::bail!("Wait for the turn to finish, or stop it");
+        }
+        let to = projects::rename(path, title)?;
+        if let Some(loaded) = self.loaded.remove(path) {
+            if let Ok(mut s) = loaded.session.lock() {
+                s.path = Some(to.clone());
+                s.board.name = projects::title_of(&to);
+                let _ = s.save();
+            }
+            self.loaded.insert(to.clone(), loaded);
+        }
+        if let Some(chat) = self.chats.remove(path) {
+            self.chats.insert(to.clone(), chat);
+        }
+        if self.path == path {
+            self.path = to.clone();
+            self.save_layout();
+        }
+        self.refresh_projects();
+        Ok(to)
+    }
+
+    fn delete_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chats.get(&path).is_some_and(|c| c.busy) {
+            Toast::error("Could not delete the project").description("Wait for the turn to finish, or stop it").show(cx);
+            return;
+        }
+        if path == self.path {
+            // Something else has to be open: the next project, or a new one if this was the last.
+            let next = self.projects.iter().map(|p| p.path.clone()).find(|p| *p != path);
+            match next.map(Ok).unwrap_or_else(|| projects::create(&projects::home(), "Untitled")) {
+                Ok(next) => self.open_project(next, window, cx),
+                Err(e) => {
+                    Toast::error("Could not delete the project").description(format!("{e:#}")).show(cx);
+                    return;
+                }
+            }
+            if self.path == path {
+                return;
+            }
+        }
+        match projects::trash(&path) {
+            Ok(()) => {
+                self.loaded.remove(&path);
+                self.chats.remove(&path);
+            }
+            Err(e) => drop(Toast::error("Could not delete the project").description(format!("{e:#}")).show(cx)),
+        }
+        self.refresh_projects();
+    }
+
+    /// A conversation that has been read, with thinking, calls, an answer and what followed it.
+    fn sample_chat() -> Vec<Turn> {
+        use crate::transcript::CallState;
+        let call = |name: &str, input: serde_json::Value, state: CallState, summary: &str, detail: &str| Call { name: name.into(), input: Some(input), state, summary: summary.into(), detail: detail.into(), open: false };
+        vec![
+            Turn::User("What is R3 for, and is this board ready to order?".into()),
+            Turn::Assistant {
+                parts: vec![
+                    Part::Working(Working::of(
+                        vec![
+                            Step::Thought("**Reading the board**\n\nR3 sits between +3V3 and EN on U2, so it is almost certainly the enable pull-up. I will confirm that from the part data and then run the checks.".into()),
+                            Step::Tools(vec![
+                                call("inspect", serde_json::json!({"target": "R3"}), CallState::Ok, "R3", "{\n  \"ref\": \"R3\",\n  \"part\": \"0402WGF1002TCE\",\n  \"value\": \"10k\",\n  \"nets\": [\"+3V3\", \"EN\"]\n}"),
+                                call("run_checks", serde_json::json!({}), CallState::Ok, "0 errors, 1 warnings", "{\n  \"errors\": 0,\n  \"warnings\": 1\n}"),
+                                call("add_block", serde_json::json!({"kind": "i2c_sensor"}), CallState::Failed, "unknown block kind i2c_sensor", "unknown block kind i2c_sensor"),
+                            ]),
+                        ],
+                        12_400,
+                    )),
+                    Part::Text(
+                        "**R3 is a 10k pull-up** from `+3V3` to the `EN` pin on U2. With C5 it holds the chip in reset until the 3.3 V rail has settled.\n\nThe checks report 0 errors and 1 warning:\n\n- `IO20` on U2 is not connected to anything.\n- Every supply rail is within its part's rating.\n\n### Before you order\n\n1. Decide whether `IO20` should be left open.\n2. Export the package and upload it.\n\n| Ref | Value | Role |\n| --- | --- | --- |\n| R3 | 10k | EN pull-up |\n| C5 | 1 µF | Reset delay |\n\n```js\nconst pullUp = 10e3; // ohms\n```"
+                            .into(),
+                    ),
+                ],
+                error: None,
+            },
+            Turn::Exported { dir: PathBuf::from("/tmp"), zip: PathBuf::from("/tmp/x.zip"), files: 14 },
+            Turn::Link("https://www.pcbway.com/orderonline.aspx?id=1234".into()),
+        ]
     }
 
     /// Test hook: `MANTIS_STATE` puts the window into a known state and
@@ -311,7 +660,6 @@ impl Workspace {
                     })
                     .detach();
                 }
-                Some(("busy", _)) => self.busy = true,
                 // Move a component by hand, through the same code a drag ends with.
                 Some(("drag", spec)) => {
                     let mut it = spec.split(':');
@@ -325,19 +673,80 @@ impl Workspace {
                 }
                 Some(("mode", "copper")) => self.view.borrow_mut().set_mode(ViewMode::Layout),
                 Some(("ask", text)) => self.submit(text.to_string(), cx),
-                Some(("chat", "sample")) => {
+                Some(("sidebar", "collapsed")) => self.sidebar_collapsed = true,
+                Some(("board", "hidden")) => self.board_open = false,
+                Some(("board", "wide")) => self.board_wide = true,
+                Some(("board", width)) => self.board_width = width.parse().ok(),
+                Some(("search", text)) => {
+                    self.searching = true;
+                    self.search_input.update(cx, |input, cx| input.set_text(text, cx));
+                }
+                Some(("rename", _)) => {
+                    let path = self.path.clone();
+                    self.begin_rename(path, window, cx);
+                }
+                Some(("delete", _)) => self.pending_delete = Some(self.path.clone()),
+                Some(("draft", text)) => self.input.update(cx, |input, cx| input.set_text(&text.replace("\\n", "\n"), cx)),
+                // The conversation in each state it passes through. `sample` has been read; the
+                // others are a turn under way: nothing back yet, thinking, calling tools, writing.
+                Some(("chat", state)) => {
+                    use crate::transcript::CallState;
                     self.has_key = true;
-                    self.items = vec![
-                        Item::User("What is R3 for, and is this board ready to order?".into()),
-                        Item::Tool { name: "inspect".into(), state: ToolState::Ok, summary: "R3".into() },
-                        Item::Tool { name: "run_checks".into(), state: ToolState::Ok, summary: "0 errors, 1 warnings".into() },
-                        Item::Tool { name: "add_block".into(), state: ToolState::Failed, summary: "unknown block kind i2c_sensor".into() },
-                        Item::Tool { name: "cad".into(), state: ToolState::Running, summary: String::new() },
-                        Item::Assistant("R3 is a 10k pull-up from +3V3 to the EN pin on U2. With C5 it holds the chip in reset until the 3.3 V rail has settled.\n\nThe checks report 0 errors and 1 warning: IO20 on U2 is not connected to anything.".into()),
-                        Item::Exported { dir: PathBuf::from("/tmp"), zip: PathBuf::from("/tmp/x.zip"), files: 14 },
-                        Item::Error("The model stopped responding: connection reset by peer".into()),
-                        Item::Link("https://www.pcbway.com/orderonline.aspx?id=1234".into()),
-                    ];
+                    let mut turns = Self::sample_chat();
+                    let chat = self.chat_mut();
+                    match state {
+                        "empty" => turns.clear(),
+                        "open" => {
+                            if let Some(Turn::Assistant { parts, .. }) = turns.get_mut(1)
+                                && let Some(Part::Working(work)) = parts.first_mut()
+                            {
+                                work.open = true;
+                                if let Some(Step::Tools(calls)) = work.steps.get_mut(1) {
+                                    calls[0].open = true;
+                                }
+                            }
+                        }
+                        "waiting" => {
+                            turns.truncate(1);
+                            chat.busy = true;
+                        }
+                        "thinking" | "calling" | "writing" => {
+                            turns.truncate(1);
+                            chat.turns = turns;
+                            chat.busy = true;
+                            chat.apply(AgentEvent::Thinking("**Reading the board**\n\nR3 sits between +3V3 and EN on U2, so it is almost certainly the enable pull-up. I will confirm that from the part data and then run the checks to see what still stands between this board and an order.".into()));
+                            if state != "thinking" {
+                                chat.apply(AgentEvent::ToolInput { name: "inspect".into(), input: serde_json::json!({"target": "R3"}) });
+                                chat.apply(AgentEvent::ToolDone { name: "inspect".into(), ok: true, summary: "R3".into(), detail: "R3".into() });
+                                chat.apply(AgentEvent::ToolStart { id: "t2".into(), name: "run_checks".into() });
+                            }
+                            if state == "writing" {
+                                chat.apply(AgentEvent::ToolDone { name: "run_checks".into(), ok: true, summary: "0 errors, 1 warnings".into(), detail: String::new() });
+                                chat.apply(AgentEvent::Text("R3 is a 10k pull-up from +3V3 to the EN pin on U2. With C5 it holds the chip in reset until".into()));
+                            }
+                            if state == "calling"
+                                && let Some(Turn::Assistant { parts, .. }) = chat.turns.last_mut()
+                                && let Some(Part::Working(work)) = parts.first_mut()
+                            {
+                                work.open = true;
+                            }
+                            turns = std::mem::take(&mut chat.turns);
+                        }
+                        "failed" => {
+                            turns.truncate(2);
+                            if let Some(Turn::Assistant { parts, error }) = turns.get_mut(1) {
+                                parts.truncate(1);
+                                *error = Some("The model request failed: connection reset by peer".into());
+                                if let Some(Part::Working(work)) = parts.first_mut()
+                                    && let Some(Step::Tools(calls)) = work.steps.get_mut(1)
+                                {
+                                    calls[1].state = CallState::Stopped;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.chat_mut().turns = turns;
                 }
                 _ => {}
             }
@@ -425,8 +834,8 @@ impl Workspace {
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let field = if self.has_key { &self.input } else { &self.key_input };
-        window.focus(&field.focus_handle(cx));
+        let field = if self.has_key { self.input.focus_handle(cx) } else { self.key_input.focus_handle(cx) };
+        window.focus(&field);
     }
 
     // Selection ----------------------------------------------------------------
@@ -533,7 +942,13 @@ impl Workspace {
         }
         match mantis_agent::save_anthropic_key(&text) {
             Ok(()) => {
-                *self.agent.lock().unwrap() = Some(Agent::new(ModelChoice::default(), text).with_cancel(self.stop.clone()));
+                // Every project opened so far gets an agent; none can be mid-turn without a key.
+                for (path, loaded) in &self.loaded {
+                    let spoken = self.chats.get(path).map(Chat::spoken).unwrap_or_default();
+                    if let Ok(mut agent) = loaded.agent.try_lock() {
+                        *agent = Some(Agent::new(ModelChoice::default(), text.clone()).with_cancel(loaded.stop.clone()).with_transcript(spoken));
+                    }
+                }
                 self.has_key = true;
                 self.key_error = None;
                 self.key_input.update(cx, |i, cx| i.clear(cx));
@@ -545,68 +960,106 @@ impl Workspace {
 
     fn submit(&mut self, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
-        if text.is_empty() || self.busy {
-            return;
-        }
-        if !self.has_key {
+        if text.is_empty() || !self.has_key {
             return;
         }
         self.input.update(cx, |i, cx| i.clear(cx));
+        if self.busy() {
+            // Sending while an answer is being written stops it and asks this instead.
+            self.stop.store(true, Ordering::SeqCst);
+            self.queued = Some((self.path.clone(), text));
+            cx.notify();
+            return;
+        }
+        // A project still called Untitled takes its name from what is first asked of it.
+        if projects::title_of(&self.path).starts_with("Untitled") && self.chat().turns.is_empty() && !scripted() {
+            let title = projects::safe_title(&text);
+            let path = self.path.clone();
+            if !title.is_empty() {
+                let _ = self.move_project(&path, &title);
+            }
+        }
         let sent = match self.selection_context() {
             Some(ctx) => format!("{ctx}\n{text}"),
             None => text.clone(),
         };
-        self.items.push(Item::User(text));
-        self.busy = true;
-        self.scroller.scroll_to_end(true);
+        let path = self.path.clone();
+        self.start_turn(path, text, sent, cx);
+    }
+
+    /// Run one turn in a project, which need not stay the open one while it runs.
+    fn start_turn(&mut self, path: PathBuf, shown: String, sent: String, cx: &mut Context<Self>) {
+        let Some(loaded) = self.loaded.get(&path).cloned() else { return };
+        let chat = self.chats.entry(path.clone()).or_default();
+        chat.turns.push(Turn::User(shown));
+        chat.busy = true;
+        if path == self.path {
+            self.scroller.scroll_to_end(true);
+        }
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<AgentEvent>();
-        let (agent, session) = (self.agent.clone(), self.session.clone());
+        let effort = self.effort.level();
         std::thread::spawn(move || {
-            let Ok(mut guard) = agent.lock() else { return };
+            let Ok(mut guard) = loaded.agent.lock() else { return };
             let Some(a) = guard.as_mut() else { return };
+            a.effort = effort.to_string();
             let events = tx.clone();
-            if let Err(e) = a.run_turn(&sent, &session, Arc::new(move |ev| drop(events.unbounded_send(ev)))) {
+            if let Err(e) = a.run_turn(&sent, &loaded.session, Arc::new(move |ev| drop(events.unbounded_send(ev)))) {
                 let _ = tx.unbounded_send(AgentEvent::Error(format!("{e:#}")));
             }
-            if let Ok(s) = session.lock() {
+            if let Ok(s) = loaded.session.lock() {
                 let _ = s.save();
             }
         });
         cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.next().await {
-                if this.update(cx, |this, cx| this.on_agent_event(ev, cx)).is_err() {
+                let project = path.clone();
+                if this.update(cx, |this, cx| this.on_agent_event(&project, ev, cx)).is_err() {
                     return;
                 }
             }
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.end_turn(path, cx));
         })
         .detach();
         cx.notify();
     }
 
-    fn on_agent_event(&mut self, ev: AgentEvent, cx: &mut Context<Self>) {
-        match ev {
-            AgentEvent::Text(t) => self.items.push(Item::Assistant(t.trim().to_string())),
-            AgentEvent::ToolStart { name } => self.items.push(Item::Tool { name, state: ToolState::Running, summary: String::new() }),
-            AgentEvent::ToolDone { name, ok, summary } => {
-                let done = if ok { ToolState::Ok } else { ToolState::Failed };
-                match self.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { name: n, state: ToolState::Running, .. } if *n == name)) {
-                    Some(Item::Tool { state, summary: s, .. }) => {
-                        *state = done;
-                        *s = summary;
-                    }
-                    _ => self.items.push(Item::Tool { name, state: done, summary }),
-                }
-            }
-            AgentEvent::Error(e) => self.items.push(Item::Error(e)),
-            AgentEvent::BoardChanged | AgentEvent::Done => {}
+    fn on_agent_event(&mut self, path: &Path, ev: AgentEvent, cx: &mut Context<Self>) {
+        // Being stopped is how a turn ends when asked to, not something that went wrong with it.
+        let stopped = matches!(&ev, AgentEvent::Error(e) if e.starts_with("Stopped"));
+        if let Some(chat) = self.chats.get_mut(path)
+            && !stopped
+        {
+            chat.apply(ev);
         }
-        self.scroller.scroll_to_end(true);
         cx.notify();
+    }
+
+    fn end_turn(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let elsewhere = path != self.path;
+        if let Some(chat) = self.chats.get_mut(&path) {
+            chat.finish();
+            chat.unseen = elsewhere;
+            let _ = chat.save(&path);
+        }
+        self.refresh_projects();
+        if let Some((project, text)) = self.queued.take_if(|(project, _)| *project == path) {
+            let sent = match self.selection_context().filter(|_| !elsewhere) {
+                Some(ctx) => format!("{ctx}\n{text}"),
+                None => text.clone(),
+            };
+            self.start_turn(project, text, sent, cx);
+        }
+        cx.notify();
+    }
+
+    /// Add something that happened to the open conversation, and keep it.
+    fn note(&mut self, turn: Turn) {
+        let path = self.path.clone();
+        let chat = self.chat_mut();
+        chat.turns.push(turn);
+        let _ = chat.save(&path);
+        self.scroller.scroll_to_end(true);
     }
 
     // Board actions --------------------------------------------------------------
@@ -638,7 +1091,7 @@ impl Workspace {
         match export_pcbway(&board, &dir, &ExportOptions::default()) {
             Ok(r) => {
                 cx.reveal_path(&r.gerber_zip);
-                self.items.push(Item::Exported { dir: r.dir, zip: r.gerber_zip, files: r.gerber_files.len() + 3 + r.mechanical.len() });
+                self.note(Turn::Exported { dir: r.dir, zip: r.gerber_zip, files: r.gerber_files.len() + 3 + r.mechanical.len() });
             }
             Err(e) => {
                 // The reasons are the failing checks, so show them.
@@ -646,7 +1099,6 @@ impl Workspace {
                 Toast::error("Could not export").description(format!("{e:#}")).show(cx);
             }
         }
-        self.scroller.scroll_to_end(true);
         cx.notify();
     }
 
@@ -663,11 +1115,10 @@ impl Workspace {
                 match result {
                     Ok(url) => {
                         cx.open_url(&url);
-                        this.items.push(Item::Link(url));
+                        this.note(Turn::Link(url));
                     }
                     Err(e) => drop(Toast::error("Could not upload").description(format!("{e:#}")).show(cx)),
                 }
-                this.scroller.scroll_to_end(true);
                 cx.notify();
             });
         })
@@ -675,7 +1126,7 @@ impl Workspace {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.busy {
+        if !self.busy() {
             self.session.lock().unwrap().undo();
             cx.notify();
         }
@@ -720,7 +1171,7 @@ impl Workspace {
     /// held point starts at, which is the plane it is dragged in.
     fn grab_wire(&mut self, pos: Point<Pixels>) -> Option<f32> {
         let Pick::Wire(wi) = self.view.borrow().pick_at(pos) else { return None };
-        if self.busy {
+        if self.busy() {
             return None;
         }
         let s = self.session.lock().ok()?;
@@ -860,29 +1311,21 @@ impl Render for Workspace {
         if self.view.borrow_mut().animating() {
             window.request_animation_frame();
         }
-        let right = ResizablePanelGroup::vertical("right")
-            .size_full()
-            .panel(ResizablePanel::new().default_size(70.).min_size(35.).child(self.stage(cx)))
-            .handle(ResizableHandle::new())
-            .panel(ResizablePanel::new().default_size(30.).min_size(12.).child(self.panel(cx)));
-        // The conversation opens about 400 points wide whatever the window's width, and can be
-        // dragged between 300 points and half the window.
-        let width = f32::from(window.viewport_size().width).max(600.);
-        let share = |points: f32| (points / width * 100.).min(50.);
-        let panes = ResizablePanelGroup::horizontal("main")
-            .size_full()
-            .panel(ResizablePanel::new().default_size(share(400.)).min_size(share(300.)).max_size(50.).child(self.chat(cx)))
-            .handle(ResizableHandle::new())
-            .panel(ResizablePanel::new().default_size(100. - share(400.)).child(right));
         mantis_ui::root(cx)
             .size_full()
             .flex()
             .track_focus(&self.focus)
             .key_context("Workspace")
             .on_action(cx.listener(Self::undo))
+            // A drag of the board panel's edge is followed wherever the pointer goes.
+            .on_mouse_move(cx.listener(Self::resize_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.resize_end(cx)))
+            .when(self.resizing.is_some(), |d| d.cursor_col_resize())
             // Takes no room; it is what lets a toast show from anywhere.
             .child(mantis_ui::toaster(cx))
-            .child(panes)
+            .child(self.shell(window, cx))
+            .child(self.sidebar_control(window, cx))
             .child(self.upload_dialog(cx))
+            .child(self.delete_dialog(cx))
     }
 }

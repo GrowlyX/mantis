@@ -1,0 +1,243 @@
+//! The window's three columns: the rail, the conversation under its title,
+//! and the board in a panel that can be widened, filled or put away.
+
+use super::ui::Ink;
+use super::*;
+use gpui::{AnyElement, FontWeight, SharedString, div, px, relative};
+use mantis_ui::{ChatText, Icon, ResizableHandle, ResizablePanel, ResizablePanelGroup};
+
+/// The board panel is never narrower than this, and never leaves the conversation less than `MIN_CHAT`.
+const MIN_PANEL: f32 = 320.;
+const MIN_CHAT: f32 = 380.;
+/// Dragging this far past the widest split gives the board the whole window.
+const FULL_OVERSHOOT: f32 = 96.;
+
+/// A drag of the divider between the conversation and the board.
+#[derive(Clone, Copy)]
+pub(super) struct Resize {
+    /// How far inside the panel's edge the pointer took hold.
+    grab: f32,
+}
+
+impl Workspace {
+    /// The widest the board panel may be dragged in a window this wide.
+    fn widest_panel(&self, window: &Window) -> f32 {
+        let shared = f32::from(window.viewport_size().width) - self.sidebar_width.get();
+        (shared - MIN_CHAT).max(MIN_PANEL)
+    }
+
+    /// The board panel's width as it is drawn, if it has been set by hand.
+    fn panel_width(&self, window: &Window) -> Option<f32> {
+        self.board_width.map(|w| w.clamp(MIN_PANEL, self.widest_panel(window)))
+    }
+
+    pub(super) fn resize_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(resize) = self.resizing else { return };
+        if ev.pressed_button.is_none() {
+            self.resize_end(cx);
+            return;
+        }
+        let asked = f32::from(window.viewport_size().width) - (f32::from(ev.position.x) - resize.grab);
+        let widest = self.widest_panel(window);
+        self.board_width = Some(asked.clamp(MIN_PANEL, widest));
+        self.board_wide = asked >= widest + FULL_OVERSHOOT;
+        cx.notify();
+    }
+
+    pub(super) fn resize_end(&mut self, cx: &mut Context<Self>) {
+        if self.resizing.take().is_some() {
+            self.save_layout();
+            cx.notify();
+        }
+    }
+
+    /// The conversation's title bar: which project this is, and the way back to the board when it is put away.
+    fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let ink = Ink::of(cx);
+        let width = f32::from(window.viewport_size().width);
+        let gutter: f32 = if width >= 1024. { 32. } else if width >= 640. { 24. } else { 16. };
+        // With the rail folded away, the title starts after the window's buttons and the rail's control.
+        let start = gutter.max(self.band_start(window) + 28. + 12. - self.sidebar_width.get());
+        let title: SharedString = crate::projects::title_of(&self.path).into();
+        let show_board = div()
+            .id("show-board")
+            .flex()
+            .flex_none()
+            .size(px(28.))
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .text_color(ink.ink3)
+            .cursor_pointer()
+            .hover(|s| s.bg(ink.hover2).text_color(ink.ink))
+            .tooltip(mantis_ui::tooltip("Show the board"))
+            .on_click(click(cx, |this, _, _| {
+                this.board_open = true;
+                this.save_layout();
+            }))
+            .child(Icon::new("layout-sidebar-right").size(px(18.)));
+        div()
+            .id("band")
+            .on_click(|ev, window, _| {
+                if ev.click_count() == 2 {
+                    window.titlebar_double_click();
+                }
+            })
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .h(px(BAND))
+            .w_full()
+            .pl(px(start))
+            .pr(px(gutter.min(16.)))
+            .child(div().flex().flex_col().flex_1().min_w_0().text_size(px(15.)).line_height(px(18.75)).font_weight(FontWeight::BOLD).child(ChatText::new(title).truncate()))
+            .when(!self.board_open, |d| d.child(show_board))
+            .into_any_element()
+    }
+
+    /// What can be done with the board, at the right of its panel's title.
+    fn board_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ink = Ink::of(cx);
+        let testable = self.session.lock().map(|s| s.board.enclosure.is_some() || s.board.cad.is_some() || !s.board.mechanicals.is_empty()).unwrap_or(false);
+        let way = self.view.borrow().play.as_ref().map(|p| p.run);
+        let round = |id: &'static str| div().id(id).flex().flex_none().items_center().justify_center().h(px(32.)).rounded_full().text_color(ink.ink2).cursor_pointer().hover(|s| s.bg(ink.hover).text_color(ink.ink));
+        // A narrow panel keeps the icons and lets the words go.
+        let roomy = self.panel_width_now.get() >= 560.;
+        let text = |id: &'static str, label: &'static str, icon: &'static str| {
+            let button = round(id).child(Icon::new(icon).size(px(15.)));
+            if roomy { button.gap(px(8.)).px(px(12.)).child(div().text_size(px(12.)).line_height(px(18.)).child(label)) } else { button.w(px(32.)).tooltip(mantis_ui::tooltip(label)) }
+        };
+        let icon = |id: &'static str, icon: &'static str, tip: &'static str| round(id).w(px(32.)).tooltip(mantis_ui::tooltip(tip)).child(Icon::new(icon).size(px(16.)));
+        let mut row = div().flex().flex_none().items_center().gap(px(4.));
+        if let Some(way) = way {
+            // While a gravity test is replayed, the actions are to watch it again or leave it.
+            row = row.child(text("replay", "Replay", "refresh").on_click(click(cx, move |this, _, _| this.view.borrow_mut().show_way(way)))).child(text("done", "Done", "check").on_click(click(cx, |this, _, _| this.view.borrow_mut().stop_play())));
+        } else {
+            row = row
+                .when(testable, |d| d.child(text("gravity", "Gravity", "arrow-down").on_click(click(cx, |this, _, cx| this.gravity(None, cx)))))
+                .child(text("fit", "Fit", "zoom-scan").on_click(click(cx, |this, _, _| this.view.borrow_mut().refit())))
+                .child(text("route", "Route", "route").on_click(click(cx, |this, _, cx| this.route(cx))))
+                .child(text("export", "Export", "file-export").on_click(click(cx, |this, _, cx| this.export(cx))));
+        }
+        let wide = self.board_wide;
+        row.child(icon("widen", if wide { "arrows-minimize" } else { "arrows-maximize" }, if wide { "Show the conversation" } else { "Fill the window" }).on_click(click(cx, |this, _, _| {
+            this.board_wide = !this.board_wide;
+            this.save_layout();
+        })))
+        .child(icon("hide-board", "x", "Hide the board").on_click(click(cx, |this, _, _| {
+            this.board_open = false;
+            this.board_wide = false;
+            this.save_layout();
+        })))
+        .into_any_element()
+    }
+
+    /// The divider at the panel's left edge: drag to resize, press twice to go back to an even split.
+    fn divider(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ink = Ink::of(cx);
+        let dragging = self.resizing.is_some();
+        div()
+            .id("board-divider")
+            .group("board-divider")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-2.))
+            .w(px(9.))
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    if ev.click_count >= 2 {
+                        this.board_width = None;
+                        this.board_wide = false;
+                        this.resizing = None;
+                        this.save_layout();
+                    } else {
+                        // Hold of the edge is taken where it is drawn, so it does not jump to the pointer.
+                        let width = this.panel_width_now.get();
+                        let edge = f32::from(window.viewport_size().width) - width;
+                        this.resizing = Some(Resize { grab: f32::from(ev.position.x) - edge });
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(div().w(px(2.)).h_full().rounded_full().when(dragging, |d| d.bg(ink.ring)).when(!dragging, |d| d.group_hover("board-divider", |s| s.bg(ink.line_strong))))
+            .into_any_element()
+    }
+
+    /// The board in its panel: a title with the actions, the view, and the checks under it.
+    fn board_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let ink = Ink::of(cx);
+        let name: SharedString = self.session.lock().map(|s| s.board.name.clone()).unwrap_or_default().into();
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .h(px(BAND))
+            .pl(px(16.))
+            .pr(px(8.))
+            .border_b_1()
+            .border_color(ink.line)
+            .child(div().flex().flex_col().flex_1().min_w_0().text_size(px(14.)).line_height(px(21.)).font_weight(FontWeight::SEMIBOLD).text_color(ink.ink).child(ChatText::new(name).truncate()))
+            .child(self.board_actions(cx));
+        let body = ResizablePanelGroup::vertical("board")
+            .size_full()
+            .panel(ResizablePanel::new().default_size(70.).min_size(35.).child(self.stage(cx)))
+            .handle(ResizableHandle::new())
+            .panel(ResizablePanel::new().default_size(30.).min_size(12.).child(self.panel(cx)));
+        let panel = div().relative().flex().flex_col().min_w_0().h_full().bg(ink.canvas);
+        // Filling the window it has no neighbour to divide from; beside the conversation it takes
+        // the width it was dragged to, or half of what the rail leaves, up to 58% of the window.
+        let panel = if self.board_wide {
+            panel.flex_1()
+        } else {
+            let panel = panel.border_l_1().border_color(ink.line);
+            match self.panel_width(window) {
+                Some(width) => panel.flex_none().w(px(width)),
+                None => panel.flex_1().max_w(relative(0.58)),
+            }
+        };
+        // Where the panel's edge is, for a drag that starts on it.
+        let now = self.panel_width_now.clone();
+        let measure = gpui::canvas(
+            move |bounds: gpui::Bounds<Pixels>, window, _| {
+                let width = f32::from(bounds.size.width);
+                if (width - now.get()).abs() > 0.5 {
+                    now.set(width);
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        panel.child(measure).child(header).child(div().flex().flex_col().flex_1().min_h_0().child(body)).when(!self.board_wide, |d| d.child(self.divider(cx))).into_any_element()
+    }
+
+    /// Everything in the window.
+    pub(super) fn shell(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // The rail first: the title beside it is placed by how wide the rail is this frame.
+        let rail = self.sidebar(window, cx).into_any_element();
+        let conversation = div().flex().flex_col().flex_1().min_w_0().h_full().child(self.header(window, cx)).child(div().flex().flex_col().flex_1().min_h_0().child(self.thread(window, cx)));
+        let showing_board = self.board_open;
+        div()
+            .flex()
+            .size_full()
+            .overflow_hidden()
+            .child(rail)
+            // The conversation steps aside while the board fills the window.
+            .when(!(showing_board && self.board_wide), |d| d.child(conversation))
+            .when(showing_board, |d| d.child(self.board_panel(window, cx)))
+            .into_any_element()
+    }
+}

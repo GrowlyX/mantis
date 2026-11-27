@@ -2,7 +2,7 @@
 
 Describe a circuit board in plain words, watch it take shape in 3D, and export a package you can order from PCBWay.
 
-Mantis is a native Mac app built entirely in Rust on [GPUI](https://www.gpui.rs). Chat is on the left; the live board is on the right, and you can click any part, pad or track to ask about it.
+Mantis is a native Mac app built entirely in Rust on [GPUI](https://www.gpui.rs). Projects are listed down the left, the conversation is in the middle and the live board is on the right, where you can click any part, pad or track to ask about it.
 
 ## Layout
 
@@ -13,14 +13,14 @@ Mantis is a native Mac app built entirely in Rust on [GPUI](https://www.gpui.rs)
 | `mantis-cad` | Programmatic CAD: a JavaScript modelling API on the OpenCascade kernel (booleans, fillets, chamfers, shells, lofts, sweeps, revolves, STEP), run in a worker process |
 | `mantis-sim` | Gravity test: every piece, screw and off-board item as a rigid body, joined only where a thread, a plug or a stated fixing joins them |
 | `mantis-render` | 3D renderer with per-pixel picking: Metal on macOS, with a CPU rasteriser as fallback and reference; runs headless |
-| `mantis-agent` | Claude Opus 5.5 design agent through `aisdk`, with typed board tools |
-| `mantis-app` | The GPUI app. Its whole interface is built from the Mantis UI kit (`GrowlyX/mantis-ui`, pinned by commit in `crates/mantis-app/Cargo.toml`); only the board view is drawn by Mantis itself |
+| `mantis-agent` | Claude Opus 5.5 design agent through `aisdk`, with typed board tools. Every turn is streamed: the reply, the model's summary of its reasoning and each tool call arrive as they are written |
+| `mantis-app` | The GPUI app. Its window follows the Breezy workspace: a rail of projects, the conversation in a column with its composer docked under it, and the board in a panel that can be resized, filled or put away. The conversation and the rail are drawn here, in `workspace/thread.rs` and `workspace/sidebar.rs`, at the sizes and timings of the Breezy web app; menus, dialogs, tabs, tables and toasts come from the Mantis UI kit (`GrowlyX/mantis-ui`, pinned by commit in `crates/mantis-app/Cargo.toml`) |
 | `mantis-cli` | The same pipeline without a window |
 
 ## Run
 
 ```sh
-cargo run --release -p mantis-app            # opens the reference board
+cargo run --release -p mantis-app            # opens the project that was open last
 cargo run --release -p mantis-app -- my.mantis
 scripts/bundle.sh                            # builds target/Mantis.app
 scripts/install-remote.sh <ssh host>         # installs it on another Mac
@@ -47,7 +47,7 @@ MANTIS_SNAPSHOT=out.png MANTIS_STATE=theme=light,tab=parts,chat=sample mantis bo
 MANTIS_SNAPSHOT=out.png MANTIS_DO='rclick@SW4;item@2' MANTIS_SIZE=900x600 mantis board.mantis
 ```
 
-`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model`, `select=REF`, `chat=sample`, `busy=1`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N` and `mode=copper`. `MANTIS_DO` takes steps separated by `;`: `click@x,y` and `rclick@x,y` in points from the top left of the content, `rclick@REF` on a component, `item@n` for the nth row of the menu that opened, and `wait@ms`. If the pictures come back black, the display is asleep: `caffeinate -d -u -t 600`.
+`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model`, `select=REF`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N`, `mode=copper`, `sidebar=collapsed`, `board=hidden|wide|<width>`, `search=<text>`, `rename=1`, `delete=1`, `draft=<text>` and `chat=` one of `sample`, `open`, `empty`, `failed`, or a turn under way: `waiting`, `thinking`, `calling`, `writing`. A run with `MANTIS_STATE` or `MANTIS_SNAPSHOT` set does not save the window's layout or rename a project. `MANTIS_DO` takes steps separated by `;`: `click@x,y` and `rclick@x,y` in points from the top left of the content, `rclick@REF` on a component, `item@n` for the nth row of the menu that opened, and `wait@ms`. If the pictures come back black, the display is asleep: `caffeinate -d -u -t 600`.
 
 ## Mechanical parts are programs
 

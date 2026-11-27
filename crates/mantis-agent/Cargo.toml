@@ -12,6 +12,7 @@ serde_json.workspace = true
 aisdk = { version = "0.6.14", features = ["anthropic"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 schemars = "1"
+futures = "0.3"
 mantis-core.workspace = true
 mantis-sim.workspace = true
 mantis-fab.workspace = true

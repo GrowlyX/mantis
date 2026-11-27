@@ -1,9 +1,9 @@
-//! The board view and what floats over it: the view switches, the actions,
-//! the card for what is selected, and the right-click menu.
+//! The board view and what floats over it: the view switches, the card for
+//! what is selected, and the right-click menu.
 
 use super::*;
 use gpui::{canvas, div, px};
-use mantis_ui::{Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardHeader, ContextMenu, Tabs, Theme};
+use mantis_ui::{Badge, BadgeVariant, Card, CardHeader, ContextMenu, Tabs, Theme};
 
 /// The six ways up a gravity test is replayed, as the switch names them.
 const WAYS: [&str; 6] = ["Upright", "Upside down", "Front", "Back", "Left", "Right"];
@@ -36,23 +36,6 @@ impl Workspace {
                     .child(Tabs::new("explode", ["Assembled", "Exploded"], usize::from(exploded)).on_change(on(cx, |this, i: usize, _, _| this.view.borrow_mut().exploded = i == 1)))
             },
         )
-    }
-
-    /// The actions at the top right.
-    fn actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let testable = self.session.lock().map(|s| s.board.enclosure.is_some() || s.board.cad.is_some() || !s.board.mechanicals.is_empty()).unwrap_or(false);
-        let way = self.view.borrow().play.as_ref().map(|p| p.run);
-        let quiet = |id: &'static str, label: &'static str, icon: &'static str| Button::new(id, label).variant(ButtonVariant::Secondary).size(ButtonSize::Sm).icon_start(icon);
-        let row = div().flex().items_center().gap(px(8.));
-        if let Some(way) = way {
-            return row
-                .child(quiet("replay", "Replay", "refresh").on_click(click(cx, move |this, _, _| this.view.borrow_mut().show_way(way))))
-                .child(Button::new("done", "Done").size(ButtonSize::Sm).on_click(click(cx, |this, _, _| this.view.borrow_mut().stop_play())));
-        }
-        row.when(testable, |d| d.child(quiet("gravity", "Gravity", "arrow-down").tooltip("Turn it each way up and see what comes loose").on_click(click(cx, |this, _, cx| this.gravity(None, cx)))))
-            .child(quiet("fit", "Fit", "zoom-scan").on_click(click(cx, |this, _, _| this.view.borrow_mut().refit())))
-            .child(quiet("route", "Route", "route").on_click(click(cx, |this, _, cx| this.route(cx))))
-            .child(Button::new("export", "Export").size(ButtonSize::Sm).icon_start("file-export").on_click(click(cx, |this, _, cx| this.export(cx))))
     }
 
     pub(super) fn stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -94,21 +77,8 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &NudgeUp, _, cx| this.nudge(0.0, 0.25, cx)))
             .on_action(cx.listener(|this, _: &NudgeDown, _, cx| this.nudge(0.0, -0.25, cx)))
             .child(canvas(move |bounds, window, _| view.borrow_mut().prepare(bounds, window.scale_factor(), &session, backdrop, outline), move |bounds, _, window, _| paint_view.borrow_mut().paint(bounds, window)).size_full())
-            // One bar across the top: the switches at the left, the actions at the right. When the
-            // view is too narrow for both, the actions wrap onto a second line instead of covering them.
-            .child(
-                div()
-                    .absolute()
-                    .top(px(12.))
-                    .left(px(12.))
-                    .right(px(12.))
-                    .flex()
-                    .flex_wrap()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(div().flex().on_mouse_down(MouseButton::Left, stop).on_mouse_down(MouseButton::Right, stop).child(self.view_switches(cx)))
-                    .child(div().flex().on_mouse_down(MouseButton::Left, stop).on_mouse_down(MouseButton::Right, stop).child(self.actions(cx))),
-            )
+            // The switches float over the top left of the view.
+            .child(div().absolute().top(px(12.)).left(px(12.)).right(px(12.)).flex().child(div().flex().on_mouse_down(MouseButton::Left, stop).on_mouse_down(MouseButton::Right, stop).child(self.view_switches(cx))))
             .when(self.rebuilding > 0, |d| {
                 // The CAD program is running again after a change made by hand.
                 d.child(div().absolute().bottom(px(12.)).right(px(12.)).child(Badge::new("Building").variant(BadgeVariant::Secondary).spinner("building")))

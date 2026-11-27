@@ -1,11 +1,10 @@
 //! The design agent: Claude driving the board through typed tools.
 //!
 //! Model access goes through `aisdk`, so another provider is a new arm in
-//! [`ModelChoice`] rather than a new client. The loop uses aisdk's
-//! non-streaming `generate_text`: in aisdk 0.6.14 the streaming path ends the
-//! Anthropic event stream at the first tool block, so a streamed tool call
-//! never completes and the request is re-sent without end. Text therefore
-//! arrives a step at a time; tool activity is still reported as it happens.
+//! [`ModelChoice`] rather than a new client. The loop streams: the reply, the
+//! model's summary of its reasoning and each tool call reach the UI as they
+//! are written. That relies on three fixes to aisdk 0.6.14's streaming path,
+//! kept in the vendored copy (see `vendor/aisdk/MANTIS.md`).
 
 pub mod cad_tool;
 pub mod session;
@@ -14,21 +13,23 @@ pub mod tools;
 pub use session::Session;
 
 use aisdk::core::capabilities::{TextInputSupport, ToolCallSupport};
-use aisdk::core::language_model::{LanguageModel, LanguageModelResponseContentType as Content};
+use aisdk::core::language_model::{LanguageModel, LanguageModelStreamChunkType as Chunk};
 use aisdk::core::tools::{Tool, ToolExecute};
 use aisdk::core::{DynamicModel, LanguageModelRequest, Message};
 use aisdk::providers::Anthropic;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use futures::StreamExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-const MAX_TOKENS: u32 = 16_000;
+// Streamed, so a long reply cannot time the request out. Room for a whole CAD program.
+const MAX_TOKENS: u32 = 64_000;
 
 pub const SYSTEM: &str = "You are the design engineer inside Mantis, an app that turns a stated purpose into a circuit board that can be ordered from PCBWay, fabricated and assembled.
 
-The user sees a chat on the left and a live 3D view of the board on the right. Every tool call you make changes that view immediately.
+The user sees the conversation beside a live 3D view of the board. Every tool call you make changes that view immediately.
 
 You can design any board. You are not limited to a fixed menu:
 - search_parts finds real parts across the LCSC catalogue. get_part loads any of them with its real footprint and pin table. add_part places it and connect wires it. That is enough to build any circuit from first principles: microphones, sensors, displays, chargers, motor drivers, carrier boards.
@@ -56,15 +57,21 @@ How to work:
 - Start building as soon as the request is clear enough. Ask a question first only when the answer changes the design in a way you cannot reasonably choose yourself; otherwise pick a sensible default and say what you picked.
 - Things this app cannot do yet: boards with more than two copper layers, controlled-impedance or length-matched routing, and copper pours. If a design truly needs those (DDR memory, a fast SoC laid down chip-first), say so and offer the nearest thing that works, such as a carrier board for a ready-made compute module.
 
-The chat shows plain text only: no Markdown, no headings, no tables, no bullet symbols. Write short, plain answers. Lead with what changed or what you found. Use reference designators (R3, U2) when you point at parts.";
+The chat renders Markdown. Write short, plain answers and lead with what changed or what you found. Use a list for steps or for several parts, **bold** for the one result that matters, and `code` for part numbers, pins and net names. Keep headings and tables for answers that are long enough to need them. Use reference designators (R3, U2) when you point at parts.";
 
 /// What the UI needs to hear about while a turn runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
-    /// A piece of the assistant's reply.
+    /// The next piece of the reply, as it is written.
     Text(String),
-    ToolStart { name: String },
-    ToolDone { name: String, ok: bool, summary: String },
+    /// The next piece of the model's summary of its reasoning.
+    Thinking(String),
+    /// The model has begun writing a call to this tool.
+    ToolStart { id: String, name: String },
+    /// The call's arguments are complete and it is about to run.
+    ToolInput { name: String, input: Value },
+    /// The call finished. `detail` is what it returned, as text to show.
+    ToolDone { name: String, ok: bool, summary: String, detail: String },
     /// The board changed; redraw.
     BoardChanged,
     Done,
@@ -148,6 +155,19 @@ fn summarize(name: &str, result: &Value) -> String {
     }
 }
 
+/// A tool's result as a few lines of text for the transcript. Pictures are left out.
+fn detail(result: &Value) -> String {
+    let shown = match result.get("$content").and_then(Value::as_array) {
+        Some(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        None => serde_json::to_string_pretty(result).unwrap_or_default(),
+    };
+    let mut out: String = shown.chars().take(1600).collect();
+    if out.len() < shown.len() {
+        out.push('…');
+    }
+    out
+}
+
 /// Wrap every board tool as an aisdk tool that acts on `session` and reports through `emit`.
 fn board_tools(session: &Arc<Mutex<Session>>, emit: &Emit) -> Result<Vec<Tool>> {
     tools::definitions()
@@ -160,7 +180,7 @@ fn board_tools(session: &Arc<Mutex<Session>>, emit: &Emit) -> Result<Vec<Tool>> 
                 description: def["description"].as_str().unwrap_or_default().to_string(),
                 input_schema: schemars::Schema::try_from(def["input_schema"].clone()).map_err(|e| anyhow!("bad schema: {e}"))?,
                 execute: ToolExecute::from_sync(move |_, input| {
-                    emit(AgentEvent::ToolStart { name: tool_name.clone() });
+                    emit(AgentEvent::ToolInput { name: tool_name.clone(), input: input.clone() });
                     // Fetch an unfamiliar part before taking the session lock.
                     let fetched = match tools::part_argument(&tool_name, &input) {
                         Some(key) => tools::ensure_part(&session, key),
@@ -185,7 +205,11 @@ fn board_tools(session: &Arc<Mutex<Session>>, emit: &Emit) -> Result<Vec<Tool>> 
                     if ok && tools::mutates(&tool_name) {
                         emit(AgentEvent::BoardChanged);
                     }
-                    emit(AgentEvent::ToolDone { name: tool_name.clone(), ok, summary });
+                    let detail = match &outcome {
+                        Ok(v) => detail(v),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    emit(AgentEvent::ToolDone { name: tool_name.clone(), ok, summary, detail });
                     Ok(text)
                 }),
             })
@@ -196,6 +220,8 @@ fn board_tools(session: &Arc<Mutex<Session>>, emit: &Emit) -> Result<Vec<Tool>> 
 pub struct Agent {
     pub model: ModelChoice,
     api_key: String,
+    /// How hard the model works on a turn: low, medium, high, xhigh or max.
+    pub effort: String,
     /// Overrides the provider endpoint; used by tests.
     base_url: Option<String>,
     /// The conversation so far, exactly as aisdk recorded it.
@@ -205,7 +231,7 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(model: ModelChoice, api_key: String) -> Agent {
-        Agent { model, api_key, base_url: None, history: Vec::new(), cancel: Arc::new(AtomicBool::new(false)) }
+        Agent { model, api_key, effort: "high".into(), base_url: None, history: Vec::new(), cancel: Arc::new(AtomicBool::new(false)) }
     }
 
     pub fn with_base_url(mut self, url: &str) -> Agent {
@@ -217,6 +243,18 @@ impl Agent {
     /// step in flight; nothing else limits how long a turn may run.
     pub fn with_cancel(mut self, flag: Arc<AtomicBool>) -> Agent {
         self.cancel = flag;
+        self
+    }
+
+    /// Start from a conversation that was saved as text: what was asked and what was
+    /// answered, without the tool calls or the reasoning behind them.
+    pub fn with_transcript(mut self, turns: impl IntoIterator<Item = (bool, String)>) -> Agent {
+        for (from_user, text) in turns {
+            if text.trim().is_empty() {
+                continue;
+            }
+            self.history.push(if from_user { Message::User(text.into()) } else { Message::Assistant(text.into()) });
+        }
         self
     }
 
@@ -243,36 +281,47 @@ impl Agent {
                 // reasoning option sends a token budget, which this model rejects.
                 let body = json!({
                     "max_tokens": MAX_TOKENS,
-                    "thinking": {"type": "adaptive"},
-                    "output_config": {"effort": "high"},
+                    // The summary is what the transcript shows while the model works.
+                    "thinking": {"type": "adaptive", "display": "summarized"},
+                    "output_config": {"effort": self.effort},
                     "cache_control": {"type": "ephemeral"},
                 });
                 runtime.block_on(run(model, messages, tools, body, HashMap::new(), emit.clone(), self.cancel.clone()))
             }
         };
-        match result {
-            Ok((history, stopped)) => {
-                // Keep what was done even when stopped, so "continue" picks up from here.
-                self.history = history;
-                if stopped {
-                    bail!("Stopped. Say continue to pick up where it left off.");
-                }
-                emit(AgentEvent::Done);
-                Ok(())
-            }
-            Err(e) => Err(e),
+        // Keep what was done even when stopped or cut short, so "continue" picks up from here.
+        let before = self.history.len() + 1;
+        if result.history.len() > before || result.failure.is_none() {
+            self.history = result.history;
         }
+        if let Some(e) = result.failure {
+            bail!(e);
+        }
+        if result.stopped {
+            bail!("Stopped. Say continue to pick up where it left off.");
+        }
+        emit(AgentEvent::Done);
+        Ok(())
     }
 }
 
-/// Provider-independent loop: one request per step until the model stops calling tools.
-async fn run<M>(model: M, messages: Vec<Message>, tools: Vec<Tool>, body: Value, headers: HashMap<String, String>, emit: Emit, cancel: Arc<AtomicBool>) -> Result<(Vec<Message>, bool)>
+/// How a turn ended.
+struct Outcome {
+    /// The conversation up to the last step that finished.
+    history: Vec<Message>,
+    stopped: bool,
+    failure: Option<String>,
+}
+
+/// Provider-independent loop: one streamed request per step until the model stops calling tools.
+async fn run<M>(model: M, messages: Vec<Message>, tools: Vec<Tool>, body: Value, headers: HashMap<String, String>, emit: Emit, cancel: Arc<AtomicBool>) -> Outcome
 where
     M: LanguageModel + ToolCallSupport + TextInputSupport,
 {
-    let seen = Arc::new(AtomicUsize::new(messages.len()));
-    let (hook_emit, hook_seen) = (emit.clone(), seen.clone());
-    let stop_cancel = cancel.clone();
+    // The conversation as of the last finished step. A turn that is stopped or fails
+    // part-way keeps this much, and it always ends on a complete message.
+    let finished = Arc::new(Mutex::new(messages.clone()));
+    let (keep, stop_cancel) = (finished.clone(), cancel.clone());
 
     let mut builder = LanguageModelRequest::builder().model(model).system(SYSTEM).messages(messages);
     for t in tools {
@@ -280,16 +329,8 @@ where
     }
     let mut request = builder
         .on_step_finish(move |options| {
-            // Hand the UI whatever text this step added.
-            let all = options.messages();
-            let from = hook_seen.swap(all.len(), Ordering::SeqCst).min(all.len());
-            for m in &all[from..] {
-                if let Message::Assistant(a) = m
-                    && let Content::Text(t) = &a.content
-                    && !t.trim().is_empty()
-                {
-                    hook_emit(AgentEvent::Text(t.clone()));
-                }
+            if let Ok(mut kept) = keep.lock() {
+                *kept = options.messages();
             }
         })
         // No step limit: the turn runs until the model is done or the user stops it.
@@ -298,8 +339,30 @@ where
         .body(body)
         .build();
 
-    let response = request.generate_text().await.map_err(|e| anyhow!(friendly(&e.to_string())))?;
-    Ok((response.options.messages(), cancel.load(Ordering::SeqCst)))
+    let mut failure = None;
+    match request.stream_text().await {
+        Ok(mut response) => {
+            while let Some(chunk) = response.stream.next().await {
+                match chunk {
+                    Chunk::TextDelta(text) => emit(AgentEvent::Text(text)),
+                    Chunk::ReasoningDelta(text) => emit(AgentEvent::Thinking(text)),
+                    Chunk::ToolCallStart(tool) => emit(AgentEvent::ToolStart { id: tool.id, name: tool.name }),
+                    Chunk::Failed(e) => failure = Some(friendly(&e)),
+                    _ => {}
+                }
+                // Stopping takes effect at once while the model is writing. Leaving here drops
+                // the request; the step in flight was never added to the conversation.
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+        Err(e) => failure = Some(friendly(&e.to_string())),
+    }
+    let history = finished.lock().map(|kept| kept.clone()).unwrap_or_default();
+    let stopped = cancel.load(Ordering::SeqCst);
+    // Being stopped is not a failure, whatever the dropped request reported on its way out.
+    Outcome { history, stopped, failure: failure.filter(|_| !stopped) }
 }
 
 fn friendly(raw: &str) -> String {
@@ -321,6 +384,45 @@ mod tests {
     use mantis_core::Board;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+
+    /// A reply as the event stream the Messages API sends for it: each block opened,
+    /// filled in two pieces and closed.
+    fn sse(reply: &Value) -> String {
+        let mut out = String::new();
+        let mut event = |name: &str, data: Value| out.push_str(&format!("event: {name}\ndata: {data}\n\n"));
+        let mut start = reply.clone();
+        start["content"] = json!([]);
+        event("message_start", json!({"type": "message_start", "message": start}));
+        event("ping", json!({"type": "ping"}));
+        let halves = |text: &str| {
+            let mid = (0..=text.len() / 2).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+            [text[..mid].to_string(), text[mid..].to_string()]
+        };
+        for (index, block) in reply["content"].as_array().unwrap().iter().enumerate() {
+            let delta = |delta: Value| json!({"type": "content_block_delta", "index": index, "delta": delta});
+            let (open, deltas): (Value, Vec<Value>) = match block["type"].as_str().unwrap() {
+                "text" => (json!({"type": "text", "text": ""}), halves(block["text"].as_str().unwrap()).into_iter().map(|t| delta(json!({"type": "text_delta", "text": t}))).collect()),
+                "thinking" => {
+                    let mut d: Vec<Value> = halves(block["thinking"].as_str().unwrap()).into_iter().filter(|t| !t.is_empty()).map(|t| delta(json!({"type": "thinking_delta", "thinking": t}))).collect();
+                    d.push(delta(json!({"type": "signature_delta", "signature": block["signature"]})));
+                    (json!({"type": "thinking", "thinking": "", "signature": ""}), d)
+                }
+                "tool_use" => (
+                    json!({"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}),
+                    halves(&block["input"].to_string()).into_iter().map(|t| delta(json!({"type": "input_json_delta", "partial_json": t}))).collect(),
+                ),
+                other => panic!("no stream form for a {other} block"),
+            };
+            event("content_block_start", json!({"type": "content_block_start", "index": index, "content_block": open}));
+            for d in deltas {
+                event("content_block_delta", d);
+            }
+            event("content_block_stop", json!({"type": "content_block_stop", "index": index}));
+        }
+        event("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": reply["stop_reason"], "stop_sequence": null}, "usage": {"output_tokens": 10}}));
+        event("message_stop", json!({"type": "message_stop"}));
+        out
+    }
 
     /// Serves canned Messages API replies and records each request body.
     fn fake_api(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {
@@ -345,8 +447,8 @@ mod tests {
                 let mut body = vec![0u8; len];
                 reader.read_exact(&mut body).unwrap();
                 log.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
-                let text = reply.to_string();
-                write!(sock, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len()).unwrap();
+                let text = sse(&reply);
+                write!(sock, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len()).unwrap();
             }
         });
         (url, seen)
@@ -373,7 +475,7 @@ mod tests {
         let (url, seen) = fake_api(vec![
             reply(
                 json!([
-                    {"type": "thinking", "thinking": "", "signature": "sig-abc"},
+                    {"type": "thinking", "thinking": "A supply needs an input and a regulator.", "signature": "sig-abc"},
                     tool_use("t1", "add_block", json!({"kind": "usb_c_power", "x_mm": 17.0, "y_mm": 3.65, "why": "power"})),
                     tool_use("t2", "add_block", json!({"kind": "ldo_3v3", "x_mm": 17.0, "y_mm": 15.5, "why": "rail"})),
                     tool_use("t3", "add_block", json!({"kind": "nope", "x_mm": 1.0, "y_mm": 1.0, "why": "bad"})),
@@ -393,7 +495,15 @@ mod tests {
         assert_eq!(s.board.blocks.len(), 2);
         assert!(!s.board.tracks.is_empty());
         let events = events.lock().unwrap();
-        assert!(events.contains(&AgentEvent::Text("Done.".into())));
+        let said = |pick: fn(&AgentEvent) -> Option<&str>| events.iter().filter_map(pick).collect::<String>();
+        assert_eq!(said(|e| if let AgentEvent::Text(t) = e { Some(t) } else { None }), "Done.");
+        assert_eq!(said(|e| if let AgentEvent::Thinking(t) = e { Some(t) } else { None }), "A supply needs an input and a regulator.");
+        // Each call is announced as the model writes it, then given its arguments, then finished, in order.
+        let calls: Vec<&str> = events.iter().filter_map(|e| if let AgentEvent::ToolStart { id, .. } = e { Some(id.as_str()) } else { None }).collect();
+        assert_eq!(calls, ["t1", "t2", "t3", "t4", "t5"]);
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolInput { .. })).count(), 5);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolInput { name, input } if name == "add_block" && input["kind"] == "ldo_3v3")));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolDone { ok: false, detail, .. } if detail.contains("unknown block kind nope"))));
         assert_eq!(events.last(), Some(&AgentEvent::Done));
         assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolDone { name, ok: false, .. } if name == "add_block")));
         assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolDone { ok: true, .. })).count(), 4);
@@ -401,12 +511,14 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0]["model"], "claude-opus-5-5");
-        assert_eq!(seen[0]["thinking"]["type"], "adaptive");
+        assert_eq!(seen[0]["thinking"], json!({"type": "adaptive", "display": "summarized"}));
+        assert_eq!(seen[0]["stream"], true);
         assert_eq!(seen[0]["output_config"]["effort"], "high");
         assert_eq!(seen[0]["tools"].as_array().unwrap().len(), tools::definitions().len());
-        // The thinking block goes back with its signature on the follow-up request.
+        // The thinking block goes back with its signature on the follow-up request, ahead of the calls it led to.
         let sent = seen[1]["messages"].to_string();
         assert!(sent.contains("sig-abc"), "{sent}");
+        assert!(sent.find("sig-abc") < sent.find("usb_c_power") && sent.find("usb_c_power") < sent.find("ldo_3v3"), "{sent}");
         assert!(sent.contains("unknown block kind nope"), "{sent}");
         assert_eq!(agent.turns(), 1);
     }

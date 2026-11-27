@@ -113,6 +113,8 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                     }
                 };
 
+                // Mantis patch: whether this step produced a finished message.
+                let mut finished = false;
                 while let Some(ref chunk) = response.next().await {
                     match chunk {
                         Ok(chunk) => {
@@ -120,6 +122,7 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                             for output in chunk {
                                 match output {
                                     LanguageModelStreamChunk::Done(final_msg) => {
+                                        finished = true;
                                         match final_msg.content {
                                             LanguageModelResponseContentType::Text(_) => {
                                                 let assistant_msg =
@@ -233,6 +236,17 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                         None => {}
                         _ => break,
                     };
+                }
+
+                // Mantis patch: a reply that ended with nothing in it would otherwise be
+                // asked for again, forever.
+                if !finished && options.stop_reason.is_none() {
+                    let _ = tx.send(LanguageModelStreamChunkType::Failed(
+                        "The model's reply ended before it was complete".to_string(),
+                    ));
+                    options.stop_reason = Some(StopReason::Error(crate::error::Error::Other(
+                        "Language model stream ended without a message".to_string(),
+                    )));
                 }
 
                 match options.stop_reason {

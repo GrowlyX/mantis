@@ -3670,6 +3670,7 @@ dependencies = [
  "aisdk",
  "anyhow",
  "base64 0.22.1",
+ "futures",
  "mantis-cad",
  "mantis-core",
  "mantis-fab",
@@ -3690,6 +3691,7 @@ dependencies = [
  "futures",
  "gpui",
  "image",
+ "libc",
  "mantis-agent",
  "mantis-cad",
  "mantis-core",
@@ -3698,6 +3700,7 @@ dependencies = [
  "mantis-sim",
  "mantis-ui",
  "raw-window-handle",
+ "serde",
  "serde_json",
  "smallvec",
 ]

@@ -248,7 +248,9 @@ impl<M: ModelName> LanguageModel for Anthropic<M> {
                                     Some(AccumulatedBlock::Text(_)) => Some(Ok(vec![LanguageModelStreamChunk::Delta(LanguageModelStreamChunkType::TextEnd)])),
                                     Some(AccumulatedBlock::Thinking { .. }) => Some(Ok(vec![LanguageModelStreamChunk::Delta(LanguageModelStreamChunkType::ReasoningEnd)])),
                                     Some(AccumulatedBlock::RedactedThinking(_)) => Some(Ok(vec![LanguageModelStreamChunk::Delta(LanguageModelStreamChunkType::NotSupported("RedactedThinking".to_string()))])),
-                                    Some(AccumulatedBlock::ToolUse { .. }) => None,
+                                    // Mantis patch: `None` here ended the whole stream at the first tool
+                                    // block, so the call was never made. Emit nothing and keep reading.
+                                    Some(AccumulatedBlock::ToolUse { .. }) => Some(Ok(vec![])),
                                     None => Some(Ok(vec![LanguageModelStreamChunk::Delta(LanguageModelStreamChunkType::Failed("An end chunk returned for an improperly initialized stream".to_string()))])),
                                 }
                             }
@@ -258,7 +260,11 @@ impl<M: ModelName> LanguageModel for Anthropic<M> {
                         }
                         AnthropicStreamEvent::MessageStop => {
                             let mut collected = vec![];
-                            for block in state.content_blocks.values() {
+                            // Mantis patch: in the order the model wrote them. A hash map's own
+                            // order put tool calls before the thinking that led to them.
+                            let mut ordered: Vec<_> = state.content_blocks.iter().collect();
+                            ordered.sort_by_key(|(index, _)| **index);
+                            for (_, block) in ordered {
                                 match block {
                                     AccumulatedBlock::Text(text) => collected
                                         .push(LanguageModelResponseContentType::new(text.clone())),
