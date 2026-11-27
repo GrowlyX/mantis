@@ -983,3 +983,126 @@ mod robot_tests {
         assert_eq!((c.leader.as_str(), c.ratio, c.offset), ("motor", -0.5, 7.0));
     }
 }
+
+// Parts running into each other ----------------------------------------------------------
+
+/// Two placed parts that share space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clash {
+    pub a: String,
+    pub b: String,
+    /// How much they share, mm³.
+    pub volume: f64,
+    /// A joint connects them directly, so they may be meant to touch (a shaft in its bore).
+    pub jointed: bool,
+}
+
+/// The heights at which a vertical line through (x, y) crosses a closed mesh, in order.
+fn crossings(tris: &[[[f32; 3]; 3]], x: f64, y: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    for t in tris {
+        let p = t.map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]);
+        let d = (p[1][1] - p[2][1]) * (p[0][0] - p[2][0]) + (p[2][0] - p[1][0]) * (p[0][1] - p[2][1]);
+        if d.abs() < 1e-12 {
+            continue;
+        }
+        let l0 = ((p[1][1] - p[2][1]) * (x - p[2][0]) + (p[2][0] - p[1][0]) * (y - p[2][1])) / d;
+        let l1 = ((p[2][1] - p[0][1]) * (x - p[2][0]) + (p[0][0] - p[2][0]) * (y - p[2][1])) / d;
+        let l2 = 1.0 - l0 - l1;
+        if l0 >= 0.0 && l1 >= 0.0 && l2 >= 0.0 {
+            out.push(l0 * p[0][2] + l1 * p[1][2] + l2 * p[2][2]);
+        }
+    }
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+/// How much of a vertical line two sets of crossings have inside both.
+fn shared_length(a: &[f64], b: &[f64]) -> f64 {
+    let spans = |c: &[f64]| c.as_chunks::<2>().0.iter().map(|w| (w[0], w[1])).collect::<Vec<_>>();
+    let (sa, sb) = (spans(a), spans(b));
+    let mut total = 0.0;
+    for (a0, a1) in &sa {
+        for (b0, b1) in &sb {
+            total += (a1.min(*b1) - a0.max(*b0)).max(0.0);
+        }
+    }
+    total
+}
+
+/// Pairs of placed parts that run into each other, measured on their surfaces by casting
+/// vertical lines through both on a grid over where their boxes overlap.
+/// A placed part's name, its triangles where it sits, and their bounds.
+type PlacedMesh = (String, Vec<[[f32; 3]; 3]>, [f64; 6]);
+
+pub fn clashes(d: &Design, b: &DesignBuilt) -> Vec<Clash> {
+    let placed: Vec<PlacedMesh> = placed(d, b)
+        .into_iter()
+        .filter_map(|p| {
+            let part = b.parts.get(&p.part)?;
+            (!part.tris.is_empty()).then(|| {
+                let tris = transform_tris(&part.tris, &p.pose);
+                let bounds = bounds_of(&tris);
+                (p.name, tris, bounds)
+            })
+        })
+        .collect();
+    let jointed = |x: &str, y: &str| b.assembly.as_ref().is_some_and(|a| a.joints.iter().any(|j| (j.a.occurrence == x && j.b.occurrence == y) || (j.a.occurrence == y && j.b.occurrence == x)));
+    let mut out = Vec::new();
+    for i in 0..placed.len() {
+        for k in i + 1..placed.len() {
+            let (na, ta, ba) = &placed[i];
+            let (nb, tb, bb) = &placed[k];
+            let lo: Vec<f64> = (0..3).map(|j| ba[j].max(bb[j])).collect();
+            let hi: Vec<f64> = (0..3).map(|j| ba[j + 3].min(bb[j + 3])).collect();
+            if (0..3).any(|j| hi[j] - lo[j] < 1e-3) {
+                continue;
+            }
+            // Only triangles over the shared box matter.
+            let near = |t: &Vec<[[f32; 3]; 3]>| -> Vec<[[f32; 3]; 3]> { t.iter().filter(|tr| tr.iter().any(|v| v[0] as f64 >= lo[0] - 1.0 && v[0] as f64 <= hi[0] + 1.0 && v[1] as f64 >= lo[1] - 1.0 && v[1] as f64 <= hi[1] + 1.0) || { let (x0, x1) = (tr.iter().map(|v| v[0]).fold(f32::MAX, f32::min), tr.iter().map(|v| v[0]).fold(f32::MIN, f32::max)); let (y0, y1) = (tr.iter().map(|v| v[1]).fold(f32::MAX, f32::min), tr.iter().map(|v| v[1]).fold(f32::MIN, f32::max)); (x0 as f64) <= hi[0] && (x1 as f64) >= lo[0] && (y0 as f64) <= hi[1] && (y1 as f64) >= lo[1] }).copied().collect() };
+            let (fa, fb) = (near(ta), near(tb));
+            let n = 40;
+            let (cw, ch) = ((hi[0] - lo[0]) / n as f64, (hi[1] - lo[1]) / n as f64);
+            let mut volume = 0.0;
+            for ix in 0..n {
+                for iy in 0..n {
+                    // Off the cell centre by a little, so a line never runs exactly along an edge.
+                    let (x, y) = (lo[0] + (ix as f64 + 0.5) * cw + 1.23e-5, lo[1] + (iy as f64 + 0.5) * ch + 2.71e-5);
+                    let (ca, cb) = (crossings(&fa, x, y), crossings(&fb, x, y));
+                    if ca.len() >= 2 && cb.len() >= 2 {
+                        volume += shared_length(&ca, &cb) * cw * ch;
+                    }
+                }
+            }
+            if volume > 0.5 {
+                out.push(Clash { a: na.clone(), b: nb.clone(), volume, jointed: jointed(na, nb) });
+            }
+        }
+    }
+    out.sort_by(|x, y| y.volume.total_cmp(&x.volume));
+    out
+}
+
+#[cfg(test)]
+mod clash_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn overlapping_blocks_are_found_and_measured_and_clear_ones_are_not() {
+        let d: Design = serde_json::from_value(json!({
+            "parts": [{"id": "block", "name": "Block", "features": [{"type": "primitive", "id": "p", "shape": "box", "min": [0, 0, 0], "max": [10, 10, 10]}]}],
+            "assemblies": [{"id": "main", "name": "A", "occurrences": [
+                {"id": "one", "component": "part:block", "grounded": true},
+                {"id": "two", "component": "part:block", "grounded": true, "at": [6, 5, 0]},
+                {"id": "far", "component": "part:block", "grounded": true, "at": [30, 0, 0]},
+            ]}],
+        }))
+        .unwrap();
+        let b = build_design(&d, &BTreeMap::new());
+        let c = clashes(&d, &b);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!((c[0].a.as_str(), c[0].b.as_str(), c[0].jointed), ("one", "two", false));
+        assert!((c[0].volume - 4.0 * 5.0 * 10.0).abs() < 2.0, "{}", c[0].volume);
+    }
+}

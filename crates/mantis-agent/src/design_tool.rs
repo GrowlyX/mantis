@@ -26,7 +26,7 @@ Actions
 - put_occurrence {occurrence}, put_joint {joint}, put_link {link}, remove_occurrence|remove_joint|remove_link {id}: edit the top-level assembly.
 - mesh_gears {a, b, place}: put two gear occurrences in mesh. Each must already turn on a revolute joint (its axle), or a rack slide on a slider joint. Sets the exact centre distance (moves b's axle when place is true, the default), the ratio and the tooth phase, as a link from a's joint to b's.
 - drive {values: {joint: value or [values]}}: set joint positions, keep them, and report where everything is.
-- check: build every part and solve the assembly; errors and warnings.
+- check: build every part and solve the assembly; errors, warnings, and clashes: placed parts that run into each other where the joints now put them (drive the joints through their range and check again).
 - view {views, look_at, case, explode}: pictures of the product, as `cad` view.
 - export {format: urdf | mjcf | step | files}: robot description with meshes and masses for simulators (urdf, mjcf), STEP files of each part, or the whole design as files (for git). Written into the project's export folder.
 - commit {message}: record the design, the board and any CAD program as a new version. log: the versions. diff {from, to}: what changed (from defaults to the latest version, to to the design now). checkout {version}: bring back a version.
@@ -137,12 +137,14 @@ fn status(s: &Session) -> Value {
             .collect(),
         _ => Vec::new(),
     };
+    let clashes: Vec<Value> = build::clashes(&d, &b).iter().map(|c| json!({"a": c.a, "b": c.b, "shared_mm3": r3(c.volume), "jointed": c.jointed})).collect();
     let joints: Vec<Value> = b.solved.as_ref().map(|sv| sv.values.iter().map(|(k, v)| json!({"joint": k, "values": v.iter().map(|x| r3(*x)).collect::<Vec<_>>()})).collect()).unwrap_or_default();
     json!({
         "parameters": d.env().ok(),
         "parts": parts,
         "occurrences": placed,
         "joints": joints,
+        "clashes": clashes,
         "errors": b.errors,
         "warnings": b.warnings,
     })
@@ -151,7 +153,9 @@ fn status(s: &Session) -> Value {
 fn summary(v: &Value) -> String {
     let parts = v["parts"].as_array().map_or(0, Vec::len);
     let errors = v["errors"].as_array().map_or(0, Vec::len);
-    format!("{parts} part{} · {}", if parts == 1 { "" } else { "s" }, if errors == 0 { "builds".to_string() } else { format!("{errors} error{}", if errors == 1 { "" } else { "s" }) })
+    let clashes = v["clashes"].as_array().map_or(0, |c| c.iter().filter(|x| x["jointed"] == false).count());
+    let fit = if clashes == 0 { String::new() } else { format!(" · {clashes} clash{}", if clashes == 1 { "" } else { "es" }) };
+    format!("{parts} part{} · {}{fit}", if parts == 1 { "" } else { "s" }, if errors == 0 { "builds".to_string() } else { format!("{errors} error{}", if errors == 1 { "" } else { "s" }) })
 }
 
 fn done(s: &Session, what: &str, warnings: Vec<String>) -> Value {

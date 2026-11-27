@@ -104,6 +104,10 @@ pub fn resolve(doc: &Value, env: &Env, where_: &str) -> Result<Value, String> {
     match doc {
         Value::String(s) if s.trim_start().starts_with('=') => {
             let v = value(doc, env).map_err(|e| format!("{where_}: {e}"))?;
+            // A whole number stays whole, so it can be a count: teeth, copies, sides.
+            if v.fract() == 0.0 && v.abs() < 9.0e15 {
+                return Ok(Value::from(v as i64));
+            }
             Ok(serde_json::Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null))
         }
         Value::Array(items) => items.iter().enumerate().map(|(i, x)| resolve(x, env, &format!("{where_}[{i}]"))).collect::<Result<Vec<_>, _>>().map(Value::Array),
@@ -408,7 +412,11 @@ mod tests {
         let env = env(&[("d", 8.0)]);
         let doc = json!({"type": "hole", "diameter": "=d / 2", "thread": "M3", "at": [["=d", 0], [1, 2]]});
         let r = resolve(&doc, &env, "hole").unwrap();
-        assert_eq!(r, json!({"type": "hole", "diameter": 4.0, "thread": "M3", "at": [[8.0, 0], [1, 2]]}));
+        assert_eq!(r, json!({"type": "hole", "diameter": 4, "thread": "M3", "at": [[8, 0], [1, 2]]}));
         assert!(resolve(&json!({"x": "=q"}), &env, "feature f2").unwrap_err().starts_with("feature f2.x:"));
+        // Whole results are whole numbers, so counts such as teeth can be expressions.
+        let teeth: Value = resolve(&json!({"teeth": "=d * 3"}), &env, "gear").unwrap();
+        assert_eq!(teeth, json!({"teeth": 24}));
+        assert!(serde_json::from_value::<crate::gear::GearSpec>(teeth).is_ok());
     }
 }

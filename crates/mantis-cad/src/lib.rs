@@ -626,6 +626,14 @@ fn add_design(d: &mantis_design::Design, asm: &mut Assembly) {
     if asm.size == [0.0; 3] && lo[0] <= hi[0] {
         asm.size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
     }
+    for c in design::clashes(d, &built) {
+        let message = if c.jointed {
+            format!("{} and {} share {:.1} mm³ where they are now placed. They are jointed, so check this is a press fit you mean and not two parts running into each other.", c.a, c.b, c.volume)
+        } else {
+            format!("{} runs into {}: they share {:.1} mm³ where they are now placed. Move one, give it clearance, or limit the joint that brings them together.", c.a, c.b, c.volume)
+        };
+        asm.problems.push(Problem { severity: Severity::Warning, check: "design-fit", subject: c.a.clone(), message });
+    }
     // For the gravity test, a joint holds what it joins (an actuator holds its position),
     // and what is grounded rests on the board.
     if let Some(a) = &built.assembly {
