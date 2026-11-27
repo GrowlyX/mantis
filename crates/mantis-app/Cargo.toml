@@ -14,9 +14,10 @@ anyhow.workspace = true
 serde_json.workspace = true
 image.workspace = true
 gpui = "0.2.2"
+# The Mantis design kit. Every control in the app comes from it.
+mantis-ui = { git = "https://github.com/GrowlyX/mantis-ui", rev = "0cc449c5b9b8c8f37f85f88f67a5371311cbff36" }
 futures = "0.3"
 smallvec = "1"
-unicode-segmentation = "1"
 core-graphics = "0.24"
 raw-window-handle = "0.6"
 mantis-core.workspace = true

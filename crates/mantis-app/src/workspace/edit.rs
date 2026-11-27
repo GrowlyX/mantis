@@ -6,6 +6,7 @@
 
 use super::*;
 use mantis_core::Board;
+use mantis_ui::{MenuContent, MenuItem};
 
 /// An object held by the pointer.
 #[derive(Clone, Copy)]
@@ -17,11 +18,6 @@ pub(super) struct Grab {
     z: f32,
     /// True once the drag has actually moved the object (and an undo step exists).
     started: bool,
-}
-
-pub(super) struct Menu {
-    pub pos: Point<Pixels>,
-    pub target: Pick,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -186,11 +182,13 @@ impl Workspace {
             _ => return,
         };
         mantis_cad::hold(true);
+        self.rebuilding += 1;
         let task = cx.background_executor().spawn(async move { mantis_cad::warm(&board) });
         cx.spawn(async move |this, cx| {
             task.await;
             mantis_cad::hold(false);
             let _ = this.update(cx, |this, cx| {
+                this.rebuilding = this.rebuilding.saturating_sub(1);
                 // Checks and the scene were made from the previous parts; make them again.
                 if let Ok(mut s) = this.session.lock() {
                     s.touch(|_| {});
@@ -201,17 +199,41 @@ impl Workspace {
         .detach();
     }
 
-    /// Change one of the CAD program's parameters, or clear it back to the program's default.
-    pub(super) fn set_param(&mut self, name: String, value: Option<f64>, cx: &mut Context<Self>) {
+    /// Set parameters of the CAD program, or clear them back to the program's defaults.
+    pub(super) fn set_params(&mut self, values: Vec<(String, Option<f64>)>, cx: &mut Context<Self>) {
+        for (name, _) in &values {
+            self.param_edits.remove(name);
+        }
         self.change(cx, move |b| {
             let Some(cad) = b.cad.as_mut() else { return Ok(()) };
-            match value {
-                Some(v) => drop(cad.params.insert(name.clone(), v)),
-                None => drop(cad.params.remove(&name)),
+            for (name, value) in &values {
+                match value {
+                    Some(v) => drop(cad.params.insert(name.clone(), *v)),
+                    None => drop(cad.params.remove(name)),
+                }
             }
-            b.record("user", "cad", serde_json::json!({"action": "set_params", "name": name, "value": value}));
+            b.record("user", "cad", serde_json::json!({"action": "set_params", "params": values.iter().map(|v| (v.0.clone(), v.1)).collect::<std::collections::BTreeMap<_, _>>()}));
             Ok(())
         });
+    }
+
+    /// Take a new value for a parameter while it is being dragged. The program runs once the
+    /// dragging has paused, not for every step of it.
+    pub(super) fn edit_param(&mut self, name: String, value: f64, cx: &mut Context<Self>) {
+        self.param_edits.insert(name, value);
+        self.param_generation += 1;
+        let generation = self.param_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.param_generation == generation {
+                    let values = std::mem::take(&mut this.param_edits).into_iter().map(|(k, v)| (k, Some(v))).collect();
+                    this.set_params(values, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Move an object to a position exactly as a finished drag would: one
@@ -237,7 +259,7 @@ impl Workspace {
         }
         if let Ok(mut s) = self.session.lock() {
             if let Err(e) = s.edit(|b, _| f(b)) {
-                self.items.push(Item::Error(format!("{e:#}")));
+                Toast::error("Could not change").description(format!("{e:#}")).show(cx);
             }
             let _ = s.save();
         }
@@ -367,35 +389,51 @@ impl Workspace {
         });
     }
 
-    /// What the menu offers for a target: command, title, one line of what it does, destructive.
-    pub(super) fn menu_items(&self, target: Pick) -> Vec<(Command, &'static str, &'static str, bool)> {
-        let ask = (Command::Ask, "Ask", "Attach it to your next message", false);
-        let suggest = (Command::Suggest, "Suggest", "Have Claude review it and propose changes", false);
-        let delete = (Command::Delete, "Delete", "Remove it from the board", true);
+    /// What the menu offers for a target: command, title, icon, shortcut, destructive.
+    fn menu_items(&self, target: Pick) -> Vec<(Command, &'static str, &'static str, &'static str, bool)> {
+        let ask = (Command::Ask, "Ask", "info-circle", "", false);
+        let suggest = (Command::Suggest, "Suggest", "bolt", "", false);
+        let rotate = (Command::Rotate, "Rotate", "rotate-clockwise-2", "R", false);
+        let flip = (Command::Flip, "Flip", "flip-vertical", "", false);
+        let reroute = (Command::Reroute, "Reroute", "route", "", false);
+        let delete = (Command::Delete, "Delete", "trash", "\u{232b}", true);
         let fitted = self.session.lock().map(|s| Self::fitted(&s.board, target).is_some()).unwrap_or(false);
         match target {
-            Pick::Component(_) => {
-                let mut items = vec![ask, suggest, (Command::Rotate, "Rotate", "Turn it a quarter turn", false), (Command::Flip, "Flip", "Move it to the other face of the board", false), (Command::Reroute, "Reroute", "Route its nets again", false)];
-                items.push(delete);
-                items
-            }
-            Pick::Piece(_) if fitted => vec![ask, suggest, (Command::Delete, "Delete", "Remove it from the enclosure", true)],
-            Pick::Mechanical(_) => vec![ask, suggest, (Command::Rotate, "Rotate", "Turn it a quarter turn", false), (Command::Flip, "Flip", "Move it to the other face of the board", false), delete],
-            Pick::Mount(_) => vec![ask, (Command::Flip, "Flip", "Put the screw head on the other face", false), delete],
-            Pick::Wire(_) => vec![
-                ask,
-                (Command::Release, "Release", "Let go of every point it is held at", false),
-                (Command::Refit, "Refit", "Recut it to the length its route needs", false),
-                delete,
-            ],
-            Pick::Track(_) | Pick::Via(_) => vec![ask, (Command::Reroute, "Reroute", "Route this net again", false), delete],
+            Pick::Component(_) => vec![ask, suggest, rotate, flip, reroute, delete],
+            Pick::Piece(_) if fitted => vec![ask, suggest, delete],
+            Pick::Mechanical(_) => vec![ask, suggest, rotate, flip, delete],
+            Pick::Mount(_) => vec![ask, flip, delete],
+            Pick::Wire(_) => vec![ask, (Command::Release, "Release", "hand-move", "", false), (Command::Refit, "Refit", "ruler-measure", "", false), delete],
+            Pick::Track(_) | Pick::Via(_) => vec![ask, reroute, delete],
             Pick::Piece(_) => vec![ask, suggest],
-            _ => vec![(Command::Fit, "Fit", "Frame the whole board", false), (Command::RouteAll, "Route", "Route every net", false)],
+            _ => vec![(Command::Fit, "Fit", "zoom-scan", "", false), (Command::RouteAll, "Route", "route", "", false)],
         }
     }
 
+    /// The right-click menu for what was under the pointer when it opened.
+    pub(super) fn menu_content(&self, cx: &mut Context<Self>) -> MenuContent {
+        let target = self.menu_target;
+        let mut content = MenuContent::new();
+        if self.view.borrow().play.is_some() {
+            // A replay is only looked at; the one thing to do is leave it.
+            return content.item(MenuItem::new("Done").icon("check").on_select(chosen(cx, |this, _, _| this.view.borrow_mut().stop_play())));
+        }
+        for (cmd, title, icon, keys, destructive) in self.menu_items(target) {
+            let mut item = MenuItem::new(title).icon(icon).on_select(chosen(cx, move |this, window, cx| this.run_command(cmd, target, window, cx)));
+            if !keys.is_empty() {
+                item = item.shortcut(keys);
+            }
+            if destructive {
+                // The destructive action comes last, set apart.
+                content = content.separator();
+                item = item.destructive();
+            }
+            content = content.item(item);
+        }
+        content
+    }
+
     pub(super) fn run_command(&mut self, cmd: Command, target: Pick, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
         match cmd {
             Command::Ask => {
                 self.select(target, cx);
@@ -427,51 +465,5 @@ impl Workspace {
             Command::RouteAll => self.route(cx),
         }
         cx.notify();
-    }
-
-    /// The right-click menu, placed at the pointer and kept inside the view.
-    pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let menu = self.menu.as_ref()?;
-        let t = self.theme;
-        let items = self.menu_items(menu.target);
-        let bounds = self.view.borrow().bounds;
-        let (width, row) = (236.0f32, 46.0f32);
-        let height = items.len() as f32 * row + 8.0;
-        let x = (f32::from(menu.pos.x - bounds.origin.x)).min(f32::from(bounds.size.width) - width - 8.0).max(8.0);
-        let y = (f32::from(menu.pos.y - bounds.origin.y)).min(f32::from(bounds.size.height) - height - 8.0).max(8.0);
-        let target = menu.target;
-        let mut panel = div()
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(width))
-            .p(px(4.))
-            .flex()
-            .flex_col()
-            .rounded(px(10.))
-            .bg(rgb(0x1b1d21))
-            .border_1()
-            .border_color(rgb(0x30343a))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-        for (i, (cmd, title, hint, destructive)) in items.into_iter().enumerate() {
-            panel = panel.child(
-                div()
-                    .id(("menu", i))
-                    .h(px(row))
-                    .px(px(10.))
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .when(destructive, |d| d.bg(t.red).hover(|s| s.opacity(0.9)))
-                    .when(!destructive, |d| d.hover(|s| s.bg(rgb(0x2a2d33))))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.run_command(cmd, target, window, cx)))
-                    .child(div().text_size(px(13.)).line_height(px(16.)).font_weight(FontWeight::MEDIUM).text_color(rgb(0xf2f3f5)).child(title))
-                    .child(div().text_size(px(12.)).line_height(px(16.)).text_color(if destructive { rgb(0xffe3e3) } else { rgb(0x9aa0aa) }).child(hint)),
-            );
-        }
-        Some(panel)
     }
 }

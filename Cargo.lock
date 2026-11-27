@@ -3696,10 +3696,10 @@ dependencies = [
  "mantis-fab",
  "mantis-render",
  "mantis-sim",
+ "mantis-ui",
  "raw-window-handle",
  "serde_json",
  "smallvec",
- "unicode-segmentation",
 ]
 
 [[package]]
@@ -3774,6 +3774,20 @@ dependencies = [
  "geo",
  "mantis-core",
  "rapier3d",
+]
+
+[[package]]
+name = "mantis-ui"
+version = "0.1.0"
+source = "git+https://github.com/GrowlyX/mantis-ui?rev=0cc449c5b9b8c8f37f85f88f67a5371311cbff36#0cc449c5b9b8c8f37f85f88f67a5371311cbff36"
+dependencies = [
+ "anyhow",
+ "core-foundation 0.10.0",
+ "core-graphics 0.24.0",
+ "foreign-types",
+ "gpui",
+ "raw-window-handle",
+ "unicode-segmentation",
 ]
 
 [[package]]

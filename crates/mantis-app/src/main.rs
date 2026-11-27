@@ -1,8 +1,6 @@
 //! Mantis: describe a board, watch it take shape, order it from PCBWay.
 
 mod snapshot;
-mod text_input;
-mod theme;
 mod viewport;
 mod workspace;
 
@@ -44,8 +42,11 @@ fn main() {
             std::process::exit(1);
         }
     };
-    Application::new().run(move |cx: &mut App| {
-        text_input::bind_keys(cx);
+    // A snapshot run must not take the keyboard from whoever is using this Mac.
+    let quiet = std::env::var_os("MANTIS_SNAPSHOT").is_some();
+    Application::new().with_assets(mantis_ui::Assets).run(move |cx: &mut App| {
+        // Fonts, the kit's keys and its theme. The window sets light or dark once it knows its appearance.
+        mantis_ui::init(cx, mantis_ui::Mode::Dark);
         cx.bind_keys([KeyBinding::new("cmd-z", Undo, Some("Workspace")), KeyBinding::new("cmd-q", Quit, None)]);
         // These apply while the board view has the keyboard, not while typing in the chat.
         let stage = Some("Stage");
@@ -60,16 +61,23 @@ fn main() {
             KeyBinding::new("down", NudgeDown, stage),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
+        // A test run can ask for another size, to look at the window narrow: MANTIS_SIZE=900x600.
+        let asked: Vec<f32> = std::env::var("MANTIS_SIZE").unwrap_or_default().split('x').filter_map(|v| v.parse().ok()).collect();
+        let (width, height) = if asked.len() == 2 { (asked[0], asked[1]) } else { (1360., 860.) };
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some("Mantis".into()), ..Default::default() }),
             window_min_size: Some(size(px(900.), px(600.))),
+            focus: !quiet,
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
+            mantis_ui::set_mode(cx, workspace::scripted_mode().unwrap_or_else(|| mantis_ui::mode_for(window.appearance())));
             let view = cx.new(|cx| Workspace::new(session, window, cx));
-            view.update(cx, |ws, cx| ws.focus_input(window, cx));
+            if !quiet {
+                view.update(cx, |ws, cx| ws.focus_input(window, cx));
+            }
             view
         })
         .expect("window opens");
@@ -79,6 +87,8 @@ fn main() {
             }
         })
         .detach();
-        cx.activate(true);
+        if !quiet {
+            cx.activate(true);
+        }
     });
 }

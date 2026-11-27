@@ -2,3 +2,7 @@
 # `target`, so `cargo clean` does not throw away a build that takes many minutes.
 [env]
 OCCT_ROOT = { value = ".occt", relative = true }
+
+# The design kit is a private repository; fetch it with the system git and its credentials.
+[net]
+git-fetch-with-cli = true

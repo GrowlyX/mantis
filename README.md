@@ -14,7 +14,7 @@ Mantis is a native Mac app built entirely in Rust on [GPUI](https://www.gpui.rs)
 | `mantis-sim` | Gravity test: every piece, screw and off-board item as a rigid body, joined only where a thread, a plug or a stated fixing joins them |
 | `mantis-render` | 3D renderer with per-pixel picking: Metal on macOS, with a CPU rasteriser as fallback and reference; runs headless |
 | `mantis-agent` | Claude Opus 5.5 design agent through `aisdk`, with typed board tools |
-| `mantis-app` | The GPUI app |
+| `mantis-app` | The GPUI app. Its whole interface is built from the Mantis UI kit (`GrowlyX/mantis-ui`, pinned by commit in `crates/mantis-app/Cargo.toml`); only the board view is drawn by Mantis itself |
 | `mantis-cli` | The same pipeline without a window |
 
 ## Run
@@ -37,6 +37,17 @@ mantis-cli export board.mantis out/          # write the PCBWay package
 mantis-cli part C25744                       # import any LCSC part and print its pins
 mantis-cli chat board.mantis "add a status LED on IO10"
 ```
+
+## Looking at the app without sitting at it
+
+A snapshot run opens the app in a given state, optionally presses things, writes a picture and quits. Its window stays behind whatever is in use and does not take the keyboard.
+
+```sh
+MANTIS_SNAPSHOT=out.png MANTIS_STATE=theme=light,tab=parts,chat=sample mantis board.mantis
+MANTIS_SNAPSHOT=out.png MANTIS_DO='rclick@SW4;item@2' MANTIS_SIZE=900x600 mantis board.mantis
+```
+
+`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model`, `select=REF`, `chat=sample`, `busy=1`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N` and `mode=copper`. `MANTIS_DO` takes steps separated by `;`: `click@x,y` and `rclick@x,y` in points from the top left of the content, `rclick@REF` on a component, `item@n` for the nth row of the menu that opened, and `wait@ms`. If the pictures come back black, the display is asleep: `caffeinate -d -u -t 600`.
 
 ## Mechanical parts are programs
 

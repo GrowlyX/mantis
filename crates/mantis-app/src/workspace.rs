@@ -1,13 +1,12 @@
 //! The main window: chat on the left, the live board on the right.
 
-use crate::text_input::{Submitted, TextInput};
-use crate::theme::Theme;
 use crate::viewport::Viewport;
 use futures::StreamExt;
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    Rgba, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, Stateful, Subscription, Window, actions, canvas, div, prelude::*, px, rgb,
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent,
+    Subscription, Window, actions, prelude::*,
 };
+use mantis_ui::{MessageScrollerHandle, Mode, ResizableHandle, ResizablePanel, ResizablePanelGroup, Submitted, TextInput, Toast};
 use mantis_agent::{Agent, AgentEvent, ModelChoice, Session};
 use mantis_core::board::Layer;
 use mantis_core::check::{Severity, TIERS};
@@ -20,7 +19,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+mod chat;
 mod edit;
+mod panel;
+mod stage;
 
 actions!(mantis, [Undo, Quit, DeleteSelection, RotateSelection, Deselect, NudgeLeft, NudgeRight, NudgeUp, NudgeDown]);
 
@@ -68,16 +70,66 @@ pub struct Workspace {
     /// Set to end the running turn after its current step.
     stop: Arc<std::sync::atomic::AtomicBool>,
     input: Entity<TextInput>,
+    /// The field the API key is pasted into before there is one.
+    key_input: Entity<TextInput>,
     view: Rc<RefCell<Viewport>>,
     tab: Tab,
     drag: Option<Drag>,
-    chat_scroll: ScrollHandle,
-    theme: Theme,
+    scroller: MessageScrollerHandle,
     focus: FocusHandle,
     /// Takes the keyboard while the pointer is working in the board view.
     stage_focus: FocusHandle,
-    menu: Option<edit::Menu>,
+    /// What the right-click menu is about: whatever was under the pointer when it opened.
+    menu_target: Pick,
+    /// The package waiting on the answer to "Upload to PCBWay?".
+    upload_zip: Option<PathBuf>,
+    confirm_upload: bool,
+    /// Parameter values being dragged, shown at once and applied when the dragging pauses.
+    param_edits: std::collections::BTreeMap<String, f64>,
+    param_generation: u64,
+    /// How many background runs of the CAD program are under way.
+    rebuilding: usize,
     _subs: Vec<Subscription>,
+}
+
+/// The appearance a test run asks for with `MANTIS_STATE=theme=light`, if it does.
+pub fn scripted_mode() -> Option<Mode> {
+    let state = std::env::var("MANTIS_STATE").unwrap_or_default();
+    state.split(',').find_map(|p| match p {
+        "theme=light" => Some(Mode::Light),
+        "theme=dark" => Some(Mode::Dark),
+        _ => None,
+    })
+}
+
+/// A colour as the three bytes the board renderer takes.
+fn bytes(c: Hsla) -> [u8; 3] {
+    let c = Rgba::from(c);
+    [(c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8]
+}
+
+/// A kit callback that acts on the workspace. Kit components report through
+/// `Fn(T, &mut Window, &mut App)`; this is the bridge from that to `&mut Workspace`.
+fn on<T: 'static>(cx: &Context<Workspace>, f: impl Fn(&mut Workspace, T, &mut Window, &mut Context<Workspace>) + 'static) -> impl Fn(T, &mut Window, &mut App) + 'static {
+    let view = cx.entity().downgrade();
+    move |value, window, cx| {
+        let _ = view.update(cx, |this, cx| {
+            f(this, value, window, cx);
+            cx.notify();
+        });
+    }
+}
+
+/// The same bridge for a click.
+fn click(cx: &Context<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let act = on(cx, move |this, _: (), window, cx| f(this, window, cx));
+    move |_, window, cx| act((), window, cx)
+}
+
+/// And for a menu item, which reports with no value.
+fn chosen(cx: &Context<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
+    let act = on(cx, move |this, _: (), window, cx| f(this, window, cx));
+    move |window, cx| act((), window, cx)
 }
 
 fn tool_label(name: &str) -> &'static str {
@@ -92,10 +144,9 @@ fn tool_label(name: &str) -> &'static str {
         "read_datasheet" => "Datasheet",
         "add_mechanical" => "Add item",
         "add_mount_hole" => "Add hole",
-        "set_enclosure" => "Enclosure",
+        "cad" => "CAD",
         "add_wire" => "Add wire",
         "remove_wire" => "Remove wire",
-        "get_enclosure" => "Read enclosure",
         "remove_mount_hole" => "Remove hole",
         "remove_mechanical" => "Remove item",
         "set_pin_role" => "Pin role",
@@ -118,29 +169,27 @@ fn tool_label(name: &str) -> &'static str {
     }
 }
 
-/// Exact money: four decimals under a dollar so a real cost never shows as $0.00.
-fn money(v: f64) -> String {
-    if v < 1.0 { format!("${v:.4}") } else { format!("${v:.2}") }
-}
-
-fn bytes(c: Rgba) -> [u8; 3] {
-    [(c.r * 255.0) as u8, (c.g * 255.0) as u8, (c.b * 255.0) as u8]
-}
-
 impl Workspace {
     pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let theme = Theme::for_appearance(window.appearance());
         let key = mantis_agent::anthropic_key();
         let has_key = key.is_some();
-        let input = cx.new(|cx| TextInput::new("", cx));
+        // Both fields sit inside an input group, which draws the field around them.
+        let bare = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut input = TextInput::new(placeholder, window, cx);
+                input.bare = true;
+                input
+            })
+        };
+        let input = bare("Describe a board or ask about a part", window, cx);
+        let key_input = bare("sk-ant-...", window, cx);
         let subs = vec![
             cx.subscribe(&input, |this, _, ev: &Submitted, cx| this.submit(ev.0.clone(), cx)),
-            cx.observe_window_appearance(window, |this, window, cx| {
-                if std::env::var_os("MANTIS_STATE").is_none_or(|v| !v.to_string_lossy().contains("theme=")) {
-                    this.theme = Theme::for_appearance(window.appearance());
+            cx.subscribe(&key_input, |this, _, ev: &Submitted, cx| this.save_key(ev.0.clone(), cx)),
+            cx.observe_window_appearance(window, |_, window, cx| {
+                if scripted_mode().is_none() {
+                    mantis_ui::set_mode(cx, mantis_ui::mode_for(window.appearance()));
                 }
-                this.sync_input(cx);
-                cx.notify();
             }),
         ];
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -153,17 +202,21 @@ impl Workspace {
             items: Vec::new(),
             busy: false,
             input,
+            key_input,
             view: Rc::new(RefCell::new(Viewport::new())),
             tab: Tab::Checks,
             drag: None,
-            chat_scroll: ScrollHandle::new(),
-            theme,
+            scroller: MessageScrollerHandle::new(),
             focus: cx.focus_handle(),
             stage_focus: cx.focus_handle(),
-            menu: None,
+            menu_target: Pick::None,
+            upload_zip: None,
+            confirm_upload: false,
+            param_edits: Default::default(),
+            param_generation: 0,
+            rebuilding: 0,
             _subs: subs,
         };
-        ws.sync_input(cx);
         eprintln!("mantis: drawing with {}", ws.view.borrow().renderer());
         let fetched = ws.view.borrow().fetched.clone();
         // Boards saved by an older build get their parts' models and datasheets attached.
@@ -237,14 +290,28 @@ impl Workspace {
                         .detach();
                     }
                 }
-                // Open the right-click menu for a component, as if it had been clicked.
-                Some(("menu", refdes)) => {
-                    let found = self.session.lock().ok().and_then(|s| s.board.comp_index(refdes));
-                    if let Some(i) = found {
-                        self.view.borrow_mut().selected = Pick::Component(i);
-                        self.menu = Some(edit::Menu { pos: gpui::point(px(760.), px(240.)), target: Pick::Component(i) });
-                    }
+                // The states that are otherwise reached only by clicking.
+                Some(("key", "none")) => self.has_key = false,
+                Some(("key", "bad")) => {
+                    self.has_key = false;
+                    self.key_error = Some("Paste a key that starts with sk-ant-".into());
                 }
+                Some(("upload", _)) => {
+                    self.upload_zip = Some(PathBuf::from("/tmp/x.zip"));
+                    self.confirm_upload = true;
+                }
+                Some(("toast", _)) => {
+                    // Shown once the window is up, as a real one would be.
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                        let _ = cx.update(|cx| {
+                            Toast::error("Could not route").description("USB_DP, USB_DM").show(cx);
+                            Toast::success("Routed").show(cx);
+                        });
+                    })
+                    .detach();
+                }
+                Some(("busy", _)) => self.busy = true,
                 // Move a component by hand, through the same code a drag ends with.
                 Some(("drag", spec)) => {
                     let mut it = spec.split(':');
@@ -257,8 +324,6 @@ impl Workspace {
                     }
                 }
                 Some(("mode", "copper")) => self.view.borrow_mut().set_mode(ViewMode::Layout),
-                Some(("theme", "light")) => self.theme = Theme::for_appearance(gpui::WindowAppearance::Light),
-                Some(("theme", "dark")) => self.theme = Theme::for_appearance(gpui::WindowAppearance::Dark),
                 Some(("ask", text)) => self.submit(text.to_string(), cx),
                 Some(("chat", "sample")) => {
                     self.has_key = true;
@@ -267,17 +332,29 @@ impl Workspace {
                         Item::Tool { name: "inspect".into(), state: ToolState::Ok, summary: "R3".into() },
                         Item::Tool { name: "run_checks".into(), state: ToolState::Ok, summary: "0 errors, 1 warnings".into() },
                         Item::Tool { name: "add_block".into(), state: ToolState::Failed, summary: "unknown block kind i2c_sensor".into() },
+                        Item::Tool { name: "cad".into(), state: ToolState::Running, summary: String::new() },
                         Item::Assistant("R3 is a 10k pull-up from +3V3 to the EN pin on U2. With C5 it holds the chip in reset until the 3.3 V rail has settled.\n\nThe checks report 0 errors and 1 warning: IO20 on U2 is not connected to anything.".into()),
                         Item::Exported { dir: PathBuf::from("/tmp"), zip: PathBuf::from("/tmp/x.zip"), files: 14 },
-                        Item::Error("Could not route: USB_DP".into()),
+                        Item::Error("The model stopped responding: connection reset by peer".into()),
+                        Item::Link("https://www.pcbway.com/orderonline.aspx?id=1234".into()),
                     ];
                 }
                 _ => {}
             }
         }
-        self.sync_input(cx);
+        self.scripted_presses(window, cx);
         let Some(path) = std::env::var_os("MANTIS_SNAPSHOT").map(PathBuf::from) else { return };
         let id = crate::snapshot::window_id(window);
+        // The snapshot window stays behind whatever is in use, where macOS would not draw it.
+        cx.spawn_in(window, async move |_, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                if cx.update(|window, _| crate::snapshot::draw_soon(window)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |_, cx| {
             let wait = std::env::var("MANTIS_SNAPSHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(1800);
             cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
@@ -294,19 +371,62 @@ impl Workspace {
         .detach();
     }
 
-    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.input.focus_handle(cx));
+    /// Test hook: `MANTIS_DO` presses things as a person would, once the first frame is up.
+    /// Steps are separated by `;`: `click@x,y` and `rclick@x,y` in window points from the top
+    /// left, `rclick@REF` on a component where it is drawn, `item@n` for the nth row of the menu
+    /// that opened, and `wait@ms`.
+    fn scripted_presses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::snapshot::{Press, post_mouse};
+        let steps: Vec<String> = std::env::var("MANTIS_DO").unwrap_or_default().split(';').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+        if steps.is_empty() {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
+            let mut last = (0.0f64, 0.0f64);
+            for step in steps {
+                let (what, arg) = step.split_once('@').unwrap_or((step.as_str(), ""));
+                if what == "wait" {
+                    cx.background_executor().timer(std::time::Duration::from_millis(arg.parse().unwrap_or(300))).await;
+                    continue;
+                }
+                if what == "item" {
+                    // The nth row of the menu the last press opened, which hangs just right of it.
+                    let (x, y) = (last.0 + 60., last.1 + 20. + 36. * arg.parse::<f64>().unwrap_or(0.));
+                    let _ = cx.update(|window, _| post_mouse(window, Press::LeftDown, x, y));
+                    cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
+                    let _ = cx.update(|window, _| post_mouse(window, Press::LeftUp, x, y));
+                    cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                    continue;
+                }
+                // Where to press, from the top left of the window's content.
+                let at = this.update_in(cx, |this, _, _| {
+                    let xy: Vec<f32> = arg.split(',').filter_map(|v| v.parse().ok()).collect();
+                    let point = if xy.len() == 2 {
+                        Some((xy[0], xy[1]))
+                    } else {
+                        let s = this.session.lock().ok()?;
+                        let c = s.board.comp(arg)?;
+                        let p = this.view.borrow().screen_point([to_mm(c.pos.x) as f32, to_mm(c.pos.y) as f32, 0.5])?;
+                        Some((f32::from(p.x), f32::from(p.y)))
+                    };
+                    point.map(|(x, y)| (x as f64, y as f64))
+                });
+                let Ok(Some((x, y))) = at else { continue };
+                last = (x, y);
+                let (down, up) = if what == "rclick" { (Press::RightDown, Press::RightUp) } else { (Press::LeftDown, Press::LeftUp) };
+                let _ = cx.update(|window, _| post_mouse(window, down, x, y));
+                cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
+                let _ = cx.update(|window, _| post_mouse(window, up, x, y));
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            }
+        })
+        .detach();
     }
 
-    fn sync_input(&self, cx: &mut Context<Self>) {
-        let (t, placeholder) = (self.theme, if self.has_key { "Describe a board or ask about a part" } else { "Anthropic API key" });
-        self.input.update(cx, |i, cx| {
-            i.placeholder = placeholder.into();
-            i.text_color = t.text.into();
-            i.placeholder_color = t.muted.into();
-            i.accent = t.accent.into();
-            cx.notify();
-        });
+    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = if self.has_key { &self.input } else { &self.key_input };
+        window.focus(&field.focus_handle(cx));
     }
 
     // Selection ----------------------------------------------------------------
@@ -403,28 +523,32 @@ impl Workspace {
 
     // Chat ---------------------------------------------------------------------
 
+    /// Keep the Anthropic key that was pasted, if it looks like one.
+    fn save_key(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = text.trim().to_string();
+        if !text.starts_with("sk-ant-") || text.len() < 40 {
+            self.key_error = Some("Paste a key that starts with sk-ant-".into());
+            cx.notify();
+            return;
+        }
+        match mantis_agent::save_anthropic_key(&text) {
+            Ok(()) => {
+                *self.agent.lock().unwrap() = Some(Agent::new(ModelChoice::default(), text).with_cancel(self.stop.clone()));
+                self.has_key = true;
+                self.key_error = None;
+                self.key_input.update(cx, |i, cx| i.clear(cx));
+            }
+            Err(e) => self.key_error = Some(format!("{e:#}")),
+        }
+        cx.notify();
+    }
+
     fn submit(&mut self, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
         if text.is_empty() || self.busy {
             return;
         }
         if !self.has_key {
-            if !text.starts_with("sk-ant-") || text.len() < 40 {
-                self.key_error = Some("Paste a key that starts with sk-ant-".into());
-                cx.notify();
-                return;
-            }
-            match mantis_agent::save_anthropic_key(&text) {
-                Ok(()) => {
-                    *self.agent.lock().unwrap() = Some(Agent::new(ModelChoice::default(), text).with_cancel(self.stop.clone()));
-                    self.has_key = true;
-                    self.key_error = None;
-                    self.input.update(cx, |i, cx| i.clear(cx));
-                    self.sync_input(cx);
-                }
-                Err(e) => self.key_error = Some(format!("{e:#}")),
-            }
-            cx.notify();
             return;
         }
         self.input.update(cx, |i, cx| i.clear(cx));
@@ -434,7 +558,7 @@ impl Workspace {
         };
         self.items.push(Item::User(text));
         self.busy = true;
-        self.chat_scroll.scroll_to_bottom();
+        self.scroller.scroll_to_end(true);
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<AgentEvent>();
         let (agent, session) = (self.agent.clone(), self.session.clone());
@@ -481,7 +605,7 @@ impl Workspace {
             AgentEvent::Error(e) => self.items.push(Item::Error(e)),
             AgentEvent::BoardChanged | AgentEvent::Done => {}
         }
-        self.chat_scroll.scroll_to_bottom();
+        self.scroller.scroll_to_end(true);
         cx.notify();
     }
 
@@ -494,9 +618,9 @@ impl Workspace {
             Ok(r)
         });
         match result {
-            Ok(r) if r.nets_failed.is_empty() => {}
-            Ok(r) => self.items.push(Item::Error(format!("Could not route: {}", r.nets_failed.join(", ")))),
-            Err(e) => self.items.push(Item::Error(format!("{e:#}"))),
+            Ok(r) if r.nets_failed.is_empty() => drop(Toast::success("Routed").show(cx)),
+            Ok(r) => drop(Toast::error("Could not route").description(r.nets_failed.join(", ")).show(cx)),
+            Err(e) => drop(Toast::error("Could not route").description(format!("{e:#}")).show(cx)),
         }
         let _ = self.session.lock().unwrap().save();
         cx.notify();
@@ -517,11 +641,12 @@ impl Workspace {
                 self.items.push(Item::Exported { dir: r.dir, zip: r.gerber_zip, files: r.gerber_files.len() + 3 + r.mechanical.len() });
             }
             Err(e) => {
+                // The reasons are the failing checks, so show them.
                 self.tab = Tab::Checks;
-                self.items.push(Item::Error(format!("{e:#}")));
+                Toast::error("Could not export").description(format!("{e:#}")).show(cx);
             }
         }
-        self.chat_scroll.scroll_to_bottom();
+        self.scroller.scroll_to_end(true);
         cx.notify();
     }
 
@@ -540,9 +665,9 @@ impl Workspace {
                         cx.open_url(&url);
                         this.items.push(Item::Link(url));
                     }
-                    Err(e) => this.items.push(Item::Error(format!("{e:#}"))),
+                    Err(e) => drop(Toast::error("Could not upload").description(format!("{e:#}")).show(cx)),
                 }
-                this.chat_scroll.scroll_to_bottom();
+                this.scroller.scroll_to_end(true);
                 cx.notify();
             });
         })
@@ -558,7 +683,6 @@ impl Workspace {
 
     /// Replay the gravity test in the view, starting with the way up that shows the most.
     fn gravity(&mut self, way: Option<usize>, cx: &mut Context<Self>) {
-        self.menu = None;
         if let Ok(mut s) = self.session.lock()
             && let Some(report) = s.gravity()
         {
@@ -572,13 +696,19 @@ impl Workspace {
 
     fn stage_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.stage_focus);
-        if self.menu.take().is_some() {
-            cx.notify();
-        }
         let flat = self.view.borrow().mode == ViewMode::Layout;
         let left = ev.button == MouseButton::Left;
         // Dragging what is already selected moves it; anything else moves the camera.
         let under = Self::subject(self.view.borrow().pick_at(ev.position));
+        if ev.button == MouseButton::Right {
+            // The menu that is about to open is for whatever is under the pointer.
+            self.menu_target = under;
+            if under != Pick::None && self.view.borrow().play.is_none() {
+                self.view.borrow_mut().selected = under;
+            }
+            cx.notify();
+            return;
+        }
         // A replay is for looking at: the pointer only moves the camera.
         let replaying = self.view.borrow().play.is_some();
         let grab = if left && !ev.modifiers.shift && !replaying { self.begin_grab(ev.position, under) } else { None };
@@ -667,16 +797,6 @@ impl Workspace {
         if let Some(g) = d.as_mut().and_then(|d| d.grab.take()) {
             self.end_grab(g, cx);
         }
-        // A right-click that did not turn into a pan opens the menu for what is under it.
-        if ev.button == MouseButton::Right && d.as_ref().is_some_and(|d| !d.moved) && self.view.borrow().play.is_none() {
-            let target = Self::subject(self.view.borrow().pick_at(ev.position));
-            if target != Pick::None {
-                self.view.borrow_mut().selected = target;
-            }
-            self.menu = Some(edit::Menu { pos: ev.position, target });
-            cx.notify();
-            return;
-        }
         if d.as_ref().is_some_and(|d| d.wire.is_some()) {
             // Let go: the wire keeps the length it had, the grip it was given and the shape it reached.
             let live = self.view.borrow_mut().live.take();
@@ -726,496 +846,6 @@ impl Workspace {
         cx.notify();
     }
 
-    // Pieces ---------------------------------------------------------------------
-
-    fn button(&self, id: &'static str, label: &'static str, fill: Rgba) -> Stateful<Div> {
-        div()
-            .id(id)
-            .h(px(28.))
-            .px(px(12.))
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .bg(fill)
-            .text_color(rgb(0xffffff))
-            .text_size(px(13.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.88))
-            .child(label)
-    }
-
-    fn badge(&self, label: &'static str, fill: Rgba, dark_text: bool) -> Div {
-        div()
-            .h(px(18.))
-            .px(px(6.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .rounded(px(4.))
-            .bg(fill)
-            .text_color(if dark_text { rgb(0x111111) } else { rgb(0xffffff) })
-            .text_size(px(10.5))
-            .font_weight(FontWeight::BOLD)
-            .child(label)
-    }
-
-    fn segment<T: Copy + PartialEq + 'static>(&self, id: &'static str, options: &[(T, &'static str)], current: T, on_pick: impl Fn(&mut Self, T, &mut Context<Self>) + Copy + 'static, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let mut row = div().flex().flex_none().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(t.raised);
-        for (i, &(value, label)) in options.iter().enumerate() {
-            let active = value == current;
-            row = row.child(
-                div()
-                    .id((id, i))
-                    .h(px(24.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(t.neutral).text_color(rgb(0xffffff)))
-                    .when(!active, |d| d.text_color(t.muted))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        on_pick(this, value, cx);
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
-        }
-        row
-    }
-
-    fn render_item(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let t = self.theme;
-        match item {
-            Item::User(text) => div()
-                .flex()
-                .justify_end()
-                .child(div().max_w(px(300.)).px(px(12.)).py(px(8.)).rounded(px(12.)).bg(t.raised).child(SharedString::from(text.clone())))
-                .into_any_element(),
-            Item::Assistant(text) => div().flex().flex_col().gap(px(8.)).children(text.split("\n\n").map(|p| div().child(SharedString::from(p.trim().to_string())))).into_any_element(),
-            Item::Tool { name, state, summary } => {
-                let dot = match state {
-                    ToolState::Running => t.muted,
-                    ToolState::Ok => t.green,
-                    ToolState::Failed => t.red,
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.5))
-                    .child(div().size(px(7.)).flex_none().rounded_full().bg(dot))
-                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(tool_label(name)))
-                    .child(div().min_w_0().truncate().text_color(t.muted).child(SharedString::from(summary.clone())))
-                    .into_any_element()
-            }
-            Item::Error(text) => div().text_color(t.red).child(SharedString::from(text.clone())).into_any_element(),
-            Item::Link(url) => {
-                let url = url.clone();
-                div()
-                    .id(("link", ix))
-                    .text_color(t.accent)
-                    .cursor_pointer()
-                    .truncate()
-                    .on_click(cx.listener({
-                        let url = url.clone();
-                        move |_, _: &ClickEvent, _, cx| cx.open_url(&url)
-                    }))
-                    .child(SharedString::from(url))
-                    .into_any_element()
-            }
-            Item::Exported { dir, zip, files } => {
-                let (dir, zip) = (dir.clone(), zip.clone());
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .p(px(10.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(t.border)
-                    .child(div().flex_1().min_w_0().child(div().font_weight(FontWeight::SEMIBOLD).child("PCBWay package")).child(div().text_color(t.muted).text_size(px(12.)).child(format!("{files} files"))))
-                    .child(self.button("reveal", "Reveal", t.neutral).id(("reveal", ix)).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.reveal_path(&dir))))
-                    .child(self.button("upload", "Upload", t.green).id(("upload", ix)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.upload(zip.clone(), cx))))
-                    .into_any_element()
-            }
-        }
-    }
-
-    fn render_chat(&self, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let name = self.session.lock().map(|s| s.board.name.clone()).unwrap_or_default();
-        let selection = self.describe(self.view.borrow().selected);
-        let stopping = self.busy && self.stop.load(std::sync::atomic::Ordering::SeqCst);
-        let items: Vec<gpui::AnyElement> = self.items.iter().enumerate().map(|(i, it)| self.render_item(i, it, cx)).collect();
-
-        div()
-            .w(px(400.))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(t.panel)
-            .border_r_1()
-            .border_color(t.border)
-            .child(div().h(px(44.)).flex_none().px(px(16.)).flex().items_center().border_b_1().border_color(t.border).child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).truncate().child(SharedString::from(name))))
-            .child(
-                div()
-                    .id("chat")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.chat_scroll)
-                    .p(px(16.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .children(items)
-                    .when(self.busy, |d| d.child(div().text_color(t.muted).text_size(px(12.5)).child(if stopping { "Stopping…" } else { "Working…" }))),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .border_t_1()
-                    .border_color(t.border)
-                    .when_some(selection, |d, (label, _, _)| {
-                        d.child(
-                            div().flex().child(
-                                div()
-                                    .id("chip")
-                                    .h(px(22.))
-                                    .px(px(8.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .rounded(px(5.))
-                                    .bg(t.accent)
-                                    .text_color(rgb(0xffffff))
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.select(Pick::None, cx)))
-                                    .child(SharedString::from(label))
-                                    .child("×"),
-                            ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().flex_1().min_w_0().h(px(36.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.raised).when(self.key_error.is_some(), |d| d.border_1().border_color(t.red)).child(self.input.clone()))
-                            .when(!self.busy, |d| {
-                                d.child(self.button("send", if self.has_key { "Send" } else { "Save" }, t.accent).h(px(36.)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    let text = this.input.read(cx).text().to_string();
-                                    this.submit(text, cx);
-                                })))
-                            })
-                            .when(self.busy, |d| {
-                                d.child(self.button("stop", "Stop", t.red).h(px(36.)).when(stopping, |b| b.opacity(0.4)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    cx.notify();
-                                })))
-                            }),
-                    )
-                    .when_some(self.key_error.clone(), |d, e| d.child(div().text_color(t.red).text_size(px(12.)).child(SharedString::from(e)))),
-            )
-    }
-
-    fn render_stage(&self, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let (view, session, stage, accent) = (self.view.clone(), self.session.clone(), t.stage, bytes(t.accent));
-        let paint_view = self.view.clone();
-        let mode = self.view.borrow().mode;
-        let (case, exploded) = (self.view.borrow().case, self.view.borrow().exploded);
-        let (has_case, testable) = self.session.lock().map(|s| (s.board.enclosure.is_some() || s.board.cad.is_some(), s.board.enclosure.is_some() || s.board.cad.is_some() || !s.board.mechanicals.is_empty())).unwrap_or((false, false));
-        let way = self.view.borrow().play.as_ref().map(|p| p.run);
-        let selection = self.describe(self.view.borrow().selected);
-        let stop = |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .overflow_hidden()
-            .bg(rgb(((stage[0] as u32) << 16) | ((stage[1] as u32) << 8) | stage[2] as u32))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::stage_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::stage_down))
-            .on_mouse_move(cx.listener(Self::stage_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::stage_up))
-            .on_mouse_up(MouseButton::Right, cx.listener(Self::stage_up))
-            .on_scroll_wheel(cx.listener(Self::stage_scroll))
-            .track_focus(&self.stage_focus)
-            .key_context("Stage")
-            .on_action(cx.listener(|this, _: &DeleteSelection, _, cx| {
-                let target = Self::subject(this.view.borrow().selected);
-                this.delete(target, cx);
-            }))
-            .on_action(cx.listener(|this, _: &RotateSelection, _, cx| {
-                let target = Self::subject(this.view.borrow().selected);
-                this.rotate(target, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Deselect, _, cx| {
-                this.menu = None;
-                this.view.borrow_mut().stop_play();
-                this.select(Pick::None, cx);
-            }))
-            .on_action(cx.listener(|this, _: &NudgeLeft, _, cx| this.nudge(-0.25, 0.0, cx)))
-            .on_action(cx.listener(|this, _: &NudgeRight, _, cx| this.nudge(0.25, 0.0, cx)))
-            .on_action(cx.listener(|this, _: &NudgeUp, _, cx| this.nudge(0.0, 0.25, cx)))
-            .on_action(cx.listener(|this, _: &NudgeDown, _, cx| this.nudge(0.0, -0.25, cx)))
-            .child(
-                canvas(
-                    move |bounds, window, _| view.borrow_mut().prepare(bounds, window.scale_factor(), &session, stage, accent),
-                    move |bounds, _, window, _| paint_view.borrow_mut().paint(bounds, window),
-                )
-                .size_full(),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(12.))
-                    .left(px(12.))
-                    .flex()
-                    .gap(px(8.))
-                    .on_mouse_down(MouseButton::Left, stop)
-                    .when_some(way, |d, way| {
-                        // While a gravity test is replayed, the toolbar picks which way up to watch.
-                        let ways = [(0usize, "Upright"), (1, "Upside down"), (2, "Front"), (3, "Back"), (4, "Left"), (5, "Right")];
-                        d.child(self.segment("way", &ways, way, |this, w, _| this.view.borrow_mut().show_way(w), cx)).when(has_case, |d| {
-                            d.child(self.segment("see", &[(CaseView::Closed, "Case"), (CaseView::Ghost, "Ghost")], if case == CaseView::Closed { CaseView::Closed } else { CaseView::Ghost }, |this, c, _| this.view.borrow_mut().case = c, cx))
-                        })
-                    })
-                    .when(way.is_none(), |d| d.child(self.segment("mode", &[(ViewMode::Realistic, "3D"), (ViewMode::Layout, "Copper")], mode, |this, m, _| this.view.borrow_mut().set_mode(m), cx)))
-                    .when(way.is_none() && has_case && mode == ViewMode::Realistic, |d| {
-                        d.child(self.segment("case", &[(CaseView::Closed, "Case"), (CaseView::Ghost, "Ghost"), (CaseView::Hidden, "Board")], case, |this, c, _| this.view.borrow_mut().case = c, cx))
-                            .child(self.segment("explode", &[(false, "Assembled"), (true, "Exploded")], exploded, |this, e, _| this.view.borrow_mut().exploded = e, cx))
-                    }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(12.))
-                    .right(px(12.))
-                    .flex()
-                    .gap(px(8.))
-                    .on_mouse_down(MouseButton::Left, stop)
-                    .when_some(way, |d, way| {
-                        d.child(self.button("replay", "Replay", t.neutral).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.view.borrow_mut().show_way(way);
-                            cx.notify();
-                        })))
-                        .child(self.button("done", "Done", t.accent).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.view.borrow_mut().stop_play();
-                            cx.notify();
-                        })))
-                    })
-                    .when(way.is_none(), |d| {
-                        d.when(testable, |d| d.child(self.button("gravity", "Gravity", t.neutral).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.gravity(None, cx)))))
-                            .child(self.button("fit", "Fit", t.neutral).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.view.borrow_mut().refit();
-                                cx.notify();
-                            })))
-                            .child(self.button("route", "Route", t.neutral).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.route(cx))))
-                            .child(self.button("export", "Export", t.green).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export(cx))))
-                    }),
-            )
-            .children(self.render_menu(cx))
-            .when_some(selection, |d, (label, detail, why)| {
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(12.))
-                        .left(px(12.))
-                        .max_w(px(340.))
-                        .p(px(12.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .rounded(px(10.))
-                        .bg(t.panel)
-                        .border_1()
-                        .border_color(t.border)
-                        .on_mouse_down(MouseButton::Left, stop)
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(label)))
-                        .child(div().text_color(t.muted).text_size(px(12.)).child(SharedString::from(detail)))
-                        .when(!why.is_empty(), |d| d.child(div().text_size(px(12.5)).child(SharedString::from(why)))),
-                )
-            })
-    }
-
-    fn render_checks(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let t = self.theme;
-        let mut s = self.session.lock().unwrap();
-        let refs: Vec<String> = s.board.components.iter().map(|c| c.refdes.clone()).collect();
-        let report = s.report().clone();
-        drop(s);
-        let mut rows = Vec::new();
-        for (tier, name, method) in TIERS {
-            let (label, fill, dark) = match report.tier_worst(tier) {
-                Some(Severity::Error) => ("FAIL", t.red, false),
-                Some(Severity::Warning) => ("WARN", t.yellow, true),
-                _ => ("PASS", t.green, false),
-            };
-            rows.push(
-                div()
-                    .h(px(30.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(self.badge(label, fill, dark))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(name))
-                    .child(div().text_color(t.muted).text_size(px(12.)).truncate().child(method))
-                    .into_any_element(),
-            );
-            for (i, d) in report.tier(tier).enumerate() {
-                let (label, fill, dark) = match (&d.waived, d.severity) {
-                    (Some(_), _) => ("WAIVED", t.grey_badge, false),
-                    (None, Severity::Error) => ("ERROR", t.red, false),
-                    (None, Severity::Warning) => ("WARN", t.yellow, true),
-                    (None, Severity::Info) => ("INFO", t.grey_badge, false),
-                };
-                let target = refs.iter().position(|r| *r == d.subject || d.subject.starts_with(&format!("{r} ")));
-                rows.push(
-                    div()
-                        .id(("diag", tier as usize * 1000 + i))
-                        .py(px(5.))
-                        .pl(px(46.))
-                        .flex()
-                        .flex_none()
-                        .items_start()
-                        .gap(px(10.))
-                        .text_size(px(12.5))
-                        .when(target.is_some(), |d| d.cursor_pointer())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(ci) = target {
-                                this.select(Pick::Component(ci), cx);
-                            }
-                        }))
-                        .child(self.badge(label, fill, dark))
-                        .child(div().flex_1().min_w_0().child(SharedString::from(d.message.clone())))
-                        .into_any_element(),
-                );
-            }
-        }
-        rows
-    }
-
-    fn render_parts(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let t = self.theme;
-        let s = self.session.lock().unwrap();
-        let quote = bom::quote(&s.board, 5);
-        let index: Vec<(String, usize)> = s.board.components.iter().enumerate().map(|(i, c)| (c.refdes.clone(), i)).collect();
-        drop(s);
-        let mut rows: Vec<gpui::AnyElement> = quote
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let first = index.iter().find(|(r, _)| *r == c.line.refs[0]).map(|x| x.1);
-                let refs = if c.line.refs.len() > 4 { format!("{} +{}", c.line.refs[..3].join(" "), c.line.refs.len() - 3) } else { c.line.refs.join(" ") };
-                let stock = c.line.offer.as_ref().map(|o| o.stock).unwrap_or(0);
-                div()
-                    .id(("part", i))
-                    .h(px(30.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(12.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(ci) = first {
-                            this.select(Pick::Component(ci), cx);
-                        }
-                    }))
-                    .child(div().w(px(130.)).flex_none().truncate().font_weight(FontWeight::MEDIUM).child(SharedString::from(refs)))
-                    .child(div().w(px(150.)).flex_none().truncate().child(SharedString::from(c.line.value.clone())))
-                    .child(div().flex_1().min_w_0().truncate().text_color(t.muted).child(SharedString::from(format!("{} · {}", c.line.mpn, c.line.package))))
-                    .when(stock == 0, |d| d.child(self.badge("NO STOCK", t.red, false)))
-                    .child(div().w(px(80.)).flex_none().flex().justify_end().child(c.unit_price.map(money).unwrap_or_default()))
-                    .child(div().w(px(70.)).flex_none().flex().justify_end().font_weight(FontWeight::MEDIUM).child(c.extended.map(money).unwrap_or_default()))
-                    .into_any_element()
-            })
-            .collect();
-        rows.push(
-            div()
-                .h(px(34.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(12.))
-                .border_t_1()
-                .border_color(t.border)
-                .child(div().flex_1().text_color(t.muted).child(format!("Parts for {} boards", quote.boards)))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(money(quote.parts_total)))
-                .into_any_element(),
-        );
-        rows
-    }
-
-    /// The CAD program's parameters: one row each, stepped down or up, or put back to the program's own value.
-    fn render_model(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let t = self.theme;
-        let built = self.session.lock().ok().and_then(|s| mantis_cad::built(&s.board));
-        let Some(built) = built else { return Vec::new() };
-        let small = |id: (&'static str, usize), label: &'static str| div().id(id).w(px(26.)).h(px(22.)).flex().items_center().justify_center().rounded(px(5.)).bg(t.neutral).text_color(rgb(0xffffff)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).cursor_pointer().hover(|s| s.opacity(0.88)).child(label);
-        built
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let step = p.step.unwrap_or(if p.value.abs() >= 20.0 { 1.0 } else { 0.1 });
-                let clamp = move |v: f64, min: Option<f64>, max: Option<f64>| ((v.max(min.unwrap_or(f64::MIN)).min(max.unwrap_or(f64::MAX))) * 1e4).round() / 1e4;
-                let (name, value, min, max) = (p.name.clone(), p.value, p.min, p.max);
-                let (down, up, reset) = (name.clone(), name.clone(), name.clone());
-                let changed = (p.value - p.default).abs() > 1e-9;
-                let shown = if (p.value - p.value.round()).abs() < 1e-9 { format!("{:.0} {}", p.value, p.unit) } else { format!("{} {}", p.value, p.unit) };
-                div()
-                    .h(px(30.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(div().w(px(280.)).flex_none().truncate().font_weight(FontWeight::MEDIUM).child(SharedString::from(p.label.clone())))
-                    .child(small(("less", i), "−").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_param(down.clone(), Some(clamp(value - step, min, max)), cx))))
-                    .child(div().w(px(84.)).flex_none().flex().justify_center().child(SharedString::from(shown)))
-                    .child(small(("more", i), "+").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_param(up.clone(), Some(clamp(value + step, min, max)), cx))))
-                    .when(changed, |d| d.child(div().id(("reset", i)).h(px(22.)).px(px(8.)).flex().items_center().rounded(px(5.)).bg(t.neutral).text_color(rgb(0xffffff)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).cursor_pointer().hover(|s| s.opacity(0.88)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_param(reset.clone(), None, cx))).child("Reset")))
-                    .into_any_element()
-            })
-            .collect()
-    }
-
-    fn render_panel(&self, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let rows = match self.tab {
-            Tab::Checks => self.render_checks(cx),
-            Tab::Parts => self.render_parts(cx),
-            Tab::Model => self.render_model(cx),
-        };
-        let has_model = self.session.lock().map(|s| s.board.cad.is_some()).unwrap_or(false);
-        let tabs: &[(Tab, &'static str)] = if has_model { &[(Tab::Checks, "Checks"), (Tab::Parts, "Parts"), (Tab::Model, "Model")] } else { &[(Tab::Checks, "Checks"), (Tab::Parts, "Parts")] };
-        div()
-            .h(px(260.))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .bg(t.panel)
-            .border_t_1()
-            .border_color(t.border)
-            .child(div().flex_none().px(px(12.)).pt(px(10.)).pb(px(6.)).flex().child(self.segment("tab", tabs, self.tab, |this, v, _| this.tab = v, cx)))
-            .child(div().id("panel").flex_1().min_h_0().overflow_y_scroll().px(px(16.)).pb(px(12.)).flex().flex_col().children(rows))
-    }
 }
 
 impl Focusable for Workspace {
@@ -1226,23 +856,33 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A held wire is a running simulation: keep drawing frames until it is let go.
+        // A held wire or a replay is a running simulation: keep drawing frames while it moves.
         if self.view.borrow_mut().animating() {
             window.request_animation_frame();
         }
-        let t = self.theme;
-        div()
+        let right = ResizablePanelGroup::vertical("right")
+            .size_full()
+            .panel(ResizablePanel::new().default_size(70.).min_size(35.).child(self.stage(cx)))
+            .handle(ResizableHandle::new())
+            .panel(ResizablePanel::new().default_size(30.).min_size(12.).child(self.panel(cx)));
+        // The conversation opens about 400 points wide whatever the window's width, and can be
+        // dragged between 300 points and half the window.
+        let width = f32::from(window.viewport_size().width).max(600.);
+        let share = |points: f32| (points / width * 100.).min(50.);
+        let panes = ResizablePanelGroup::horizontal("main")
+            .size_full()
+            .panel(ResizablePanel::new().default_size(share(400.)).min_size(share(300.)).max_size(50.).child(self.chat(cx)))
+            .handle(ResizableHandle::new())
+            .panel(ResizablePanel::new().default_size(100. - share(400.)).child(right));
+        mantis_ui::root(cx)
             .size_full()
             .flex()
-            .bg(t.bg)
-            .text_color(t.text)
-            .text_size(px(13.))
-            .line_height(px(19.))
-            .font_family(".SystemUIFont")
             .track_focus(&self.focus)
             .key_context("Workspace")
             .on_action(cx.listener(Self::undo))
-            .child(self.render_chat(cx))
-            .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(self.render_stage(cx)).child(self.render_panel(cx)))
+            // Takes no room; it is what lets a toast show from anywhere.
+            .child(mantis_ui::toaster(cx))
+            .child(panes)
+            .child(self.upload_dialog(cx))
     }
 }
