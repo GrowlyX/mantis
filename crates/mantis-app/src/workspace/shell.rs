@@ -57,7 +57,7 @@ impl Workspace {
         let width = f32::from(window.viewport_size().width);
         let gutter: f32 = if width >= 1024. { 32. } else if width >= 640. { 24. } else { 16. };
         // With the rail folded away, the title starts after the window's buttons and the rail's control.
-        let start = gutter.max(self.band_start(window) + 28. + 12. - self.sidebar_width.get());
+        let start = gutter.max(self.band_start(window) + 28. + 14. - self.sidebar_width.get());
         let title: SharedString = crate::projects::title_of(&self.path).into();
         let show_board = div()
             .id("show-board")
@@ -92,6 +92,9 @@ impl Workspace {
             .w_full()
             .pl(px(start))
             .pr(px(gutter.min(16.)))
+            // One line runs under the band, the whole width of the window.
+            .border_b_1()
+            .border_color(ink.line)
             .child(div().flex().flex_col().flex_1().min_w_0().text_size(px(15.)).line_height(px(18.75)).font_weight(FontWeight::BOLD).child(ChatText::new(title).truncate()))
             .when(!self.board_open, |d| d.child(show_board))
             .into_any_element()

@@ -37,10 +37,10 @@ use thread::Effort;
 
 /// The band across the top of the window. It holds the window's own buttons, the sidebar's
 /// control and the logo, then each column's title, and it is what the window is dragged by.
-const BAND: f32 = 44.;
+const BAND: f32 = 48.;
 /// Where the window's close, minimise and zoom buttons are put, and how much room they take.
-pub const LIGHTS_X: f32 = 16.;
-pub const LIGHTS_Y: f32 = 14.;
+pub const LIGHTS_X: f32 = 20.;
+pub const LIGHTS_Y: f32 = 16.;
 const LIGHTS_WIDTH: f32 = 52.;
 
 actions!(mantis, [Undo, Quit, DeleteSelection, RotateSelection, Deselect, NudgeLeft, NudgeRight, NudgeUp, NudgeDown]);

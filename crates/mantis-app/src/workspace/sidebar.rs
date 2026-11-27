@@ -5,7 +5,7 @@ use super::ui::{Ink, SWIFT, spinner};
 use super::*;
 use crate::projects::{self, Entry};
 use gpui::{AnyElement, FontWeight, SharedString, div, px};
-use mantis_ui::{AlertDialog, ButtonVariant, ChatText, ContextMenu, Icon, Lockup, MenuContent, MenuItem, ScrollArea, Transition, alert_dialog_action, alert_dialog_cancel};
+use mantis_ui::{AlertDialog, ButtonVariant, ChatText, ContextMenu, Icon, MenuContent, MenuItem, ScrollArea, Transition, Wordmark, alert_dialog_action, alert_dialog_cancel};
 use std::time::SystemTime;
 
 pub(super) const EXPANDED: f32 = 224.;
@@ -88,7 +88,7 @@ impl Workspace {
     /// Where the top band's own content starts: past the window's buttons, unless the window
     /// is full screen and has none.
     pub(super) fn band_start(&self, window: &Window) -> f32 {
-        if window.is_fullscreen() { 12. } else { LIGHTS_X + LIGHTS_WIDTH + 10. }
+        if window.is_fullscreen() { 14. } else { LIGHTS_X + LIGHTS_WIDTH + 14. }
     }
 
     /// The control that folds the rail away or brings it back. It keeps its place in the top
@@ -114,21 +114,23 @@ impl Workspace {
             .child(Icon::new(if collapsed { "layout-sidebar-left-expand" } else { "layout-sidebar-left-collapse" }).size(px(18.)))
     }
 
-    /// The rail's share of the top band: the logo, after the window's buttons and the control.
-    fn rail_head(&self, collapsed: f32, window: &Window) -> AnyElement {
+    /// The rail's share of the top band: the wordmark, after the window's buttons and the control.
+    fn rail_head(&self, collapsed: f32, window: &Window, cx: &App) -> AnyElement {
         div()
             .id("rail-head")
             .relative()
             .flex_none()
             .h(px(BAND))
-            .mb(px(4.))
+            .mb(px(8.))
+            .border_b_1()
+            .border_color(Ink::of(cx).line)
             // Pressed twice, the band does what a title bar does.
             .on_click(|ev, window, _| {
                 if ev.click_count() == 2 {
                     window.titlebar_double_click();
                 }
             })
-            .child(div().absolute().top(px((BAND - 20.) / 2.)).left(px(self.band_start(window) + 28. + 8. - 8. * collapsed)).opacity(1. - collapsed).child(Lockup::new(px(20.))))
+            .child(div().absolute().top(px((BAND - 18.) / 2.)).left(px(self.band_start(window) + 28. + 12. - 8. * collapsed)).opacity(1. - collapsed).child(Wordmark::new(px(18.))))
             .into_any_element()
     }
 
@@ -283,7 +285,7 @@ impl Workspace {
                 .h_full()
                 .w(px(EXPANDED))
                 .pb(px(10.))
-                .child(self.rail_head(collapsed, window))
+                .child(self.rail_head(collapsed, window, cx))
                 .child(actions)
                 // Folded away, the list is not there to be pressed.
                 .when(collapsed < 0.999, |d| d.child(history)),
