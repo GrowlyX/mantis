@@ -160,6 +160,12 @@ fn xy_of(board: &Board, end: &WireEnd) -> Option<[f64; 2]> {
 
 /// Solve every wire's shape. `assembly` supplies the enclosure the wires must stay inside.
 pub fn solve(board: &Board, assembly: Option<&Assembly>) -> (Vec<WirePath>, Vec<Problem>) {
+    solve_in(board, assembly.and_then(|a| a.cavity))
+}
+
+/// Solve every wire's shape inside a known cavity (`[x0, y0, z0, x1, y1, z1]`),
+/// without rebuilding the enclosure. This is what runs while a wire is dragged.
+pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<Problem>) {
     let mut paths = Vec::new();
     let mut problems = Vec::new();
     if board.wires.is_empty() {
@@ -183,7 +189,6 @@ pub fn solve(board: &Board, assembly: Option<&Assembly>) -> (Vec<WirePath>, Vec<
         let (z0, z1) = if m.side == Layer::Top { (a, b) } else { (-t - b, -t - a) };
         solids.push((format!("m:{}", m.name), [to_mm(r.min.x), to_mm(r.min.y), z0, to_mm(r.max.x), to_mm(r.max.y), z1]));
     }
-    let cavity = assembly.and_then(|a| a.cavity);
 
     for wire in &board.wires {
         let mut fail = |message: String| problems.push(Problem { severity: Severity::Error, check: "wire", subject: wire.name.clone(), message });

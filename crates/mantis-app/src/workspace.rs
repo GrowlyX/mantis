@@ -157,6 +157,7 @@ impl Workspace {
             _subs: subs,
         };
         ws.sync_input(cx);
+        eprintln!("mantis: drawing with {}", ws.view.borrow().renderer());
         let fetched = ws.view.borrow().fetched.clone();
         // Boards saved by an older build get their parts' models and datasheets attached.
         {
@@ -566,7 +567,7 @@ impl Workspace {
                 let (wi, slot, z) = (*wi, *slot, *z);
                 drop(view);
                 if let (Some(at), Ok(mut s)) = (at, self.session.lock()) {
-                    s.touch(|b| {
+                    s.touch_wires(|b| {
                         if let Some(p) = b.wires.get_mut(wi).and_then(|w| w.waypoints.get_mut(slot)) {
                             *p = [at[0] as f64, at[1] as f64, z as f64];
                         }

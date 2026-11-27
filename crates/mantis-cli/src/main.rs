@@ -147,13 +147,14 @@ fn main() -> Result<()> {
             let Some(out) = args.get(2) else { usage() };
             let flat = args.iter().any(|a| a == "--2d");
             let b = Board::load(path)?;
-            let (w, h) = (1400usize, 1000usize);
+            let big = args.iter().any(|a| a == "--retina");
+            let (w, h) = if big { (2720usize, 1784usize) } else { (1400usize, 1000usize) };
             let mode = if flat { ViewMode::Layout } else { ViewMode::Realistic };
             let mut models = mantis_fab::models::ModelStore::new();
             mantis_fab::models::load_for_board(&b, &mut models, true);
             let case = if args.iter().any(|a| a == "--ghost") { CaseView::Ghost } else if args.iter().any(|a| a == "--no-case") { CaseView::Hidden } else { CaseView::Closed };
             let explode = if args.iter().any(|a| a == "--explode") { 14.0 } else { 0.0 };
-            let scene = build_scene(&b, &SceneOptions { mode, case, explode }, &models);
+            let scene = build_scene(&b, &SceneOptions { mode, case, explode, wires: true }, &models);
             let mut cam = Camera::fit(to_mm(b.outline.w) as f32, to_mm(b.outline.h) as f32, w as f32 / h as f32, flat);
             if let Some(i) = args.iter().position(|a| a == "--yaw") {
                 cam.yaw = args[i + 1].parse()?;
@@ -161,9 +162,25 @@ fn main() -> Result<()> {
             if let Some(i) = args.iter().position(|a| a == "--pitch") {
                 cam.pitch = args[i + 1].parse()?;
             }
-            let start = std::time::Instant::now();
-            let frame = render(&scene, &cam, w, h, &RenderOptions::default());
-            println!("{} triangles, {:.1} ms", scene.tris.len(), start.elapsed().as_secs_f64() * 1000.0);
+            let cpu = args.iter().any(|a| a == "--cpu");
+            let frame = match (cpu, mantis_render::gpu::GpuRenderer::new()) {
+                (false, Some(mut gpu)) => {
+                    let upload = std::time::Instant::now();
+                    gpu.set_scene(&scene);
+                    let uploaded = upload.elapsed().as_secs_f64() * 1000.0;
+                    let _ = gpu.render(&cam, w, h, &RenderOptions::default());
+                    let start = std::time::Instant::now();
+                    let frame = gpu.render(&cam, w, h, &RenderOptions::default());
+                    println!("{} triangles, GPU: upload {uploaded:.1} ms, frame {:.1} ms", scene.tris.len(), start.elapsed().as_secs_f64() * 1000.0);
+                    frame
+                }
+                _ => {
+                    let start = std::time::Instant::now();
+                    let frame = render(&scene, &cam, w, h, &RenderOptions::default());
+                    println!("{} triangles, CPU: {:.1} ms", scene.tris.len(), start.elapsed().as_secs_f64() * 1000.0);
+                    frame
+                }
+            };
             frame.save_png(Path::new(out))?;
         }
         "chat" => {

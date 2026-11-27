@@ -3,13 +3,15 @@
 use gpui::{Bounds, Corners, Pixels, RenderImage, Window, point, px, size};
 use mantis_agent::Session;
 use mantis_core::geom::to_mm;
-use mantis_render::{Camera, CaseView, Frame, Pick, RenderOptions, Scene, SceneOptions, ViewMode, build_scene, render};
+use mantis_render::gpu::GpuRenderer;
+use mantis_render::{Camera, CaseView, Frame, Pick, RenderOptions, Scene, SceneOptions, ViewMode, build_scene, build_wires, render};
 use smallvec::SmallVec;
 use std::sync::{Arc, Mutex};
 
 #[derive(Copy, Clone, PartialEq)]
 struct Key {
     version: u64,
+    wires: u64,
     mode: ViewMode,
     camera: Camera,
     w: usize,
@@ -41,6 +43,10 @@ pub struct Viewport {
     pub fetched: Arc<std::sync::atomic::AtomicBool>,
     fetching: Arc<std::sync::atomic::AtomicBool>,
     scene: Option<(u64, SceneOptions, usize, Scene)>,
+    /// Loose wires, kept apart from the scene so dragging one redoes only this.
+    wires: Option<(u64, u64, Scene)>,
+    /// The Metal renderer. `None` falls back to the CPU rasteriser.
+    gpu: Option<GpuRenderer>,
     frame: Option<Frame>,
     image: Option<Arc<RenderImage>>,
     /// Images replaced since the last paint; their atlas tiles are freed then.
@@ -63,6 +69,8 @@ impl Viewport {
             fetched: Default::default(),
             fetching: Default::default(),
             scene: None,
+            wires: None,
+            gpu: GpuRenderer::new(),
             frame: None,
             image: None,
             stale: Vec::new(),
@@ -143,24 +151,51 @@ impl Viewport {
                 });
             }
         }
-        let key = Key { version: s.version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage, models: self.models.len(), case: self.case, exploded: self.exploded };
+        let key = Key { version: s.version, wires: s.wire_version, mode: self.mode, camera, w, h, selected: self.selected, hovered: self.hovered, stage, models: self.models.len(), case: self.case, exploded: self.exploded };
         if self.key == Some(key) {
             return;
         }
-        let opts = SceneOptions { mode: self.mode, case: self.case, explode: if self.exploded { 16.0 } else { 0.0 } };
+        // The scene is rebuilt and uploaded only when the board or the view of it changes.
+        let opts = SceneOptions { mode: self.mode, case: self.case, explode: if self.exploded { 16.0 } else { 0.0 }, wires: false };
         if self.scene.as_ref().is_none_or(|(v, o, n, _)| *v != s.version || *o != opts || *n != self.models.len()) {
-            self.scene = Some((s.version, opts, self.models.len(), build_scene(&s.board, &opts, &self.models)));
+            let scene = build_scene(&s.board, &opts, &self.models);
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.set_scene(&scene);
+            }
+            self.scene = Some((s.version, opts, self.models.len(), scene));
+            self.wires = None;
+        }
+        let started = std::time::Instant::now();
+        // Wires are re-solved whenever one moves; that is all a drag has to redo.
+        if self.wires.as_ref().is_none_or(|(v, wv, _)| *v != s.version || *wv != s.wire_version) {
+            let cavity = self.scene.as_ref().and_then(|x| x.3.cavity);
+            let wires = if self.mode == ViewMode::Realistic { build_wires(&s.board, cavity) } else { Scene::default() };
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.set_overlay(&wires);
+            }
+            self.wires = Some((s.version, s.wire_version, wires));
         }
         drop(s);
-        let scene = &self.scene.as_ref().unwrap().3;
-        // Retina frames are already dense; supersample only on 1x displays.
-        let opts = RenderOptions { background: stage, ssaa: if scale >= 1.5 { 1 } else { 2 }, selected: self.selected, hovered: self.hovered, accent };
-        let frame = render(scene, &camera, w, h, &opts);
+        let ropts = RenderOptions { background: stage, ssaa: if scale >= 1.5 { 1 } else { 2 }, selected: self.selected, hovered: self.hovered, accent };
+        let frame = match self.gpu.as_mut() {
+            Some(gpu) => gpu.render(&camera, w, h, &ropts),
+            None => {
+                // No Metal device: draw on the CPU, wires included.
+                let (scene, wires) = (&self.scene.as_ref().unwrap().3, &self.wires.as_ref().unwrap().2);
+                let mut all = Scene::default();
+                all.tris.extend(scene.tris.iter().chain(&wires.tris).map(|t| mantis_render::Tri { p: t.p, color: t.color, id: t.id, lit: t.lit, alpha: t.alpha }));
+                render(&all, &camera, w, h, &ropts)
+            }
+        };
 
-        // GPUI wants BGRA.
-        let mut bgra = frame.rgba.clone();
-        for px in bgra.chunks_exact_mut(4) {
-            px.swap(0, 2);
+        // GPUI wants BGRA, which is what the GPU path already produces. Only the
+        // ids are needed afterwards, so the pixels are handed over, not copied.
+        let mut frame = frame;
+        let mut bgra = std::mem::take(&mut frame.rgba);
+        if !frame.bgra {
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
         }
         if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bgra) {
             let img = Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1)));
@@ -170,6 +205,14 @@ impl Viewport {
         }
         self.frame = Some(frame);
         self.key = Some(key);
+        if std::env::var_os("MANTIS_TRACE").is_some() {
+            eprintln!("frame {}x{} in {:.1} ms ({})", w, h, started.elapsed().as_secs_f64() * 1000.0, self.renderer());
+        }
+    }
+
+    /// Which renderer is in use.
+    pub fn renderer(&self) -> &'static str {
+        if self.gpu.is_some() { "Metal" } else { "CPU" }
     }
 
     pub fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {

@@ -40,17 +40,22 @@ pub struct SceneOptions {
     pub case: CaseView,
     /// Millimetres each piece moves apart; 0 is assembled.
     pub explode: f32,
+    /// Draw loose wires as part of the scene. Turn off to draw them
+    /// separately with [`build_wires`], which is much cheaper to redo.
+    pub wires: bool,
 }
 
 impl Default for SceneOptions {
     fn default() -> Self {
-        SceneOptions { mode: ViewMode::Realistic, case: CaseView::Closed, explode: 0.0 }
+        SceneOptions { mode: ViewMode::Realistic, case: CaseView::Closed, explode: 0.0, wires: true }
     }
 }
 
 #[derive(Default)]
 pub struct Scene {
     pub tris: Vec<Tri>,
+    /// Inside of the enclosure, kept so wires can be re-solved without rebuilding it.
+    pub cavity: Option<[f64; 6]>,
 }
 
 type Rgb = [u8; 3];
@@ -310,6 +315,18 @@ fn screw(s: &mut Scene, x: f32, y: f32, thread: f32, head_r: f32, head_h: f32, l
     }
 }
 
+/// Just the loose wires, solved inside `cavity`. Cheap enough to redo on every
+/// frame of a drag, which is what makes wires feel pliable.
+pub fn build_wires(board: &Board, cavity: Option<[f64; 6]>) -> Scene {
+    let mut s = Scene { cavity, ..Default::default() };
+    let (paths, _) = mantis_core::wires::solve_in(board, cavity);
+    for path in &paths {
+        let Some(wi) = board.wires.iter().position(|w| w.name == path.name) else { continue };
+        tube(&mut s, &path.pts, path.radius as f32, path.color, Pick::Wire(wi).encode());
+    }
+    s
+}
+
 /// A round tube through `pts`.
 fn tube(s: &mut Scene, pts: &[[f64; 3]], r: f32, color: Rgb, id: u32) {
     const SIDES: usize = 8;
@@ -474,12 +491,10 @@ pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> S
         }
     }
     // Loose wires, each a tube along its settled path.
-    if real {
-        let (paths, _) = mantis_core::wires::solve(board, assembly.as_ref());
-        for path in &paths {
-            let Some(wi) = board.wires.iter().position(|w| w.name == path.name) else { continue };
-            tube(&mut s, &path.pts, path.radius as f32, path.color, Pick::Wire(wi).encode());
-        }
+    s.cavity = assembly.as_ref().and_then(|a| a.cavity);
+    if real && opts.wires {
+        let wires = build_wires(board, s.cavity);
+        s.tris.extend(wires.tris);
     }
     // Off-board items: display modules, batteries and the like.
     for (mi, m) in board.mechanicals.iter().enumerate() {

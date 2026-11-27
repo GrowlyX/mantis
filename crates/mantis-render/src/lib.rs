@@ -5,9 +5,11 @@
 //! It runs headless, which lets tests and the CLI render the same frames the
 //! app shows.
 
+#[cfg(target_os = "macos")]
+pub mod gpu;
 mod scene;
 
-pub use scene::{CaseView, Scene, SceneOptions, ViewMode, build_scene};
+pub use scene::{CaseView, Scene, SceneOptions, Tri, ViewMode, build_scene, build_wires};
 
 /// What a pixel belongs to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -166,6 +168,34 @@ impl Camera {
         (t > 0.0).then(|| [origin[0] + dir[0] * t, origin[1] + dir[1] * t])
     }
 
+    /// The same projection as [`Camera::project`], as a column-major matrix
+    /// for the GPU. Depth comes out reversed: 1 at the near plane, toward 0 far away.
+    pub fn matrix(&self, w: f32, h: f32) -> [[f32; 4]; 4] {
+        let (eye, r, u, f) = self.basis();
+        let k = self.scale(h);
+        let rows: [[f32; 4]; 4] = if self.ortho {
+            let s = k / self.dist;
+            let far = self.dist * 4.0;
+            let (sx, sy) = (s / (w / 2.0), s / (h / 2.0));
+            [
+                [r[0] * sx, r[1] * sx, r[2] * sx, -dot(r, eye) * sx],
+                [u[0] * sy, u[1] * sy, u[2] * sy, -dot(u, eye) * sy],
+                [-f[0] / far, -f[1] / far, -f[2] / far, 1.0 + dot(f, eye) / far],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        } else {
+            let near = 0.5;
+            let (sx, sy) = (k / (w / 2.0), k / (h / 2.0));
+            [
+                [r[0] * sx, r[1] * sx, r[2] * sx, -dot(r, eye) * sx],
+                [u[0] * sy, u[1] * sy, u[2] * sy, -dot(u, eye) * sy],
+                [0.0, 0.0, 0.0, near],
+                [f[0], f[1], f[2], -dot(f, eye)],
+            ]
+        };
+        std::array::from_fn(|col| std::array::from_fn(|row| rows[row][col]))
+    }
+
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.ortho = false;
         self.yaw -= dx * 0.008;
@@ -193,6 +223,8 @@ pub struct Frame {
     /// RGBA, 8 bits per channel, row-major from the top.
     pub rgba: Vec<u8>,
     pub ids: Vec<u32>,
+    /// True when the colour bytes are in B, G, R, A order (GPU frames).
+    pub bgra: bool,
 }
 
 impl Frame {
@@ -204,6 +236,11 @@ impl Frame {
     }
 
     pub fn save_png(&self, path: &std::path::Path) -> image::ImageResult<()> {
+        if self.bgra {
+            let mut rgba = self.rgba.clone();
+            rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            return image::save_buffer(path, &rgba, self.w as u32, self.h as u32, image::ColorType::Rgba8);
+        }
         image::save_buffer(path, &self.rgba, self.w as u32, self.h as u32, image::ColorType::Rgba8)
     }
 }
@@ -307,7 +344,7 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOpti
             out_ids[y * w + x] = ids[(y * ss) * sw + x * ss];
         }
     }
-    let mut frame = Frame { w, h, rgba, ids: out_ids };
+    let mut frame = Frame { w, h, rgba, ids: out_ids, bgra: false };
     highlight(&mut frame, opts.hovered, [255, 255, 255], 0.10, 1);
     highlight(&mut frame, opts.selected, opts.accent, 0.30, 2);
     frame
@@ -375,6 +412,7 @@ fn highlight(frame: &mut Frame, pick: Pick, tint: [u8; 3], strength: f32, outlin
         (Pick::Component(c), Pick::Pad { comp, .. }) => comp == c,
         (p, q) => p == q,
     };
+    let tint = if frame.bgra { [tint[2], tint[1], tint[0]] } else { tint };
     let (w, h) = (frame.w as i32, frame.h as i32);
     let mask: Vec<bool> = frame.ids.iter().map(|&id| hit(id)).collect();
     for y in 0..h {

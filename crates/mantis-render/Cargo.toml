@@ -8,3 +8,7 @@ publish.workspace = true
 [dependencies]
 mantis-core.workspace = true
 image.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = "0.29"
+objc = "0.2"

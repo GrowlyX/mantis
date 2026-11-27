@@ -15,13 +15,15 @@ pub struct Session {
     pub path: Option<PathBuf>,
     /// Set while the user is dragging something.
     pub live: bool,
+    /// Bumped when only wire shapes change.
+    pub wire_version: u64,
     undo: Vec<Board>,
     report: Option<(u64, Report)>,
 }
 
 impl Session {
     pub fn new(board: Board, path: Option<PathBuf>) -> Session {
-        Session { board, lib: Library::builtin(), version: 1, path, live: false, undo: Vec::new(), report: None }
+        Session { board, lib: Library::builtin(), version: 1, path, live: false, wire_version: 0, undo: Vec::new(), report: None }
     }
 
     /// Run `f` as one undoable change. A failed change leaves the board untouched.
@@ -63,6 +65,14 @@ impl Session {
     pub fn touch(&mut self, f: impl FnOnce(&mut Board)) {
         f(&mut self.board);
         self.version += 1;
+    }
+
+    /// Reshape wires without touching anything else. Only `wire_version`
+    /// moves, so the view redraws the wires and nothing is rebuilt or rechecked
+    /// until the drag ends.
+    pub fn touch_wires(&mut self, f: impl FnOnce(&mut Board)) {
+        f(&mut self.board);
+        self.wire_version += 1;
     }
 
     /// Check results for the current board, computed once per version. While
