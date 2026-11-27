@@ -38,7 +38,7 @@ pub const TIERS: [(u8, &str, &str); 7] = [
     (4, "Electrical rules", "rule-based"),
     (5, "Power", "calculated, not simulated"),
     (6, "Manufacturing", "geometry checked against the fab's published limits"),
-    (7, "Enclosure", "fit and process rules, not a tolerance analysis"),
+    (7, "Enclosure and wiring", "fit and process rules, not a tolerance analysis"),
 ];
 
 /// Hard manufacturing limits for one fab service.
@@ -139,7 +139,11 @@ pub fn run(board: &Board) -> Report {
     erc(&mut o);
     power(&mut o);
     manufacturing(&mut o, &FabProfile::for_board(board));
-    if let Some(asm) = crate::mech::build(board) {
+    let asm = crate::mech::build(board);
+    for p in crate::wires::solve(board, asm.as_ref()).1 {
+        o.push(7, p.check, p.severity, &p.subject, None, p.message);
+    }
+    if let Some(asm) = asm {
         for p in asm.problems {
             o.push(7, p.check, p.severity, &p.subject, None, p.message);
         }

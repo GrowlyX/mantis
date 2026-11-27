@@ -102,6 +102,19 @@ impl Viewport {
         }
     }
 
+    /// Screen position, in frame pixels, of a point in board space.
+    pub fn project(&self, p: [f32; 3]) -> Option<[f32; 2]> {
+        let (w, h) = self.device_size();
+        self.camera.as_ref()?.project(p, w as f32, h as f32).map(|s| [s[0], s[1]])
+    }
+
+    /// Where the pointer meets the horizontal plane at height `z`, in millimetres.
+    pub fn plane_point(&self, pos: gpui::Point<Pixels>, z: f32) -> Option<[f32; 2]> {
+        let (w, h) = self.device_size();
+        let (x, y) = self.to_frame(pos)?;
+        self.camera.as_ref()?.unproject_at(x, y, w as f32, h as f32, z)
+    }
+
     pub fn frame_height(&self) -> f32 {
         self.device_size().1 as f32
     }

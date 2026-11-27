@@ -22,6 +22,10 @@ use std::sync::{Arc, Mutex};
 
 actions!(mantis, [Undo, Quit]);
 
+fn mantis_core_dist(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ToolState {
     Running,
@@ -48,6 +52,8 @@ struct Drag {
     last: Point<Pixels>,
     moved: bool,
     pan: bool,
+    /// When a wire is being pulled: its index, the waypoint being moved, and that point's height.
+    wire: Option<(usize, usize, f32)>,
 }
 
 pub struct Workspace {
@@ -82,6 +88,8 @@ fn tool_label(name: &str) -> &'static str {
         "add_mechanical" => "Add item",
         "add_mount_hole" => "Add hole",
         "set_enclosure" => "Enclosure",
+        "add_wire" => "Add wire",
+        "remove_wire" => "Remove wire",
         "get_enclosure" => "Read enclosure",
         "remove_mount_hole" => "Remove hole",
         "remove_mechanical" => "Remove item",
@@ -279,6 +287,12 @@ impl Workspace {
                 let v = b.vias.get(i)?;
                 Some((v.net.clone(), format!("Via · {} mm drill", to_mm(v.drill)), String::new()))
             }
+            Pick::Wire(i) => {
+                let w = b.wires.get(i)?;
+                let asm = mantis_core::mech::build(b);
+                let len = mantis_core::wires::solve(b, asm.as_ref()).0.iter().find(|p| p.name == w.name).map(|p| p.length).unwrap_or(0.0);
+                Some((w.name.clone(), format!("{} AWG · {} · {:.0} mm", w.awg, w.color, len.ceil()), w.why.clone()))
+            }
             Pick::Piece(i) => {
                 let asm = mantis_core::mech::build(b)?;
                 let p = asm.pieces.get(i)?;
@@ -323,6 +337,7 @@ impl Workspace {
             Pick::Via(i) => format!("[Selected via on net {}]", b.vias.get(i)?.net),
             Pick::Mechanical(i) => format!("[Selected off-board item {}]", b.mechanicals.get(i)?.name),
             Pick::Mount(i) => format!("[Selected mounting hole {}]", b.mount_holes.get(i)?.name),
+            Pick::Wire(i) => format!("[Selected wire {}]", b.wires.get(i)?.name),
             Pick::Piece(i) => format!("[Selected enclosure piece {}]", mantis_core::mech::build(b)?.pieces.get(i)?.name),
             _ => return None,
         })
@@ -493,7 +508,39 @@ impl Workspace {
 
     fn stage_down(&mut self, ev: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
         let flat = self.view.borrow().mode == ViewMode::Layout;
-        self.drag = Some(Drag { last: ev.position, moved: false, pan: flat || ev.modifiers.shift || ev.button != MouseButton::Left });
+        let wire = if ev.button == MouseButton::Left && !flat { self.grab_wire(ev.position) } else { None };
+        self.drag = Some(Drag { last: ev.position, moved: false, pan: flat || ev.modifiers.shift || ev.button != MouseButton::Left, wire });
+    }
+
+    /// If the pointer is on a wire, take hold of it: reuse the waypoint under
+    /// the pointer or add one there. Wires are shaped by dragging these points.
+    fn grab_wire(&mut self, pos: Point<Pixels>) -> Option<(usize, usize, f32)> {
+        let Pick::Wire(wi) = self.view.borrow().pick_at(pos) else { return None };
+        let (fx, fy) = self.view.borrow().to_frame(pos)?;
+        let mut s = self.session.lock().ok()?;
+        let name = s.board.wires.get(wi)?.name.clone();
+        let asm = mantis_core::mech::build(&s.board);
+        let path = mantis_core::wires::solve(&s.board, asm.as_ref()).0.into_iter().find(|p| p.name == name)?;
+        // The point of the wire nearest the pointer on screen.
+        let on_screen = |p: &[f64; 3]| self.view.borrow().project([p[0] as f32, p[1] as f32, p[2] as f32]).map(|q| (q[0] - fx).hypot(q[1] - fy));
+        let (index, _) = path.pts.iter().enumerate().filter_map(|(i, p)| Some((i, on_screen(p)?))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let grabbed = path.pts[index];
+        let nearest_index = |q: &[f64; 3]| path.pts.iter().enumerate().min_by(|a, b| mantis_core_dist(a.1, q).total_cmp(&mantis_core_dist(b.1, q))).map_or(0, |x| x.0);
+        let existing: Vec<usize> = s.board.wires[wi].waypoints.iter().map(nearest_index).collect();
+        let slot = match existing.iter().position(|i| i.abs_diff(index) <= 2) {
+            Some(k) => k,
+            None => {
+                let k = existing.iter().filter(|i| **i < index).count();
+                let _ = s.edit(|b, _| {
+                    b.wires[wi].waypoints.insert(k, grabbed);
+                    b.record("user", "shape_wire", serde_json::json!({"wire": name}));
+                    Ok(())
+                });
+                k
+            }
+        };
+        s.live = true;
+        Some((wi, slot, grabbed[2] as f32))
     }
 
     fn stage_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -509,6 +556,25 @@ impl Workspace {
             }
             d.moved = true;
             d.last = ev.position;
+            if let Some((wi, slot, z)) = d.wire.as_mut() {
+                // Option-drag lifts the point; a plain drag slides it at its height.
+                if ev.modifiers.alt {
+                    let per_px = view.camera.as_ref().map_or(0.05, |c| c.dist / 1100.0);
+                    *z -= dy * per_px;
+                }
+                let at = view.plane_point(ev.position, *z);
+                let (wi, slot, z) = (*wi, *slot, *z);
+                drop(view);
+                if let (Some(at), Ok(mut s)) = (at, self.session.lock()) {
+                    s.touch(|b| {
+                        if let Some(p) = b.wires.get_mut(wi).and_then(|w| w.waypoints.get_mut(slot)) {
+                            *p = [at[0] as f64, at[1] as f64, z as f64];
+                        }
+                    });
+                }
+                cx.notify();
+                return;
+            }
             let (scale, fh) = (view.scale, view.frame_height());
             if let Some(cam) = view.camera.as_mut() {
                 if d.pan { cam.pan(dx * scale, dy * scale, fh) } else { cam.orbit(dx, dy) }
@@ -528,7 +594,17 @@ impl Workspace {
     }
 
     fn stage_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(d) = self.drag.take()
+        let d = self.drag.take();
+        if d.as_ref().is_some_and(|d| d.wire.is_some()) {
+            // Recompute the checks now that the wire has stopped moving.
+            if let Ok(mut s) = self.session.lock() {
+                s.live = false;
+                s.touch(|_| {});
+                let _ = s.save();
+            }
+            cx.notify();
+        }
+        if let Some(d) = d
             && !d.moved
             && ev.button == MouseButton::Left
         {

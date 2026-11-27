@@ -221,6 +221,8 @@ pub struct Assembly {
     pub problems: Vec<Problem>,
     /// Outer size of the closed case, millimetres.
     pub size: [f64; 3],
+    /// The space inside a closed case: `[x0, y0, z0, x1, y1, z1]`.
+    pub cavity: Option<[f64; 6]>,
 }
 
 // Shapes -----------------------------------------------------------------------
@@ -626,6 +628,7 @@ pub fn build(board: &Board) -> Option<Assembly> {
                 asm.notes.push(format!("Tray bosses have {pilot:.2} mm pilot holes; {thread_name} screws cut their own thread in plastic. Use heat-set inserts if the case will be opened often."));
             }
             asm.size = [ox1 - ox0, oy1 - oy0, lid_top - floor_bot];
+            asm.cavity = Some([ix0, iy0, floor_top, ix1, iy1, ceiling]);
         }
         CaseStyle::Sandwich => {
             // Standard spacer lengths decide the gaps.

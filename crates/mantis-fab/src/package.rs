@@ -160,6 +160,16 @@ fn order_sheet_text(board: &Board, m: &Measured, q: &Quote, report: &check::Repo
         }
         t += "\n";
     }
+    if !board.wires.is_empty() {
+        let asm = mantis_core::mech::build(board);
+        let (paths, _) = mantis_core::wires::solve(board, asm.as_ref());
+        t += "Wires to cut:\n";
+        for w in &board.wires {
+            let len = paths.iter().find(|p| p.name == w.name).map(|p| format!("{:.0} mm", p.length.ceil())).unwrap_or_else(|| "unsolved".into());
+            t += &format!("  {:<10} {} AWG {:<8} {}\n", w.name, w.awg, w.color, len);
+        }
+        t += "\n";
+    }
     if !board.mechanicals.is_empty() {
         t += "Not on this board (order separately):\n";
         for m in &board.mechanicals {

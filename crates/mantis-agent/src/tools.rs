@@ -10,6 +10,7 @@ use mantis_core::check::Severity;
 use mantis_core::geom::{Pt, mm, to_mm};
 use mantis_core::mech::{self, CaseStyle, EnclosureSpec, Fabrication, LidHole, Process, WallOpening};
 use mantis_core::parts::PinKind;
+use mantis_core::wires::{Wire, WireEnd};
 use mantis_core::{blocks, place, route};
 use mantis_fab::{ExportOptions, bom, export_pcbway, pricing};
 use serde_json::{Value, json};
@@ -124,6 +125,22 @@ pub fn definitions() -> Vec<Value> {
             &["style", "why"],
         ),
         tool("get_enclosure", "Read the generated enclosure: each piece with its size, volume, process and material, the hardware list, generator notes and problems.", json!({}), &[]),
+        tool(
+            "add_wire",
+            "Run a loose wire between two ends: a connector pin, an off-board item, or a fixed point. Its shape is found by physics: it drapes over parts, rests on the board or the case floor and stays inside the enclosure. Use one wire per conductor (for a battery, a red and a black). The checks report a wire that is pinched, too short, or would have to pass through the board; fix those by moving an end to the same side (move_component with side), adding waypoints, or making room.",
+            json!({
+                "name": text("Short unique name, e.g. BAT+"),
+                "from": text("REF.PIN for a component pin (U4.1), item:NAME for an off-board item (item:Battery), or point:x,y,z in mm"),
+                "to": text("Same forms as `from`"),
+                "awg": {"type": "integer", "description": "Wire gauge, 18 to 30. Default 26"},
+                "color": text("Insulation colour, e.g. red, black"),
+                "length_mm": num("Cut length; omit for just enough with a little slack"),
+                "waypoints": {"type": "array", "description": "Points to hold the wire at, in order, each [x, y, z] in mm with z from the board's top face", "items": {"type": "array", "items": {"type": "number"}}},
+                "why": text("What the wire carries"),
+            }),
+            &["name", "from", "to", "why"],
+        ),
+        tool("remove_wire", "Remove a wire by name.", json!({"name": text("Wire name")}), &["name"]),
         tool("remove_mount_hole", "Remove a mounting hole by name.", json!({"name": text("Hole name")}), &["name"]),
         tool("remove_mechanical", "Remove an off-board item by name.", json!({"name": text("Name given in add_mechanical")}), &["name"]),
         tool("remove_component", "Remove one component. Routing is cleared.", json!({"refdes": text("Reference designator")}), &["refdes"]),
@@ -159,7 +176,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "move_component",
             "Move or rotate one component. Routing is cleared; run autoroute afterwards.",
-            json!({"refdes": text("Reference designator, e.g. R3"), "x_mm": num("New X"), "y_mm": num("New Y"), "rotation": {"type": "integer", "description": "Degrees counter-clockwise; multiples of 90"}}),
+            json!({"refdes": text("Reference designator, e.g. R3"), "x_mm": num("New X"), "y_mm": num("New Y"), "rotation": {"type": "integer", "description": "Degrees counter-clockwise; multiples of 90"}, "side": {"type": "string", "enum": ["top", "bottom"], "description": "Which face of the board it is mounted on"}}),
             &["refdes", "x_mm", "y_mm"],
         ),
         tool(
@@ -237,6 +254,7 @@ pub fn board_summary(s: &mut Session) -> Value {
                 "x_mm": r2(to_mm(c.pos.x)),
                 "y_mm": r2(to_mm(c.pos.y)),
                 "rotation": c.rot,
+                "side": format!("{:?}", c.side),
                 "height_mm": part.map(|p| r2(to_mm(p.body.size[2]))),
                 "block": c.block,
             })
@@ -272,6 +290,8 @@ pub fn board_summary(s: &mut Session) -> Value {
         .collect();
     let blocks: Vec<Value> = b.blocks.iter().map(|k| json!({"id": k.id, "kind": k.kind, "x_mm": to_mm(k.origin.x), "y_mm": to_mm(k.origin.y), "why": k.why})).collect();
     let (tracks, vias) = (b.tracks.len(), b.vias.len());
+    let solved = mantis_core::wires::solve(b, mech::build(b).as_ref()).0;
+    let wires: Vec<Value> = b.wires.iter().map(|w| json!({"name": w.name, "from": format!("{:?}", w.from), "to": format!("{:?}", w.to), "awg": w.awg, "color": w.color, "length_mm": solved.iter().find(|p| p.name == w.name).map(|p| r2(p.length))})).collect();
     let enclosure = b.enclosure.as_ref().map(|e| json!({"style": format!("{:?}", e.style), "bottom": format!("{} {} {}", e.bottom.process.label(), e.bottom.material, e.bottom.color), "top": format!("{} {} {}", e.top.process.label(), e.top.material, e.top.color), "detail": "call get_enclosure"}));
     let head = json!({
         "name": b.name,
@@ -284,7 +304,7 @@ pub fn board_summary(s: &mut Session) -> Value {
         "fab": b.fab_profile,
     });
     let checks = check_summary(s);
-    json!({"board": head, "blocks": blocks, "components": components, "off_board_items": mechanicals, "mount_holes": holes, "enclosure": enclosure, "nets": nets, "routing": {"tracks": tracks, "vias": vias}, "checks": checks})
+    json!({"board": head, "blocks": blocks, "components": components, "off_board_items": mechanicals, "mount_holes": holes, "wires": wires, "enclosure": enclosure, "nets": nets, "routing": {"tracks": tracks, "vias": vias}, "checks": checks})
 }
 
 fn diagnostics(s: &mut Session) -> Value {
@@ -678,6 +698,61 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
             Ok(out)
         }
         "get_enclosure" => Ok(enclosure_summary(s)),
+        "add_wire" => {
+            let name = need_str(input, "name")?.trim().to_string();
+            let end = |text: &str| -> Result<WireEnd> {
+                let t = text.trim();
+                if let Some(item) = t.strip_prefix("item:") {
+                    return Ok(WireEnd::Item { name: item.trim().to_string() });
+                }
+                if let Some(p) = t.strip_prefix("point:") {
+                    let v: Vec<f64> = p.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    if v.len() != 3 {
+                        bail!("`{text}` should be point:x,y,z");
+                    }
+                    return Ok(WireEnd::Point { pos: [v[0], v[1], v[2]] });
+                }
+                let (refdes, pin) = t.split_once('.').with_context(|| format!("`{text}` is not REF.PIN, item:NAME or point:x,y,z"))?;
+                Ok(WireEnd::Pin { refdes: refdes.to_string(), pin: pin.to_string() })
+            };
+            let wire = Wire {
+                name: name.clone(),
+                from: end(need_str(input, "from")?)?,
+                to: end(need_str(input, "to")?)?,
+                awg: input.get("awg").and_then(Value::as_u64).unwrap_or(26).clamp(16, 32) as u8,
+                color: input.get("color").and_then(Value::as_str).unwrap_or("grey").to_string(),
+                length_mm: input.get("length_mm").and_then(Value::as_f64).filter(|v| *v > 0.0),
+                waypoints: input.get("waypoints").and_then(Value::as_array).map(|a| a.iter().filter_map(|p| { let v: Vec<f64> = p.as_array()?.iter().filter_map(Value::as_f64).collect(); (v.len() == 3).then(|| [v[0], v[1], v[2]]) }).collect()).unwrap_or_default(),
+                why: need_str(input, "why")?.to_string(),
+            };
+            if name.is_empty() {
+                bail!("a wire needs a name");
+            }
+            s.edit(|b, _| {
+                b.wires.retain(|w| w.name != wire.name);
+                b.record("claude", "add_wire", json!({"name": wire.name, "why": wire.why}));
+                b.wires.push(wire.clone());
+                Ok(())
+            })?;
+            let asm = mech::build(&s.board);
+            let (paths, problems) = mantis_core::wires::solve(&s.board, asm.as_ref());
+            let length = paths.iter().find(|p| p.name == name).map(|p| r2(p.length));
+            let issues: Vec<String> = problems.into_iter().filter(|p| p.subject == name).map(|p| p.message).collect();
+            Ok(json!({"added": name, "length_mm": length, "problems": issues, "checks": check_summary(s)}))
+        }
+        "remove_wire" => {
+            let name = need_str(input, "name")?.to_string();
+            s.edit(|b, _| {
+                let before = b.wires.len();
+                b.wires.retain(|w| w.name != name);
+                if b.wires.len() == before {
+                    bail!("no wire named {name}");
+                }
+                b.record("claude", "remove_wire", json!({"name": name}));
+                Ok(())
+            })?;
+            Ok(json!({"removed": name}))
+        }
         "remove_mount_hole" => {
             let name = need_str(input, "name")?.to_string();
             s.edit(|b, _| {
@@ -789,6 +864,7 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
             let refdes = need_str(input, "refdes")?.to_string();
             let at = Pt::mm(need_num(input, "x_mm")?, need_num(input, "y_mm")?);
             let rot = input.get("rotation").and_then(Value::as_i64);
+            let side = input.get("side").and_then(Value::as_str).map(String::from);
             s.edit(|b, _| {
                 let i = b.comp_index(&refdes).with_context(|| format!("no component {refdes}"))?;
                 b.components[i].pos = at;
@@ -797,6 +873,11 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
                         bail!("rotation must be a multiple of 90 degrees");
                     }
                     b.components[i].rot = (r as i32).rem_euclid(360);
+                }
+                match side.as_deref() {
+                    Some("bottom") => b.components[i].side = Layer::Bottom,
+                    Some("top") => b.components[i].side = Layer::Top,
+                    _ => {}
                 }
                 b.clear_routing();
                 b.record("claude", "move_component", json!({"refdes": refdes, "x_mm": to_mm(at.x), "y_mm": to_mm(at.y), "rotation": rot}));

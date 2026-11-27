@@ -296,6 +296,9 @@ pub struct Board {
     pub mechanicals: Vec<Mechanical>,
     #[serde(default)]
     pub mount_holes: Vec<MountHole>,
+    /// Loose wires between connectors and off-board items.
+    #[serde(default)]
+    pub wires: Vec<crate::wires::Wire>,
     /// The enclosure as declared; its pieces are derived by `mech::build`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enclosure: Option<crate::mech::EnclosureSpec>,
@@ -355,6 +358,7 @@ impl Board {
             vias: vec![],
             mechanicals: vec![],
             mount_holes: vec![],
+            wires: vec![],
             enclosure: None,
             waivers: vec![],
             log: vec![],

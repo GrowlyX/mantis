@@ -13,13 +13,15 @@ pub struct Session {
     /// Bumped on every change to the board.
     pub version: u64,
     pub path: Option<PathBuf>,
+    /// Set while the user is dragging something.
+    pub live: bool,
     undo: Vec<Board>,
     report: Option<(u64, Report)>,
 }
 
 impl Session {
     pub fn new(board: Board, path: Option<PathBuf>) -> Session {
-        Session { board, lib: Library::builtin(), version: 1, path, undo: Vec::new(), report: None }
+        Session { board, lib: Library::builtin(), version: 1, path, live: false, undo: Vec::new(), report: None }
     }
 
     /// Run `f` as one undoable change. A failed change leaves the board untouched.
@@ -56,9 +58,17 @@ impl Session {
         !self.undo.is_empty()
     }
 
-    /// Check results for the current board, computed once per version.
+    /// Change the board without an undo step, for continuous edits such as
+    /// dragging. Call `edit` once first so the drag as a whole can be undone.
+    pub fn touch(&mut self, f: impl FnOnce(&mut Board)) {
+        f(&mut self.board);
+        self.version += 1;
+    }
+
+    /// Check results for the current board, computed once per version. While
+    /// `live` is set (mid-drag) the last results are reused, so the view keeps up.
     pub fn report(&mut self) -> &Report {
-        if self.report.as_ref().is_none_or(|(v, _)| *v != self.version) {
+        if self.report.as_ref().is_none_or(|(v, _)| *v != self.version && !self.live) {
             self.report = Some((self.version, check::run(&self.board)));
         }
         &self.report.as_ref().unwrap().1

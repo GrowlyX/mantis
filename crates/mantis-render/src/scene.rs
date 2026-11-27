@@ -310,6 +310,38 @@ fn screw(s: &mut Scene, x: f32, y: f32, thread: f32, head_r: f32, head_h: f32, l
     }
 }
 
+/// A round tube through `pts`.
+fn tube(s: &mut Scene, pts: &[[f64; 3]], r: f32, color: Rgb, id: u32) {
+    const SIDES: usize = 8;
+    let v = |p: [f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
+    let mut rings: Vec<[V3; SIDES]> = Vec::with_capacity(pts.len());
+    for i in 0..pts.len() {
+        let (a, b) = (v(pts[i.saturating_sub(1)]), v(pts[(i + 1).min(pts.len() - 1)]));
+        let mut d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
+        d = [d[0] / len, d[1] / len, d[2] / len];
+        // Two directions square to the tube.
+        let up = if d[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let mut n = [d[1] * up[2] - d[2] * up[1], d[2] * up[0] - d[0] * up[2], d[0] * up[1] - d[1] * up[0]];
+        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+        n = [n[0] / nl, n[1] / nl, n[2] / nl];
+        let m = [d[1] * n[2] - d[2] * n[1], d[2] * n[0] - d[0] * n[2], d[0] * n[1] - d[1] * n[0]];
+        let c = v(pts[i]);
+        rings.push(std::array::from_fn(|k| {
+            let a = k as f32 / SIDES as f32 * std::f32::consts::TAU;
+            let (ca, sa) = (a.cos() * r, a.sin() * r);
+            [c[0] + n[0] * ca + m[0] * sa, c[1] + n[1] * ca + m[1] * sa, c[2] + n[2] * ca + m[2] * sa]
+        }));
+    }
+    for w in rings.windows(2) {
+        for k in 0..SIDES {
+            let j = (k + 1) % SIDES;
+            s.tri(w[0][k], w[0][j], w[1][j], color, id, true);
+            s.tri(w[0][k], w[1][j], w[1][k], color, id, true);
+        }
+    }
+}
+
 /// A cross-head drive: two thin slots.
 fn cross(s: &mut Scene, x: f32, y: f32, half: f32, z: f32, color: Rgb, id: u32) {
     let w = half * 0.2;
@@ -439,6 +471,14 @@ pub fn build_scene(board: &Board, opts: &SceneOptions, models: &ModelStore) -> S
             let f = |v: i64| (v as f64 * NM) as f32;
             let dz = fa.explode * opts.explode;
             screw(&mut s, fa.pos[0] as f32, fa.pos[1] as f32, f(spec.thread) / 2.0, f(spec.head_dia) / 2.0, f(spec.head_height), fa.length as f32, fa.seat as f32 + dz, if fa.down { 1.0 } else { -1.0 }, fa.head, board_id);
+        }
+    }
+    // Loose wires, each a tube along its settled path.
+    if real {
+        let (paths, _) = mantis_core::wires::solve(board, assembly.as_ref());
+        for path in &paths {
+            let Some(wi) = board.wires.iter().position(|w| w.name == path.name) else { continue };
+            tube(&mut s, &path.pts, path.radius as f32, path.color, Pick::Wire(wi).encode());
         }
     }
     // Off-board items: display modules, batteries and the like.

@@ -1,0 +1,418 @@
+//! Loose wires: battery leads, speaker wires, anything that runs from one
+//! connector to another instead of through the board.
+//!
+//! A wire is stored as its two ends, its gauge and any points the user has
+//! pulled it through. Its shape is not stored: it is found by relaxing a
+//! rope under gravity, so it drapes over parts, lies on the board or the
+//! case floor, and stays inside the enclosure.
+
+use crate::board::{Board, Layer};
+use crate::check::Severity;
+use crate::geom::to_mm;
+use crate::mech::{Assembly, Problem};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WireEnd {
+    /// A pin of a component, usually a connector.
+    Pin { refdes: String, pin: String },
+    /// An off-board item such as a battery or speaker.
+    Item { name: String },
+    /// A fixed point, millimetres, Z measured from the board's top face.
+    Point { pos: [f64; 3] },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Wire {
+    pub name: String,
+    pub from: WireEnd,
+    pub to: WireEnd,
+    pub awg: u8,
+    pub color: String,
+    /// Cut length. `None` means just long enough, with a little slack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_mm: Option<f64>,
+    /// Points the wire is held at, in order from `from` to `to`.
+    #[serde(default)]
+    pub waypoints: Vec<[f64; 3]>,
+    pub why: String,
+}
+
+/// Outside diameter of insulated hook-up wire, millimetres.
+pub fn diameter(awg: u8) -> f64 {
+    match awg {
+        0..=18 => 2.5,
+        19..=20 => 2.1,
+        21..=22 => 1.7,
+        23..=24 => 1.5,
+        25..=26 => 1.3,
+        27..=28 => 1.0,
+        _ => 0.8,
+    }
+}
+
+pub fn color_rgb(name: &str) -> [u8; 3] {
+    let n = name.to_lowercase();
+    let has = |k: &str| n.contains(k);
+    if has("red") {
+        [206, 44, 40]
+    } else if has("black") {
+        [28, 28, 30]
+    } else if has("white") {
+        [236, 236, 232]
+    } else if has("yellow") {
+        [236, 200, 40]
+    } else if has("green") {
+        [40, 150, 76]
+    } else if has("blue") {
+        [40, 100, 206]
+    } else if has("orange") {
+        [236, 124, 30]
+    } else if has("purple") || has("violet") {
+        [128, 72, 190]
+    } else if has("brown") {
+        [124, 78, 44]
+    } else {
+        [140, 144, 150]
+    }
+}
+
+/// A wire's solved shape.
+#[derive(Clone, Debug)]
+pub struct WirePath {
+    pub name: String,
+    pub pts: Vec<[f64; 3]>,
+    pub radius: f64,
+    pub length: f64,
+    pub color: [u8; 3],
+}
+
+type Box3 = [f64; 6];
+
+fn inside(p: [f64; 3], b: &Box3, grow: f64) -> bool {
+    p[0] > b[0] - grow && p[0] < b[3] + grow && p[1] > b[1] - grow && p[1] < b[4] + grow && p[2] > b[2] - grow && p[2] < b[5] + grow
+}
+
+/// Move a point out of a box through its nearest face. Returns how deep it was.
+fn push_out(p: &mut [f64; 3], b: &Box3, grow: f64) -> f64 {
+    if !inside(*p, b, grow) {
+        return 0.0;
+    }
+    let d = [p[0] - (b[0] - grow), (b[3] + grow) - p[0], p[1] - (b[1] - grow), (b[4] + grow) - p[1], p[2] - (b[2] - grow), (b[5] + grow) - p[2]];
+    let k = (0..6).min_by(|a, c| d[*a].total_cmp(&d[*c])).unwrap();
+    match k {
+        0 => p[0] = b[0] - grow,
+        1 => p[0] = b[3] + grow,
+        2 => p[1] = b[1] - grow,
+        3 => p[1] = b[4] + grow,
+        4 => p[2] = b[2] - grow,
+        _ => p[2] = b[5] + grow,
+    }
+    d[k]
+}
+
+fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+struct End {
+    pos: [f64; 3],
+    /// Label of the solid this end belongs to, which the wire may touch.
+    owner: String,
+}
+
+fn resolve(board: &Board, end: &WireEnd, toward: Option<[f64; 2]>) -> Result<End, String> {
+    let t = to_mm(board.stackup.thickness);
+    match end {
+        WireEnd::Point { pos } => Ok(End { pos: *pos, owner: String::new() }),
+        WireEnd::Pin { refdes, pin } => {
+            let c = board.comp(refdes).ok_or_else(|| format!("no component {refdes}"))?;
+            let part = board.part_of(c).ok_or_else(|| format!("{refdes} has no part data"))?;
+            let fp = board.footprint_of(c).ok_or_else(|| format!("{refdes} has no footprint"))?;
+            let pad_name = part.pads_of(pin).first().map(|s| s.to_string()).ok_or_else(|| format!("{refdes} has no pin {pin}"))?;
+            let pad = fp.pads.iter().find(|p| p.name == pad_name).ok_or_else(|| format!("{refdes} pin {pin} has no pad"))?;
+            let p = c.xf().apply(pad.pos);
+            // Wires leave a connector about half way up its body.
+            let rise = (to_mm(part.body.size[2]) * 0.5).clamp(0.6, 3.0);
+            let z = if c.side == Layer::Top { rise } else { -t - rise };
+            Ok(End { pos: [to_mm(p.x), to_mm(p.y), z], owner: format!("c:{refdes}") })
+        }
+        WireEnd::Item { name } => {
+            let m = board.mechanicals.iter().find(|m| &m.name == name).ok_or_else(|| format!("no off-board item {name}"))?;
+            let r = m.rect();
+            let (x0, y0, x1, y1) = (to_mm(r.min.x), to_mm(r.min.y), to_mm(r.max.x), to_mm(r.max.y));
+            let mid = to_mm(m.gap) + to_mm(m.size[2]) / 2.0;
+            let z = if m.side == Layer::Top { mid } else { -t - mid };
+            // Leave from the edge that faces the other end.
+            let aim = toward.unwrap_or([(x0 + x1) / 2.0, y0 - 1.0]);
+            let (cx, cy) = (aim[0].clamp(x0, x1), aim[1].clamp(y0, y1));
+            let edges = [(cx - x0, [x0, cy]), (x1 - cx, [x1, cy]), (cy - y0, [cx, y0]), (y1 - cy, [cx, y1])];
+            let inside_item = aim[0] > x0 && aim[0] < x1 && aim[1] > y0 && aim[1] < y1;
+            let xy = if inside_item { edges.iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1 } else { [cx, cy] };
+            Ok(End { pos: [xy[0], xy[1], z], owner: format!("m:{name}") })
+        }
+    }
+}
+
+fn xy_of(board: &Board, end: &WireEnd) -> Option<[f64; 2]> {
+    resolve(board, end, None).ok().map(|e| [e.pos[0], e.pos[1]])
+}
+
+/// Solve every wire's shape. `assembly` supplies the enclosure the wires must stay inside.
+pub fn solve(board: &Board, assembly: Option<&Assembly>) -> (Vec<WirePath>, Vec<Problem>) {
+    let mut paths = Vec::new();
+    let mut problems = Vec::new();
+    if board.wires.is_empty() {
+        return (paths, problems);
+    }
+    let t = to_mm(board.stackup.thickness);
+    let (w, h) = (to_mm(board.outline.w), to_mm(board.outline.h));
+
+    // Everything solid, tagged so a wire can ignore the things it plugs into.
+    let mut solids: Vec<(String, Box3)> = vec![("board".into(), [0.0, 0.0, -t, w, h, 0.0])];
+    for c in &board.components {
+        let (Some(part), Some(fp)) = (board.part_of(c), board.footprint_of(c)) else { continue };
+        let b = c.xf().rect(&fp.body);
+        let height = to_mm(part.body.size[2]);
+        let (z0, z1) = if c.side == Layer::Top { (0.0, height) } else { (-t - height, -t) };
+        solids.push((format!("c:{}", c.refdes), [to_mm(b.min.x), to_mm(b.min.y), z0, to_mm(b.max.x), to_mm(b.max.y), z1]));
+    }
+    for m in &board.mechanicals {
+        let r = m.rect();
+        let (a, b) = (to_mm(m.gap), to_mm(m.gap + m.size[2]));
+        let (z0, z1) = if m.side == Layer::Top { (a, b) } else { (-t - b, -t - a) };
+        solids.push((format!("m:{}", m.name), [to_mm(r.min.x), to_mm(r.min.y), z0, to_mm(r.max.x), to_mm(r.max.y), z1]));
+    }
+    let cavity = assembly.and_then(|a| a.cavity);
+
+    for wire in &board.wires {
+        let mut fail = |message: String| problems.push(Problem { severity: Severity::Error, check: "wire", subject: wire.name.clone(), message });
+        let (a, b) = match (resolve(board, &wire.from, xy_of(board, &wire.to)), resolve(board, &wire.to, xy_of(board, &wire.from))) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                fail(format!("Wire {}: {e}", wire.name));
+                continue;
+            }
+        };
+        let radius = diameter(wire.awg) / 2.0;
+
+        // The route the wire is held along: its ends, the user's points, and
+        // a detour round the board edge when the ends are on opposite faces.
+        let mut anchors = vec![a.pos];
+        anchors.extend(wire.waypoints.iter().copied());
+        if wire.waypoints.is_empty() && (a.pos[2] > -t / 2.0) != (b.pos[2] > -t / 2.0) {
+            let mid = [(a.pos[0] + b.pos[0]) / 2.0, (a.pos[1] + b.pos[1]) / 2.0];
+            let d = [mid[0], w - mid[0], mid[1], h - mid[1]];
+            let k = (0..4).min_by(|x, y| d[*x].total_cmp(&d[*y])).unwrap();
+            let out = radius + 0.6;
+            let edge = match k {
+                0 => [-out, mid[1]],
+                1 => [w + out, mid[1]],
+                2 => [mid[0], -out],
+                _ => [mid[0], h + out],
+            };
+            anchors.push([edge[0], edge[1], -t / 2.0]);
+        }
+        anchors.push(b.pos);
+        let route: f64 = anchors.windows(2).map(|s| dist(s[0], s[1])).sum();
+        let length = match wire.length_mm {
+            Some(l) if l + 0.01 < route => {
+                fail(format!("Wire {} is cut to {l:.0} mm but its route is {route:.0} mm", wire.name));
+                route
+            }
+            Some(l) => l,
+            None => route * 1.12 + 4.0,
+        };
+
+        let own = |label: &str| !label.is_empty() && (label == a.owner || label == b.owner);
+        // Lay particles along the route, then let the rope settle. Returns the
+        // shape, how hard it was still being pushed at the end, and which points are held.
+        let settle = |length: f64| -> (Vec<[f64; 3]>, f64, Vec<bool>) {
+        // Lay particles along the route, then let the rope settle.
+            let n = ((length / 1.5).ceil() as usize).clamp(12, 160);
+            let seg = length / (n - 1) as f64;
+            let mut pts: Vec<[f64; 3]> = Vec::with_capacity(n);
+            let mut pinned: Vec<Option<[f64; 3]>> = vec![None; n];
+            for i in 0..n {
+                let mut s = route * i as f64 / (n - 1) as f64;
+                let mut p = *anchors.last().unwrap();
+                for leg in anchors.windows(2) {
+                    let l = dist(leg[0], leg[1]);
+                    if s <= l || l == 0.0 {
+                        let f = if l == 0.0 { 0.0 } else { s / l };
+                        p = [leg[0][0] + (leg[1][0] - leg[0][0]) * f, leg[0][1] + (leg[1][1] - leg[0][1]) * f, leg[0][2] + (leg[1][2] - leg[0][2]) * f];
+                        break;
+                    }
+                    s -= l;
+                }
+                pts.push(p);
+            }
+            let mut along = 0.0;
+            for (k, anchor) in anchors.iter().enumerate() {
+                if k > 0 {
+                    along += dist(anchors[k - 1], *anchor);
+                }
+                let i = ((along / route.max(1e-9)) * (n - 1) as f64).round() as usize;
+                pinned[i.min(n - 1)] = Some(*anchor);
+            }
+            pinned[0] = Some(a.pos);
+            pinned[n - 1] = Some(b.pos);
+
+            let mut prev = pts.clone();
+            let mut pinch = 0.0f64;
+            for step in 0..260 {
+                // Verlet step with damping, gravity pulling toward the floor.
+                for i in 0..n {
+                    if pinned[i].is_some() {
+                        continue;
+                    }
+                    let v = [(pts[i][0] - prev[i][0]) * 0.86, (pts[i][1] - prev[i][1]) * 0.86, (pts[i][2] - prev[i][2]) * 0.86];
+                    prev[i] = pts[i];
+                    pts[i] = [pts[i][0] + v[0], pts[i][1] + v[1], pts[i][2] + v[2] - 0.035];
+                }
+                pinch = 0.0;
+                for _ in 0..10 {
+                    for i in 0..n - 1 {
+                        let d = dist(pts[i], pts[i + 1]).max(1e-9);
+                        let err = (d - seg) / d;
+                        let (fa, fb) = match (pinned[i].is_some(), pinned[i + 1].is_some()) {
+                            (true, true) => (0.0, 0.0),
+                            (true, false) => (0.0, 1.0),
+                            (false, true) => (1.0, 0.0),
+                            _ => (0.5, 0.5),
+                        };
+                        for k in 0..3 {
+                            let delta = (pts[i + 1][k] - pts[i][k]) * err;
+                            pts[i][k] += delta * fa;
+                            pts[i + 1][k] -= delta * fb;
+                        }
+                    }
+                    // A little stiffness, so the wire curves instead of kinking.
+                    for i in 1..n - 1 {
+                        if pinned[i].is_none() {
+                            for k in 0..3 {
+                                pts[i][k] += ((pts[i - 1][k] + pts[i + 1][k]) / 2.0 - pts[i][k]) * 0.12;
+                            }
+                        }
+                    }
+                    for i in 0..n {
+                        if let Some(p) = pinned[i] {
+                            pts[i] = p;
+                            continue;
+                        }
+                        for (label, b) in &solids {
+                            if own(label) {
+                                continue;
+                            }
+                            let depth = push_out(&mut pts[i], b, radius);
+                            if step > 200 {
+                                pinch = pinch.max(depth);
+                            }
+                        }
+                        if let Some(c) = cavity {
+                            for k in 0..3 {
+                                pts[i][k] = pts[i][k].clamp(c[k] + radius, (c[k + 3] - radius).max(c[k] + radius));
+                            }
+                        }
+                    }
+                }
+            }
+            let held = pinned.iter().map(Option::is_some).collect();
+            (pts, pinch, held)
+        };
+        // A wire with no stated length takes whatever it needs to get over what is in its way.
+        let mut length = length;
+        let (mut pts, mut pinch, mut held) = settle(length);
+        if wire.length_mm.is_none() {
+            for _ in 0..4 {
+                let stuck = pinch > 0.8 || pts.iter().zip(&held).any(|(p, h)| !h && solids.iter().any(|(label, b)| !own(label) && inside(*p, b, radius - 0.35)));
+                if !stuck {
+                    break;
+                }
+                length *= 1.3;
+                (pts, pinch, held) = settle(length);
+            }
+        }
+        // After settling, anything still buried means there is no room for the wire.
+        let buried = pts.iter().zip(&held).any(|(p, h)| !h && solids.iter().any(|(label, b)| !own(label) && inside(*p, b, radius - 0.35)));
+        if buried || pinch > 0.8 {
+            problems.push(Problem { severity: Severity::Error, check: "wire-pinched", subject: wire.name.clone(), message: if wire.length_mm.is_some() { format!("Wire {} is too short to get past what lies between its ends. Lengthen it or leave the length out.", wire.name) } else { format!("Wire {} has no room along its route: it is squeezed against a part, the board or the case. Move an end, add a waypoint, or give it more space.", wire.name) } });
+        }
+        // A wire cannot pass through the board.
+        let crosses = pts.windows(2).any(|s| {
+            let (lo, hi) = (s[0][2].min(s[1][2]), s[0][2].max(s[1][2]));
+            let m = [(s[0][0] + s[1][0]) / 2.0, (s[0][1] + s[1][1]) / 2.0];
+            lo < -t + 0.05 && hi > -0.05 && m[0] > 0.3 && m[0] < w - 0.3 && m[1] > 0.3 && m[1] < h - 0.3
+        });
+        if crosses {
+            problems.push(Problem { severity: Severity::Error, check: "wire-through-board", subject: wire.name.clone(), message: format!("Wire {} would have to pass through the board. Put both ends on the same side, or route it round the edge with a waypoint.", wire.name) });
+        }
+        let solved: f64 = pts.windows(2).map(|s| dist(s[0], s[1])).sum();
+        paths.push(WirePath { name: wire.name.clone(), pts, radius, length: solved.max(length), color: color_rgb(&wire.color) });
+    }
+    (paths, problems)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{MechKind, Mechanical};
+    use crate::geom::{Pt, mm};
+
+    fn board() -> Board {
+        let mut b = crate::blocks::demo_board(&crate::parts::Library::builtin()).unwrap();
+        b.mechanicals.push(Mechanical { name: "Battery".into(), kind: MechKind::Battery, pos: Pt::mm(17.0, 25.0), rot: 0, size: [mm(20.0), mm(12.0), mm(5.0)], side: Layer::Bottom, gap: mm(0.5), attached_to: None, part: String::new(), why: String::new() });
+        b
+    }
+
+    fn wire(from: WireEnd, to: WireEnd) -> Wire {
+        Wire { name: "W1".into(), from, to, awg: 26, color: "red".into(), length_mm: None, waypoints: vec![], why: String::new() }
+    }
+
+    #[test]
+    fn a_wire_drapes_over_the_parts_between_its_ends() {
+        let mut b = board();
+        // From the left header across the module to the right header, on top.
+        b.wires.push(wire(WireEnd::Pin { refdes: "J2".into(), pin: "3".into() }, WireEnd::Pin { refdes: "J3".into(), pin: "3".into() }));
+        let (paths, problems) = solve(&b, None);
+        assert!(problems.is_empty(), "{problems:?}");
+        let p = &paths[0];
+        // It never sinks into the board or the module (3.2 mm tall, x 8..26 at this height).
+        for q in &p.pts {
+            assert!(q[2] >= p.radius - 0.4, "below the board at {q:?}");
+            if q[0] > 9.0 && q[0] < 25.0 {
+                assert!(q[2] >= 3.2 + p.radius - 0.45, "inside the module at {q:?}");
+            }
+        }
+        assert!(p.length > 30.0);
+    }
+
+    #[test]
+    fn opposite_faces_route_round_the_edge_or_are_reported() {
+        let mut b = board();
+        b.wires.push(wire(WireEnd::Item { name: "Battery".into() }, WireEnd::Pin { refdes: "J2".into(), pin: "1".into() }));
+        let (paths, problems) = solve(&b, None);
+        assert_eq!(paths.len(), 1);
+        assert!(!problems.iter().any(|p| p.check == "wire-through-board"), "{problems:?}");
+        // Somewhere it passes outside the board outline to get from one face to the other.
+        assert!(paths[0].pts.iter().any(|q| q[0] < 0.0 || q[1] < 0.0 || q[0] > 34.0 || q[1] > 50.0));
+    }
+
+    #[test]
+    fn a_missing_end_is_an_error_not_a_crash() {
+        let mut b = board();
+        b.wires.push(wire(WireEnd::Item { name: "Speaker".into() }, WireEnd::Point { pos: [1.0, 1.0, 5.0] }));
+        let (paths, problems) = solve(&b, None);
+        assert!(paths.is_empty());
+        assert!(problems[0].message.contains("Speaker"));
+    }
+
+    #[test]
+    fn a_wire_cut_too_short_is_reported() {
+        let mut b = board();
+        let mut w = wire(WireEnd::Point { pos: [2.0, 2.0, 6.0] }, WireEnd::Point { pos: [30.0, 2.0, 6.0] });
+        w.length_mm = Some(10.0);
+        b.wires.push(w);
+        assert!(solve(&b, None).1.iter().any(|p| p.message.contains("cut to 10")));
+    }
+}

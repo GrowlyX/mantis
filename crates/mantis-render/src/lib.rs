@@ -24,6 +24,7 @@ pub enum Pick {
     Mount(usize),
     /// A piece of the enclosure.
     Piece(usize),
+    Wire(usize),
 }
 
 impl Pick {
@@ -38,6 +39,7 @@ impl Pick {
             Pick::Mechanical(i) => 6 << 28 | i as u32,
             Pick::Mount(i) => 7 << 28 | i as u32,
             Pick::Piece(i) => 8 << 28 | i as u32,
+            Pick::Wire(i) => 9 << 28 | i as u32,
         }
     }
 
@@ -52,6 +54,7 @@ impl Pick {
             6 => Pick::Mechanical(body as usize),
             7 => Pick::Mount(body as usize),
             8 => Pick::Piece(body as usize),
+            9 => Pick::Wire(body as usize),
             _ => Pick::None,
         }
     }
@@ -142,6 +145,11 @@ impl Camera {
 
     /// Where the ray through a pixel meets the board's top surface (z = 0).
     pub fn unproject(&self, sx: f32, sy: f32, w: f32, h: f32) -> Option<[f32; 2]> {
+        self.unproject_at(sx, sy, w, h, 0.0)
+    }
+
+    /// Where the ray through a pixel meets the horizontal plane at height `z`.
+    pub fn unproject_at(&self, sx: f32, sy: f32, w: f32, h: f32, z: f32) -> Option<[f32; 2]> {
         let (eye, r, u, f) = self.basis();
         let k = self.scale(h);
         let (ax, ay) = (sx - w / 2.0, -(sy - h / 2.0));
@@ -154,7 +162,7 @@ impl Camera {
         if dir[2].abs() < 1e-6 {
             return None;
         }
-        let t = -origin[2] / dir[2];
+        let t = (z - origin[2]) / dir[2];
         (t > 0.0).then(|| [origin[0] + dir[0] * t, origin[1] + dir[1] * t])
     }
 

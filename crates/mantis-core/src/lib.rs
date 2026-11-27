@@ -12,6 +12,7 @@ pub mod parts;
 pub mod place;
 pub mod route;
 pub mod sexpr;
+pub mod wires;
 pub mod silk;
 
 pub use board::Board;
