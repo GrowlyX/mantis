@@ -3,7 +3,8 @@
 
 use super::ui::{Ink, SWIFT, spinner};
 use super::*;
-use crate::projects::{self, Entry};
+use crate::projects;
+use mantis_store::Project;
 use gpui::{AnyElement, FontWeight, SharedString, div, px};
 use mantis_ui::{AlertDialog, ButtonVariant, ChatText, ContextMenu, Icon, MenuContent, MenuItem, ScrollArea, Transition, Wordmark, alert_dialog_action, alert_dialog_cancel};
 use std::time::SystemTime;
@@ -191,12 +192,14 @@ impl Workspace {
     }
 
     /// What a project's row carries at its end: working, or changed since it was last looked at.
-    fn state_mark(&self, entry: &Entry, window: &Window, cx: &mut App) -> Option<AnyElement> {
+    fn state_mark(&self, entry: &Project, window: &Window, cx: &mut App) -> Option<AnyElement> {
         let ink = Ink::of(cx);
-        let chat = self.chats.get(&entry.path)?;
-        let mark = if chat.busy {
+        // Being fetched from the store counts as working too.
+        let opening = self.opening.as_ref() == Some(&entry.id);
+        let chat = self.chats.get(&entry.id);
+        let mark = if opening || chat.is_some_and(|c| c.busy) {
             spinner(12., ink.ink3, window, cx).into_any_element()
-        } else if chat.unseen {
+        } else if chat.is_some_and(|c| c.unseen) {
             div().size(px(7.)).rounded_full().bg(ink.primary).into_any_element()
         } else {
             return None;
@@ -207,13 +210,13 @@ impl Workspace {
     fn project_list(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ink = Ink::of(cx);
         let query = self.search_input.read(cx).text().trim().to_lowercase();
-        let shown: Vec<&Entry> = self.projects.iter().filter(|e| query.is_empty() || !self.searching || e.title.to_lowercase().contains(&query)).collect();
+        let shown: Vec<&Project> = self.projects.iter().filter(|e| query.is_empty() || !self.searching || e.name.to_lowercase().contains(&query)).collect();
         let now = SystemTime::now();
         let mut list = div().relative().flex().flex_col().gap(px(GAP));
         let (mut tops, mut y, mut day) = (Vec::new(), 0f32, String::new());
         let mut rows: Vec<AnyElement> = Vec::new();
         for (index, entry) in shown.iter().enumerate() {
-            let label = projects::day_label(entry.modified, now);
+            let label = projects::day_label(entry.updated_at, now);
             if label != day {
                 rows.push(div().flex_none().mx(px(8.)).mt(px(DAY_ABOVE)).h(px(DAY)).px(px(8.)).text_size(px(11.5)).line_height(px(17.25)).text_color(ink.ink3).child(SharedString::from(label.clone())).into_any_element());
                 y += DAY_ABOVE + DAY + GAP;
@@ -221,15 +224,15 @@ impl Workspace {
             }
             tops.push(y);
             y += ROW + GAP;
-            if self.renaming.as_ref() == Some(&entry.path) {
+            if self.renaming.as_ref() == Some(&entry.id) {
                 rows.push(div().flex().flex_none().items_center().mx(px(8.)).h(px(ROW)).rounded(px(8.)).bg(ink.hover2).px(px(8.)).text_size(px(14.)).child(div().flex().flex_col().flex_1().min_w_0().child(self.rename_input.clone())).into_any_element());
                 continue;
             }
-            let active = entry.path == self.path;
-            let path = entry.path.clone();
-            let menu_path = entry.path.clone();
+            let active = entry.id == self.project;
+            let path = entry.id.clone();
+            let menu_path = entry.id.clone();
             rows.push(
-                self.rail_row(("project", index), (Rail::Projects, index), None, entry.title.clone().into(), active, self.state_mark(entry, window, cx), 0., cx)
+                self.rail_row(("project", index), (Rail::Projects, index), None, entry.name.clone().into(), active, self.state_mark(entry, window, cx), 0., cx)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_searching(false, window, cx);
                         this.open_project(path.clone(), window, cx);
@@ -296,10 +299,10 @@ impl Workspace {
 
     /// Deleting a project cannot be taken back from here, so it is asked first.
     pub(super) fn delete_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.pending_delete.as_deref().map(projects::title_of).unwrap_or_default();
+        let title = self.pending_delete.as_deref().map(|id| self.project_name(id)).unwrap_or_default();
         AlertDialog::new("delete-project", self.pending_delete.is_some())
             .title("Delete this project?")
-            .description(format!("“{title}” and everything in it will be moved to the Trash."))
+            .description(format!("“{title}” will be removed, with its conversation, its files and what was noted about it."))
             .footer(alert_dialog_cancel("delete-cancel", "Cancel").on_click(click(cx, |this, _, _| this.pending_delete = None)))
             .footer(alert_dialog_action("delete-go", "Delete project").variant(ButtonVariant::Destructive).on_click(cx.listener(|this, _, window, cx| {
                 if let Some(path) = this.pending_delete.take() {

@@ -136,11 +136,12 @@ pub struct Chat {
 }
 
 impl Chat {
-    /// The conversation saved in a project folder, or an empty one.
+    /// The conversation an earlier build saved in a project folder, or an empty one.
     pub fn load(project: &Path) -> Chat {
         std::fs::read_to_string(project.join("chat.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub fn save(&self, project: &Path) -> anyhow::Result<()> {
         if self.turns.is_empty() && !project.join("chat.json").exists() {
             return Ok(());

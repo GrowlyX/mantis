@@ -10,7 +10,7 @@ pub mod cad_tool;
 pub mod session;
 pub mod tools;
 
-pub use session::{Published, Session, Snapshot};
+pub use session::{Place, Published, Session, Snapshot};
 
 use aisdk::core::capabilities::{TextInputSupport, ToolCallSupport};
 use aisdk::core::language_model::{LanguageModel, LanguageModelStreamChunkType as Chunk};
@@ -19,7 +19,6 @@ use aisdk::core::{DynamicModel, LanguageModelRequest, Message};
 use aisdk::providers::Anthropic;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use futures::StreamExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,6 +53,8 @@ How to work:
 - Be exact about what the checks prove. They are rules and arithmetic against part data and PCBWay's published limits. They are not simulation and not a guarantee that the board works. Do not call a board 'verified'. For circuits you composed yourself, tell the user which design choices they should review.
 - Part prices are distributor list prices read on the date shown. PCBWay sources parts itself and quotes fabrication and assembly when files are uploaded, so never present a parts total as the order total.
 - When the user selects something on the board, the message starts with a [Selected ...] line. Answer about that object, using inspect for the details.
+- You have a memory that lasts between conversations, and what is in it is given to you at the start of each turn. When the user tells you how they like things done, or a decision is made that a later conversation would otherwise have to rediscover, save it with remember: scope `everywhere` for the person, scope `project` for this design. Keep notes short and do not note what the board already records.
+- Each project has a workspace of files: list_files, read_file, write_file, delete_file. Put write-ups and calculations under notes/, and firmware sources under firmware/, and say in your reply what you wrote and where.
 - Start building as soon as the request is clear enough. Ask a question first only when the answer changes the design in a way you cannot reasonably choose yourself; otherwise pick a sensible default and say what you picked.
 - Things this app cannot do yet: boards with more than two copper layers, controlled-impedance or length-matched routing, and copper pours. If a design truly needs those (DDR memory, a fast SoC laid down chip-first), say so and offer the nearest thing that works, such as a carrier board for a ready-made compute module.
 
@@ -190,6 +191,11 @@ fn board_tools(session: &Arc<Mutex<Session>>, emit: &Emit) -> Result<Vec<Tool>> 
                         if tool_name == "read_datasheet" {
                             return tools::read_datasheet(&session, &input);
                         }
+                        if tools::is_workspace_tool(&tool_name) {
+                            // Memory and files are in the store; the design is not held while they are reached.
+                            let place = session.lock().map_err(|_| anyhow!("the design session is unavailable"))?.place.clone();
+                            return tools::workspace(place.as_ref(), &tool_name, &input);
+                        }
                         let mut s = session.lock().map_err(|_| anyhow!("the design session is unavailable"))?;
                         let mut v = tools::call(&mut s, &tool_name, &input)?;
                         if !notes.is_empty() {
@@ -269,6 +275,9 @@ impl Agent {
         let mut messages = self.history.clone();
         messages.push(Message::User(user_text.to_string().into()));
         let tools = board_tools(session, &emit)?;
+        // What was noted before rides at the end of the instructions, so the part that never changes stays cached.
+        let place = session.lock().map_err(|_| anyhow!("the design session is unavailable"))?.place.clone();
+        let system = format!("{SYSTEM}{}", tools::memory_block(place.as_ref()));
 
         let result = match self.model.clone() {
             ModelChoice::Anthropic { model } => {
@@ -286,7 +295,7 @@ impl Agent {
                     "output_config": {"effort": self.effort},
                     "cache_control": {"type": "ephemeral"},
                 });
-                runtime.block_on(run(model, messages, tools, body, HashMap::new(), emit.clone(), self.cancel.clone()))
+                runtime.block_on(run(model, system, messages, tools, body, emit.clone(), self.cancel.clone()))
             }
         };
         // Keep what was done even when stopped or cut short, so "continue" picks up from here.
@@ -314,7 +323,7 @@ struct Outcome {
 }
 
 /// Provider-independent loop: one streamed request per step until the model stops calling tools.
-async fn run<M>(model: M, messages: Vec<Message>, tools: Vec<Tool>, body: Value, headers: HashMap<String, String>, emit: Emit, cancel: Arc<AtomicBool>) -> Outcome
+async fn run<M>(model: M, system: String, messages: Vec<Message>, tools: Vec<Tool>, body: Value, emit: Emit, cancel: Arc<AtomicBool>) -> Outcome
 where
     M: LanguageModel + ToolCallSupport + TextInputSupport,
 {
@@ -323,7 +332,7 @@ where
     let finished = Arc::new(Mutex::new(messages.clone()));
     let (keep, stop_cancel) = (finished.clone(), cancel.clone());
 
-    let mut builder = LanguageModelRequest::builder().model(model).system(SYSTEM).messages(messages);
+    let mut builder = LanguageModelRequest::builder().model(model).system(system).messages(messages);
     for t in tools {
         builder = builder.with_tool(t);
     }
@@ -335,7 +344,6 @@ where
         })
         // No step limit: the turn runs until the model is done or the user stops it.
         .stop_when(move |_| stop_cancel.load(Ordering::SeqCst))
-        .headers(headers)
         .body(body)
         .build();
 
@@ -562,6 +570,53 @@ mod tests {
         let seen = seen.lock().unwrap();
         let sent = seen[1]["messages"].to_string();
         assert!(sent.contains("rename it") && sent.contains("set_board") && sent.contains("continue"), "{sent}");
+    }
+
+    #[test]
+    fn memory_and_files_reach_the_store_and_come_back() {
+        use mantis_store::{Api, Db, NewProject, Writer};
+        let store: Arc<dyn Api> = Arc::new(Db::in_memory().unwrap());
+        let project = store.create_project(&NewProject { name: "Sensor".into(), ..Default::default() }).unwrap().id;
+        let place = Place { store: store.clone(), writer: Writer::new(store.clone()), project: project.clone() };
+        let (url, seen) = fake_api(vec![
+            reply(
+                json!([
+                    tool_use("m1", "remember", json!({"name": "Regulator", "content": "Use the AP2112K-3.3", "scope": "everywhere"})),
+                    tool_use("m2", "remember", json!({"name": "Display", "content": "2.8 inch ILI9341", "scope": "project"})),
+                    tool_use("f1", "write_file", json!({"path": "notes/power.md", "content": "# Power\n5 V in, 3.3 V out."})),
+                    tool_use("f2", "read_file", json!({"path": "notes/power.md"})),
+                    tool_use("f3", "read_file", json!({"path": "../escape"})),
+                    tool_use("b1", "set_board", json!({"name": "Sensor node"})),
+                ]),
+                "tool_use",
+            ),
+            reply(json!([{"type": "text", "text": "Noted."}]), "end_turn"),
+            reply(json!([{"type": "text", "text": "Yes."}]), "end_turn"),
+        ]);
+        let session = Arc::new(Mutex::new(Session::at(Board::new("t", 34.0, 50.0), place.clone())));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut agent = Agent::new(ModelChoice::default(), "test-key".into()).with_base_url(&url);
+        agent.run_turn("remember my regulator", &session, Arc::new(move |e| sink.lock().unwrap().push(e))).unwrap();
+        session.lock().unwrap().save().unwrap();
+        assert!(place.writer.flush(std::time::Duration::from_secs(5)));
+
+        // The notes and the file are in the store, and the design was saved there, not to a folder.
+        assert_eq!(store.memories(Some(&project)).unwrap().iter().map(|m| (m.project.is_some(), m.name.as_str())).collect::<Vec<_>>(), [(false, "Regulator"), (true, "Display")]);
+        assert_eq!(store.read_file(&project, "notes/power.md").unwrap(), b"# Power\n5 V in, 3.3 V out.");
+        assert_eq!(store.board(&project).unwrap().data["name"], "Sensor node");
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolDone { name, ok: true, detail, .. } if name == "read_file" && detail.contains("5 V in"))));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolDone { name, ok: false, detail, .. } if name == "read_file" && detail.contains("not a workspace path"))));
+        // Writing a note or a file is not a change to the board.
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::BoardChanged)).count(), 1);
+
+        // The first turn had nothing to recall; the next is told what was noted.
+        agent.run_turn("which regulator?", &session, Arc::new(|_| {})).unwrap();
+        let seen = seen.lock().unwrap();
+        let system = |i: usize| seen[i]["system"].to_string();
+        assert!(!system(0).contains("AP2112K"), "{}", system(0));
+        assert!(system(2).contains("[everywhere] Regulator: Use the AP2112K-3.3") && system(2).contains("[this project] Display: 2.8 inch ILI9341"), "{}", system(2));
     }
 
     #[test]

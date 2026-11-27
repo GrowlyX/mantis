@@ -3,43 +3,62 @@
 mod assets;
 mod projects;
 mod snapshot;
+mod store;
 mod transcript;
 mod viewport;
 mod workspace;
 
 use gpui::{App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
-use mantis_agent::Session;
 use mantis_core::{Board, Library, blocks, route};
+use mantis_store::{NewProject, Project};
 use std::path::PathBuf;
+use store::Store;
+use transcript::Chat;
 use workspace::{DeleteSelection, Deselect, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, Quit, RotateSelection, Undo, Workspace};
 
-/// Open the project named on the command line, else the one open last time, else the most
-/// recent one, else the reference design.
-fn open_session() -> anyhow::Result<Session> {
-    let path = match std::env::args().nth(1) {
-        Some(p) => PathBuf::from(p),
-        None => workspace::last_project()
-            .or_else(|| projects::list(&projects::home()).into_iter().next().map(|p| p.path))
-            .unwrap_or_else(|| projects::home().join("ESP32-C3 dev board.mantis")),
+/// What the window opens on: the project, its design and conversation, and the list of all of them.
+type First = (Project, Board, Chat, Vec<Project>);
+
+/// Connect to the store and pick the project to open: the folder named on the command line,
+/// else the one open last time, else the most recent, else the reference design.
+fn open_first(store: &Store) -> anyhow::Result<First> {
+    // Projects made by builds that kept them as folders are brought in, once each.
+    store.import_folders(&projects::home());
+    let named = std::env::args().nth(1).map(PathBuf::from);
+    let project = match named {
+        Some(folder) => {
+            if !folder.join("board.json").exists() {
+                reference_board()?.save(&folder)?;
+            }
+            store.import_folder(&folder)?
+        }
+        None => {
+            let all = store.api.projects()?;
+            let last = workspace::last_project();
+            match all.iter().find(|p| Some(&p.id) == last.as_ref()).or(all.first()) {
+                Some(project) => project.clone(),
+                None => store.api.create_project(&NewProject { name: "ESP32-C3 dev board".into(), board: Some(serde_json::to_value(reference_board()?)?), ..Default::default() })?,
+            }
+        }
     };
-    let board = if path.join("board.json").exists() {
-        Board::load(&path)?
-    } else {
-        let mut b = blocks::demo_board(&Library::builtin())?;
-        let r = route::autoroute(&mut b);
-        b.record("mantis", "autoroute", serde_json::to_value(&r)?);
-        b.save(&path)?;
-        b
-    };
-    Ok(Session::new(board, Some(path)))
+    let (board, chat) = store.open(&project.id)?;
+    Ok((project, board, chat, store.api.projects()?))
+}
+
+/// The reference design, routed.
+fn reference_board() -> anyhow::Result<Board> {
+    let mut b = blocks::demo_board(&Library::builtin())?;
+    let r = route::autoroute(&mut b);
+    b.record("mantis", "autoroute", serde_json::to_value(&r)?);
+    Ok(b)
 }
 
 fn main() {
     // A CAD program runs in a child copy of this executable, which is this call.
     mantis_cad::run_worker_if_asked();
     mantis_cad::install();
-    let session = match open_session() {
-        Ok(s) => s,
+    let (store, first) = match Store::start().and_then(|store| Ok((store.clone(), open_first(&store)?))) {
+        Ok(opened) => opened,
         Err(e) => {
             eprintln!("mantis: {e:#}");
             std::process::exit(1);
@@ -63,7 +82,12 @@ fn main() {
             KeyBinding::new("up", NudgeUp, stage),
             KeyBinding::new("down", NudgeDown, stage),
         ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // Nothing handed to the store is left behind when the app goes.
+        let saver = store.clone();
+        cx.on_action(move |_: &Quit, cx| {
+            saver.writer.flush(std::time::Duration::from_secs(5));
+            cx.quit();
+        });
         // A test run can ask for another size, to look at the window narrow: MANTIS_SIZE=900x600.
         let asked: Vec<f32> = std::env::var("MANTIS_SIZE").unwrap_or_default().split('x').filter_map(|v| v.parse().ok()).collect();
         let (width, height) = if asked.len() == 2 { (asked[0], asked[1]) } else { (1360., 860.) };
@@ -79,7 +103,8 @@ fn main() {
         };
         cx.open_window(options, |window, cx| {
             mantis_ui::set_mode(cx, workspace::scripted_mode().unwrap_or_else(|| mantis_ui::mode_for(window.appearance())));
-            let view = cx.new(|cx| Workspace::new(session, window, cx));
+            let (project, board, chat, all) = first;
+            let view = cx.new(|cx| Workspace::new(store.clone(), project, board, chat, all, window, cx));
             view.update(cx, |ws, cx| ws.attach_panes(cx));
             if !quiet {
                 view.update(cx, |ws, cx| ws.focus_input(window, cx));
@@ -87,8 +112,10 @@ fn main() {
             view
         })
         .expect("window opens");
-        cx.on_window_closed(|cx| {
+        let saver = store.clone();
+        cx.on_window_closed(move |cx| {
             if cx.windows().is_empty() {
+                saver.writer.flush(std::time::Duration::from_secs(5));
                 cx.quit();
             }
         })

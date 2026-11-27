@@ -58,7 +58,7 @@ impl Workspace {
         let gutter: f32 = 16.;
         // With the rail folded away, the title starts after the window's buttons and the rail's control.
         let start = gutter.max(self.band_start(window) + 28. + 14. - self.sidebar_width.get());
-        let title: SharedString = crate::projects::title_of(&self.path).into();
+        let title: SharedString = self.title().into();
         let show_board = div()
             .id("show-board")
             .flex()

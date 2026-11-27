@@ -586,6 +586,15 @@ impl Board {
         Ok(())
     }
 
+    /// A board from its JSON, as a store hands it over, operation log included.
+    pub fn from_value(value: serde_json::Value) -> Result<Board> {
+        let b: Board = serde_json::from_value(value)?;
+        if b.schema > SCHEMA {
+            bail!("board schema {} is newer than this build understands ({SCHEMA})", b.schema);
+        }
+        Ok(b)
+    }
+
     pub fn load(dir: &Path) -> Result<Board> {
         let text = std::fs::read_to_string(dir.join("board.json")).with_context(|| format!("reading {}", dir.display()))?;
         let mut b: Board = serde_json::from_str(&text)?;

@@ -2,6 +2,7 @@
 //! the live board on the right.
 
 use crate::projects;
+use crate::store::Store;
 use crate::transcript::{Call, Chat, Part, Step, Turn, Working};
 use crate::viewport::Viewport;
 use futures::StreamExt;
@@ -19,7 +20,8 @@ use mantis_render::{CaseView, Pick, ViewMode};
 use mantis_ui::{Changed, MessageScrollerHandle, Mode, Submitted, TextInput, Textarea, Toast, tween};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use mantis_store::{FileInfo, Memory, Project, TraceEvent};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,6 +55,10 @@ enum Tab {
     Parts,
     /// The CAD program's parameters.
     Model,
+    /// The project's workspace files.
+    Files,
+    /// What the agent has noted.
+    Memory,
 }
 
 struct Drag {
@@ -78,8 +84,18 @@ struct Loaded {
 }
 
 pub struct Workspace {
-    /// The project that is open, and what is loaded for it.
-    path: PathBuf,
+    /// Where everything that outlives the window is kept.
+    store: Arc<Store>,
+    /// The project that is open, by its id in the store, and what is loaded for it.
+    project: String,
+    /// A project being fetched from the store, to be opened when it arrives.
+    opening: Option<String>,
+    /// Counts changes made to the list here, so an answer from the store that set out before
+    /// one of them does not undo it.
+    list_changes: u64,
+    /// The open project's workspace files and the agent's notes, as last fetched.
+    files: Vec<FileInfo>,
+    notes: Vec<Memory>,
     /// Taken only to change the design by hand, never to read it: a tool may hold it for
     /// seconds, and the interface reads `design` instead.
     session: Arc<Mutex<Session>>,
@@ -88,20 +104,20 @@ pub struct Workspace {
     design: Snapshot,
     derived: Option<Arc<Derived>>,
     /// The project and version being worked out now.
-    deriving: Option<(PathBuf, u64)>,
+    deriving: Option<(String, u64)>,
     /// A gravity replay asked for before the test it shows had been run.
     wants_gravity: Option<Option<usize>>,
     /// What was last said about the selection, and for which selection of which design.
-    described: RefCell<Option<((u64, u64, Pick), Option<(String, String, String)>)>>,
+    described: RefCell<Option<Described>>,
     agent: Arc<Mutex<Option<Agent>>>,
     stop: Arc<AtomicBool>,
     /// The three columns, each drawn and cached on its own.
     panes: Option<[Entity<Pane>; 3]>,
     /// Every project opened this run, the open one included, and each one's conversation.
-    loaded: HashMap<PathBuf, Loaded>,
-    chats: HashMap<PathBuf, Chat>,
+    loaded: HashMap<String, Loaded>,
+    chats: HashMap<String, Chat>,
     /// What the sidebar lists.
-    projects: Vec<projects::Entry>,
+    projects: Vec<Project>,
     has_key: bool,
     key_error: Option<String>,
     input: Entity<Textarea>,
@@ -110,7 +126,7 @@ pub struct Workspace {
     search_input: Entity<TextInput>,
     rename_input: Entity<TextInput>,
     /// A message typed while a turn was running, sent once it has stopped.
-    queued: Option<(PathBuf, String)>,
+    queued: Option<(String, String)>,
     effort: Effort,
     view: Rc<RefCell<Viewport>>,
     tab: Tab,
@@ -132,10 +148,10 @@ pub struct Workspace {
     // The sidebar.
     sidebar_collapsed: bool,
     searching: bool,
-    renaming: Option<PathBuf>,
+    renaming: Option<String>,
     /// The project the right-click menu is about, and the one waiting on "Delete this project?".
-    menu_project: Option<PathBuf>,
-    pending_delete: Option<PathBuf>,
+    menu_project: Option<String>,
+    pending_delete: Option<String>,
     /// The row under the pointer, which the sliding highlight follows.
     hovered_row: Option<(sidebar::Rail, usize)>,
     last_row_top: Cell<f32>,
@@ -175,6 +191,10 @@ pub(crate) fn frame_built(since: std::time::Instant) {
     SLOWEST.fetch_max(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
+/// What was said about a selection: for which version of the design, which wire shapes and
+/// which thing, then its name, one line of detail and why it is there.
+type Described = ((u64, u64, Pick), Option<(String, String, String)>);
+
 /// What is worked out from one version of the design, off the interface's thread: the
 /// checks, the gravity test behind the fastening ones, the parts to buy, and what the CAD
 /// program built.
@@ -184,6 +204,34 @@ pub(crate) struct Derived {
     gravity: Option<Arc<mantis_sim::Report>>,
     quote: bom::Quote,
     built: Option<Arc<mantis_cad::Built>>,
+}
+
+/// A batch of a turn's events as the trace keeps them. Text and thinking that arrived in
+/// pieces within the batch are kept as one event each, in the order they came.
+fn traced(turn: u32, events: &[AgentEvent]) -> Vec<TraceEvent> {
+    let at = mantis_store::now_ms();
+    let mut out: Vec<TraceEvent> = Vec::new();
+    for ev in events {
+        let (kind, data) = match ev {
+            AgentEvent::Text(t) => ("text", serde_json::json!(t)),
+            AgentEvent::Thinking(t) => ("thinking", serde_json::json!(t)),
+            AgentEvent::ToolStart { id, name } => ("tool_start", serde_json::json!({"id": id, "name": name})),
+            AgentEvent::ToolInput { name, input } => ("tool_input", serde_json::json!({"name": name, "input": input})),
+            AgentEvent::ToolDone { name, ok, summary, detail } => ("tool_done", serde_json::json!({"name": name, "ok": ok, "summary": summary, "detail": detail})),
+            AgentEvent::Error(e) => ("error", serde_json::json!(e)),
+            AgentEvent::BoardChanged => ("board_changed", serde_json::Value::Null),
+            AgentEvent::Done => ("done", serde_json::Value::Null),
+        };
+        match out.last_mut() {
+            Some(last) if last.kind == kind && matches!(kind, "text" | "thinking") => {
+                if let (serde_json::Value::String(so_far), serde_json::Value::String(more)) = (&mut last.data, &data) {
+                    so_far.push_str(more);
+                }
+            }
+            _ => out.push(TraceEvent { seq: 0, turn, at, kind: kind.into(), data }),
+        }
+    }
+    out
 }
 
 /// True for a run that only takes a picture, which must leave what is saved alone.
@@ -196,11 +244,11 @@ fn layout_path() -> Option<PathBuf> {
     Some(mantis_agent::config_path()?.with_file_name("window.json"))
 }
 
-/// The project to open when none is named: the one open last time, if it is still there.
-pub fn last_project() -> Option<PathBuf> {
+/// The project that was open last time, by its id.
+pub fn last_project() -> Option<String> {
     let text = std::fs::read_to_string(layout_path()?).ok()?;
     let saved: serde_json::Value = serde_json::from_str(&text).ok()?;
-    Some(PathBuf::from(saved["project"].as_str()?)).filter(|p| p.join("board.json").exists())
+    saved["project"].as_str().map(String::from)
 }
 
 /// A colour as the three bytes the board renderer takes.
@@ -234,7 +282,8 @@ fn chosen(cx: &Context<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut 
 }
 
 impl Workspace {
-    pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The window on one project, already fetched from the store along with the list of them all.
+    pub fn new(store: Arc<Store>, project: Project, board: Board, chat: Chat, projects: Vec<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let key = mantis_agent::anthropic_key();
         let has_key = key.is_some();
         let bare = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
@@ -275,8 +324,8 @@ impl Workspace {
                 }
             }),
         ];
-        let path = session.path.clone().unwrap_or_else(|| projects::home().join("Untitled.mantis"));
-        let chat = Chat::load(&path);
+        let path = project.id;
+        let session = Session::at(board, store.place(&path));
         let stop = Arc::new(AtomicBool::new(false));
         let first = Loaded {
             published: session.published(),
@@ -285,7 +334,12 @@ impl Workspace {
             stop,
         };
         let mut ws = Workspace {
-            path: path.clone(),
+            store,
+            project: path.clone(),
+            opening: None,
+            list_changes: 0,
+            files: Vec::new(),
+            notes: Vec::new(),
             session: first.session.clone(),
             design: first.published.get(),
             published: first.published.clone(),
@@ -298,7 +352,7 @@ impl Workspace {
             panes: None,
             loaded: HashMap::from([(path.clone(), first)]),
             chats: HashMap::from([(path, chat)]),
-            projects: Vec::new(),
+            projects,
             has_key,
             key_error: None,
             input,
@@ -338,7 +392,7 @@ impl Workspace {
         };
         eprintln!("mantis: drawing with {}", ws.view.borrow().renderer());
         ws.load_layout();
-        ws.refresh_projects();
+        ws.refresh_workspace(cx);
         ws.upgrade_parts();
         ws.listen_for_frames(cx);
         // Parts' models arrive in the background, a change made off this thread is picked up,
@@ -357,10 +411,10 @@ impl Workspace {
                         this.touch(Column::Board, cx);
                     }
                     if ticks.is_multiple_of(8) {
-                        let before = std::mem::take(&mut this.projects);
-                        this.refresh_projects();
-                        if before != this.projects {
-                            this.touch(Column::Rail, cx);
+                        this.refresh_projects(cx);
+                        // A save that failed is said, once.
+                        if let Some(why) = this.store.writer.take_failure() {
+                            Toast::error("Could not save").description(why).show(cx);
                         }
                     }
                 });
@@ -434,7 +488,7 @@ impl Workspace {
         if self.current().is_some() || self.deriving.is_some() {
             return;
         }
-        let (path, version, board) = (self.path.clone(), self.design.version, self.design.board.clone());
+        let (path, version, board) = (self.project.clone(), self.design.version, self.design.board.clone());
         self.deriving = Some((path.clone(), version));
         let work = cx.background_executor().spawn(async move {
             let built = mantis_cad::built(&board);
@@ -447,7 +501,7 @@ impl Workspace {
                 if this.deriving.as_ref() == Some(&(path.clone(), version)) {
                     this.deriving = None;
                 }
-                if this.path != path {
+                if this.project != path {
                     // The project was changed while this ran; work out the one that is open.
                     this.derive(cx);
                     return;
@@ -489,11 +543,11 @@ impl Workspace {
     // The open project's conversation ---------------------------------------------------
 
     fn chat(&self) -> &Chat {
-        self.chats.get(&self.path).expect("the open project has a conversation")
+        self.chats.get(&self.project).expect("the open project has a conversation")
     }
 
     fn chat_mut(&mut self) -> &mut Chat {
-        self.chats.entry(self.path.clone()).or_default()
+        self.chats.entry(self.project.clone()).or_default()
     }
 
     /// A turn is running in the open project.
@@ -552,7 +606,7 @@ impl Workspace {
             "board_wide": self.board_wide,
             "board_width": self.board_width,
             "effort": self.effort.label(),
-            "project": self.path,
+            "project": self.project,
         });
         let _ = path.parent().map(std::fs::create_dir_all);
         let _ = std::fs::write(path, saved.to_string());
@@ -567,12 +621,80 @@ impl Workspace {
 
     // Projects -------------------------------------------------------------------------
 
-    fn refresh_projects(&mut self) {
-        self.projects = projects::list(&projects::home());
-        // A project opened from somewhere else is still listed while it is open.
-        if !self.projects.iter().any(|p| p.path == self.path) {
-            self.projects.insert(0, projects::Entry { title: projects::title_of(&self.path), modified: std::time::SystemTime::now(), path: self.path.clone() });
+    /// The open project's name.
+    fn title(&self) -> String {
+        self.project_name(&self.project)
+    }
+
+    fn project_name(&self, project: &str) -> String {
+        self.projects.iter().find(|p| p.id == project).map_or_else(|| "Untitled".to_string(), |p| p.name.clone())
+    }
+
+    /// Ask the store for the list of projects, on another thread, once every change made
+    /// here has reached it.
+    fn refresh_projects(&mut self, cx: &mut Context<Self>) {
+        let (store, asked_at) = (self.store.clone(), self.list_changes);
+        let work = cx.background_executor().spawn(async move {
+            store.writer.flush(std::time::Duration::from_secs(10));
+            store.api.projects()
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(list) = work.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                // An answer from before a change made here would undo it; the next one will not.
+                if this.list_changes == asked_at && this.projects != list {
+                    this.projects = list;
+                    this.touch(Column::Rail, cx);
+                    this.touch(Column::Conversation, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Fetch the open project's files and the agent's notes, on another thread.
+    fn refresh_workspace(&mut self, cx: &mut Context<Self>) {
+        let (store, project) = (self.store.clone(), self.project.clone());
+        let work = cx.background_executor().spawn({
+            let project = project.clone();
+            async move {
+                store.writer.flush(std::time::Duration::from_secs(10));
+                (store.api.files(&project), store.api.memories(Some(&project)))
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let (files, notes) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.project != project {
+                    return;
+                }
+                if let Ok(files) = files {
+                    this.files = files;
+                }
+                if let Ok(notes) = notes {
+                    this.notes = notes;
+                }
+                this.touch(Column::Board, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Keep a conversation in the store. Nothing waits for it.
+    fn keep_chat(&self, project: &str) {
+        let Some(chat) = self.chats.get(project) else { return };
+        let Ok(turns) = serde_json::to_value(&chat.turns) else { return };
+        let id = project.to_string();
+        self.store.writer.submit(Some(format!("chat:{id}")), move |store| store.put_chat(&id, &turns));
+    }
+
+    /// Add to a project's trace: what happened, as it happened.
+    fn trace(&self, project: &str, events: Vec<TraceEvent>) {
+        if events.is_empty() {
+            return;
         }
+        let id = project.to_string();
+        self.store.writer.submit(None, move |store| store.append_trace(&id, &events));
     }
 
     fn set_searching(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -584,51 +706,82 @@ impl Workspace {
         }
     }
 
-    /// Load a project, or find it if it has been opened before.
-    fn load(&mut self, path: &Path) -> anyhow::Result<Loaded> {
-        if let Some(loaded) = self.loaded.get(path) {
-            return Ok(loaded.clone());
-        }
-        let session = Session::new(Board::load(path)?, Some(path.to_path_buf()));
-        let chat = Chat::load(path);
+    /// Take a project fetched from the store into the window, ready to be shown.
+    fn take_in(&mut self, id: &str, board: Board, chat: Chat) {
+        let session = Session::at(board, self.store.place(id));
         let stop = Arc::new(AtomicBool::new(false));
         // The agent picks the conversation up from what was said, without the working behind it.
         let agent = mantis_agent::anthropic_key().map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_transcript(chat.spoken()));
         let loaded = Loaded { published: session.published(), session: Arc::new(Mutex::new(session)), agent: Arc::new(Mutex::new(agent)), stop };
-        self.loaded.insert(path.to_path_buf(), loaded.clone());
-        self.chats.insert(path.to_path_buf(), chat);
-        Ok(loaded)
+        self.loaded.insert(id.to_string(), loaded);
+        self.chats.insert(id.to_string(), chat);
     }
 
-    fn open_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if path == self.path {
+    /// Open a project. One opened before is shown at once; any other is fetched from the store
+    /// first, on another thread, while the one that is open stays up.
+    fn open_project(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if id == self.project {
             return;
         }
-        let loaded = match self.load(&path) {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                Toast::error("Could not open the project").description(format!("{e:#}")).show(cx);
-                return;
-            }
-        };
+        if self.loaded.contains_key(&id) {
+            self.opening = None;
+            self.show_project(id, window, cx);
+            return;
+        }
+        self.opening = Some(id.clone());
+        self.touch(Column::Rail, cx);
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn({
+            let id = id.clone();
+            async move { store.open(&id) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let fetched = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Another was asked for while this one was on its way.
+                if this.opening.as_ref() != Some(&id) {
+                    return;
+                }
+                this.opening = None;
+                match fetched {
+                    Ok((board, chat)) => {
+                        this.take_in(&id, board, chat);
+                        this.show_project(id, window, cx);
+                    }
+                    Err(e) => drop(Toast::error("Could not open the project").description(format!("{e:#}")).show(cx)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Put a project that has been taken in on screen.
+    fn show_project(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(loaded) = self.loaded.get(&id).cloned() else { return };
         (self.session, self.agent, self.stop) = (loaded.session, loaded.agent, loaded.stop);
         self.published = loaded.published;
         self.design = self.published.get();
         self.derived = None;
         self.wants_gravity = None;
         *self.described.borrow_mut() = None;
-        self.path = path;
+        self.project = id;
         self.chat_mut().unseen = false;
+        (self.files, self.notes) = (Vec::new(), Vec::new());
         // The board view, its selection and the transcript's place all belong to the project.
         self.view = Rc::new(RefCell::new(Viewport::new()));
         self.listen_for_frames(cx);
         self.derive(cx);
+        self.refresh_workspace(cx);
         self.scroller = MessageScrollerHandle::new();
         self.drag = None;
         self.menu_target = Pick::None;
         self.param_edits.clear();
         self.renaming = None;
         self.copied = None;
+        if matches!(self.tab, Tab::Model) {
+            self.tab = Tab::Checks;
+        }
         self.input.update(cx, |input, cx| input.clear(cx));
         self.upgrade_parts();
         self.save_layout();
@@ -637,88 +790,91 @@ impl Workspace {
     }
 
     fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match projects::create(&projects::home(), "Untitled") {
-            Ok(path) => {
-                self.refresh_projects();
-                self.open_project(path, window, cx);
-            }
-            Err(e) => drop(Toast::error("Could not start a project").description(format!("{e:#}")).show(cx)),
-        }
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn(async move {
+            let project = store.create("Untitled")?;
+            let opened = store.open(&project.id)?;
+            anyhow::Ok((project, opened))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let made = work.await;
+            let _ = this.update_in(cx, |this, window, cx| match made {
+                Ok((project, (board, chat))) => {
+                    this.list_changes += 1;
+                    this.take_in(&project.id, board, chat);
+                    let id = project.id.clone();
+                    this.projects.insert(0, project);
+                    this.show_project(id, window, cx);
+                    this.refresh_projects(cx);
+                }
+                Err(e) => drop(Toast::error("Could not start a project").description(format!("{e:#}")).show(cx)),
+            });
+        })
+        .detach();
     }
 
-    fn begin_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let title = projects::title_of(&path);
+    fn begin_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.project_name(&id);
         self.rename_input.update(cx, |input, cx| input.set_text(&title, cx));
-        self.renaming = Some(path);
+        self.renaming = Some(id);
         window.focus(&self.rename_input.focus_handle(cx));
         cx.notify();
     }
 
     fn commit_rename(&mut self, title: String, cx: &mut Context<Self>) {
-        let Some(path) = self.renaming.take() else { return };
-        if title.trim().is_empty() || title.trim() == projects::title_of(&path) {
-            cx.notify();
-            return;
-        }
-        if let Err(e) = self.move_project(&path, &title) {
-            Toast::error("Could not rename the project").description(format!("{e:#}")).show(cx);
+        let Some(id) = self.renaming.take() else { return };
+        if !title.trim().is_empty() && title.trim() != self.project_name(&id) {
+            self.rename_project(&id, &title, cx);
         }
         cx.notify();
     }
 
-    /// Give a project a new name: its folder, and everything here that knows it by the old one.
-    fn move_project(&mut self, path: &Path, title: &str) -> anyhow::Result<PathBuf> {
-        if self.chats.get(path).is_some_and(|c| c.busy) {
-            anyhow::bail!("Wait for the turn to finish, or stop it");
+    /// Give a project a new name. It shows at once; the store is told behind it, and if the
+    /// name was taken, the one the store settled on replaces it when the list is next read.
+    fn rename_project(&mut self, id: &str, title: &str, cx: &mut Context<Self>) {
+        let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+        if title.is_empty() {
+            return;
         }
-        let to = projects::rename(path, title)?;
-        if let Some(loaded) = self.loaded.remove(path) {
-            if let Ok(mut s) = loaded.session.lock() {
-                s.path = Some(to.clone());
-                s.board.name = projects::title_of(&to);
-                s.publish();
-                let _ = s.save();
-            }
-            self.loaded.insert(to.clone(), loaded);
+        self.list_changes += 1;
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == id) {
+            project.name = title.clone();
         }
-        if let Some(chat) = self.chats.remove(path) {
-            self.chats.insert(to.clone(), chat);
+        // The board carries the name too. Not while a turn has the design: it is not worth waiting for.
+        if let Some(loaded) = self.loaded.get(id)
+            && let Ok(mut s) = loaded.session.try_lock()
+        {
+            s.board.name = title.clone();
+            s.publish();
+            let _ = s.save();
         }
-        if self.path == path {
-            self.path = to.clone();
-            self.save_layout();
-        }
-        self.refresh_projects();
-        Ok(to)
+        let project = id.to_string();
+        self.store.writer.submit(None, move |store| store.rename_project(&project, &title).map(drop));
+        self.sync(cx);
+        self.refresh_projects(cx);
     }
 
-    fn delete_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chats.get(&path).is_some_and(|c| c.busy) {
+    fn delete_project(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chats.get(&id).is_some_and(|c| c.busy) {
             Toast::error("Could not delete the project").description("Wait for the turn to finish, or stop it").show(cx);
             return;
         }
-        if path == self.path {
+        self.list_changes += 1;
+        self.projects.retain(|p| p.id != id);
+        self.loaded.remove(&id);
+        if id != self.project {
+            self.chats.remove(&id);
+        }
+        let gone = id.clone();
+        self.store.writer.submit(None, move |store| store.delete_project(&gone));
+        if id == self.project {
             // Something else has to be open: the next project, or a new one if this was the last.
-            let next = self.projects.iter().map(|p| p.path.clone()).find(|p| *p != path);
-            match next.map(Ok).unwrap_or_else(|| projects::create(&projects::home(), "Untitled")) {
-                Ok(next) => self.open_project(next, window, cx),
-                Err(e) => {
-                    Toast::error("Could not delete the project").description(format!("{e:#}")).show(cx);
-                    return;
-                }
-            }
-            if self.path == path {
-                return;
+            match self.projects.first().map(|p| p.id.clone()) {
+                Some(next) => self.open_project(next, window, cx),
+                None => self.new_project(window, cx),
             }
         }
-        match projects::trash(&path) {
-            Ok(()) => {
-                self.loaded.remove(&path);
-                self.chats.remove(&path);
-            }
-            Err(e) => drop(Toast::error("Could not delete the project").description(format!("{e:#}")).show(cx)),
-        }
-        self.refresh_projects();
+        self.refresh_projects(cx);
     }
 
     /// A conversation that has been read, with thinking, calls, an answer and what followed it.
@@ -830,10 +986,12 @@ impl Workspace {
                     self.search_input.update(cx, |input, cx| input.set_text(text, cx));
                 }
                 Some(("rename", _)) => {
-                    let path = self.path.clone();
+                    let path = self.project.clone();
                     self.begin_rename(path, window, cx);
                 }
-                Some(("delete", _)) => self.pending_delete = Some(self.path.clone()),
+                Some(("delete", _)) => self.pending_delete = Some(self.project.clone()),
+                Some(("tab", "files")) => self.tab = Tab::Files,
+                Some(("tab", "memory")) => self.tab = Tab::Memory,
                 // Stand in for a tool that works on the design for a while: hold it for this many
                 // milliseconds, a second in. The window must go on drawing meanwhile.
                 Some(("hold", ms)) => {
@@ -1169,33 +1327,37 @@ impl Workspace {
         if self.busy() {
             // Sending while an answer is being written stops it and asks this instead.
             self.stop.store(true, Ordering::SeqCst);
-            self.queued = Some((self.path.clone(), text));
+            self.queued = Some((self.project.clone(), text));
             cx.notify();
             return;
         }
         // A project still called Untitled takes its name from what is first asked of it.
-        if projects::title_of(&self.path).starts_with("Untitled") && self.chat().turns.is_empty() && !scripted() {
+        if self.title().starts_with("Untitled") && self.chat().turns.is_empty() && !scripted() {
             let title = projects::safe_title(&text);
-            let path = self.path.clone();
+            let id = self.project.clone();
             if !title.is_empty() {
-                let _ = self.move_project(&path, &title);
+                self.rename_project(&id, &title, cx);
             }
         }
         let sent = match self.selection_context() {
             Some(ctx) => format!("{ctx}\n{text}"),
             None => text.clone(),
         };
-        let path = self.path.clone();
+        let path = self.project.clone();
         self.start_turn(path, text, sent, cx);
     }
 
     /// Run one turn in a project, which need not stay the open one while it runs.
-    fn start_turn(&mut self, path: PathBuf, shown: String, sent: String, cx: &mut Context<Self>) {
+    fn start_turn(&mut self, path: String, shown: String, sent: String, cx: &mut Context<Self>) {
         let Some(loaded) = self.loaded.get(&path).cloned() else { return };
         let chat = self.chats.entry(path.clone()).or_default();
         chat.turns.push(Turn::User(shown));
         chat.busy = true;
-        if path == self.path {
+        let turn = chat.turns.len() as u32;
+        // What was asked is kept at once, and opens the turn's trace exactly as it was sent.
+        self.keep_chat(&path);
+        self.trace(&path, vec![TraceEvent { seq: 0, turn, at: mantis_store::now_ms(), kind: "user".into(), data: serde_json::json!({"text": sent, "effort": self.effort.level()}) }]);
+        if path == self.project {
             self.scroller.scroll_to_end(true);
         }
 
@@ -1231,11 +1393,14 @@ impl Workspace {
         cx.notify();
     }
 
-    fn on_agent_events(&mut self, path: &Path, events: Vec<AgentEvent>, cx: &mut Context<Self>) {
-        let mut board = false;
+    fn on_agent_events(&mut self, path: &str, events: Vec<AgentEvent>, cx: &mut Context<Self>) {
+        let (mut board, mut workspace) = (false, false);
+        let turn = self.chats.get(path).map_or(0, |c| c.turns.iter().rposition(|t| matches!(t, Turn::User(_))).map_or(0, |i| i + 1)) as u32;
+        self.trace(path, traced(turn, &events));
         if let Some(chat) = self.chats.get_mut(path) {
             for ev in events {
                 board |= matches!(ev, AgentEvent::BoardChanged | AgentEvent::ToolDone { .. });
+                workspace |= matches!(&ev, AgentEvent::ToolDone { name, .. } if mantis_agent::tools::is_workspace_tool(name));
                 // Being stopped is how a turn ends when asked to, not something that went wrong with it.
                 if !matches!(&ev, AgentEvent::Error(e) if e.starts_with("Stopped")) {
                     chat.apply(ev);
@@ -1244,7 +1409,10 @@ impl Workspace {
         }
         // Only the columns this touches are drawn again: the conversation for every event,
         // the board when the design moved.
-        if path == self.path {
+        if path == self.project {
+            if workspace {
+                self.refresh_workspace(cx);
+            }
             self.touch(Column::Conversation, cx);
             if board && self.sync(cx) {
                 self.touch(Column::Board, cx);
@@ -1255,14 +1423,20 @@ impl Workspace {
         }
     }
 
-    fn end_turn(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let elsewhere = path != self.path;
+    fn end_turn(&mut self, path: String, cx: &mut Context<Self>) {
+        let elsewhere = path != self.project;
+        let mut turn = 0;
         if let Some(chat) = self.chats.get_mut(&path) {
             chat.finish();
             chat.unseen = elsewhere;
-            let _ = chat.save(&path);
+            turn = chat.turns.iter().rposition(|t| matches!(t, Turn::User(_))).map_or(0, |i| i + 1) as u32;
         }
-        self.refresh_projects();
+        self.keep_chat(&path);
+        self.trace(&path, vec![TraceEvent { seq: 0, turn, at: mantis_store::now_ms(), kind: "end".into(), data: serde_json::Value::Null }]);
+        self.refresh_projects(cx);
+        if !elsewhere {
+            self.refresh_workspace(cx);
+        }
         if let Some((project, text)) = self.queued.take_if(|(project, _)| *project == path) {
             let sent = match self.selection_context().filter(|_| !elsewhere) {
                 Some(ctx) => format!("{ctx}\n{text}"),
@@ -1275,10 +1449,8 @@ impl Workspace {
 
     /// Add something that happened to the open conversation, and keep it.
     fn note(&mut self, turn: Turn) {
-        let path = self.path.clone();
-        let chat = self.chat_mut();
-        chat.turns.push(turn);
-        let _ = chat.save(&path);
+        self.chat_mut().turns.push(turn);
+        self.keep_chat(&self.project);
         self.scroller.scroll_to_end(true);
     }
 
@@ -1323,7 +1495,9 @@ impl Workspace {
     /// Write the PCBWay package, on another thread: it runs every check first.
     fn export(&mut self, cx: &mut Context<Self>) {
         let board = self.design.board.clone();
-        let dir = self.path.with_file_name(format!("{}-pcbway", projects::title_of(&self.path)));
+        let name = Some(projects::safe_title(&self.title())).filter(|n| !n.is_empty()).unwrap_or_else(|| "Untitled".into());
+        let dir = projects::home().join(format!("{name}-pcbway"));
+        let (store, project) = (self.store.clone(), self.project.clone());
         let toast = Toast::loading("Exporting").show(cx);
         let work = cx.background_executor().spawn(async move { export_pcbway(&board, &dir, &ExportOptions::default()) });
         cx.spawn(async move |this, cx| {
@@ -1333,6 +1507,13 @@ impl Workspace {
                     Ok(r) => {
                         mantis_ui::dismiss_toast(toast, cx);
                         cx.reveal_path(&r.gerber_zip);
+                        // The package goes into the project's workspace too, so it travels with the project.
+                        let zip = r.gerber_zip.clone();
+                        store.writer.submit(None, move |api| {
+                            let name = zip.file_name().and_then(|n| n.to_str()).unwrap_or("gerbers.zip").to_string();
+                            api.write_file(&project, &format!("exports/{name}"), &std::fs::read(&zip)?, "application/zip").map(drop)
+                        });
+                        this.refresh_workspace(cx);
                         this.note(Turn::Exported { dir: r.dir, zip: r.gerber_zip, files: r.gerber_files.len() + 3 + r.mechanical.len() });
                     }
                     Err(e) => {

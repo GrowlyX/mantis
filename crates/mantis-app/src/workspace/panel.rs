@@ -176,18 +176,108 @@ impl Workspace {
         list.into_any_element()
     }
 
+    /// The project's workspace: what the agent and the app have written beside the design.
+    /// Pressing a file opens a copy of it in whatever the system opens that kind with.
+    fn files(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = Theme::of(cx);
+        if self.files.is_empty() {
+            return div().flex().flex_col().size_full().items_center().justify_center().child(Empty::new("No files").icon("inbox").description("Notes, calculations and firmware kept with this project show here.")).into_any_element();
+        }
+        let size = |bytes: u64| if bytes < 1024 { format!("{bytes} B") } else if bytes < 1024 * 1024 { format!("{:.1} kB", bytes as f64 / 1024.) } else { format!("{:.1} MB", bytes as f64 / 1_048_576.) };
+        let now = std::time::SystemTime::now();
+        let mut body = TableBody::new();
+        for file in &self.files {
+            let path = file.path.clone();
+            body = body.row(
+                TableRow::new()
+                    .child(TableCell::new(mono(file.path.clone())))
+                    .child(TableCell::new(mono(size(file.size)).text_color(t.muted_foreground)).right())
+                    .child(TableCell::new(SharedString::from(crate::projects::day_label(file.updated_at, now))).right())
+                    .on_click(click(cx, move |this, _, cx| this.open_file(path.clone(), cx))),
+            );
+        }
+        let table = Table::new("files").header(TableHeader::new().row(TableRow::new().children([TableHead::new("File"), TableHead::new("Size").right(), TableHead::new("Changed").right()]))).body(body);
+        div().flex().flex_col().px(px(16.)).pb(px(12.)).child(table).into_any_element()
+    }
+
+    /// Fetch a workspace file and hand a copy to the system to open.
+    fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let (store, project) = (self.store.clone(), self.project.clone());
+        let work = cx.background_executor().spawn(async move {
+            let bytes = store.api.read_file(&project, &path)?;
+            let to = std::env::temp_dir().join("mantis-files").join(&project).join(&path);
+            if let Some(dir) = to.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(&to, bytes)?;
+            anyhow::Ok(to)
+        });
+        cx.spawn(async move |_, cx| {
+            let copied = work.await;
+            let _ = cx.update(|cx| match copied {
+                Ok(to) => cx.open_with_system(&to),
+                Err(e) => drop(Toast::error("Could not open the file").description(format!("{e:#}")).show(cx)),
+            });
+        })
+        .detach();
+    }
+
+    /// What the agent has noted to know next time, each note with the way to make it forget.
+    fn memory(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = Theme::of(cx);
+        if self.notes.is_empty() {
+            return div().flex().flex_col().size_full().items_center().justify_center().child(Empty::new("Nothing noted").icon("inbox").description("What the agent learns about this project and how you like things done is kept here.")).into_any_element();
+        }
+        let mut list = div().flex().flex_col().px(px(16.)).pb(px(12.));
+        for (i, note) in self.notes.iter().enumerate() {
+            let (name, scope) = (note.name.clone(), note.project.clone());
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_start()
+                    .gap(px(10.))
+                    .py(px(8.))
+                    .child(div().flex().flex_none().w(px(104.)).child(Badge::new(if note.project.is_some() { "This project" } else { "Everywhere" }).variant(BadgeVariant::Outline)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(mantis_ui::ChatText::new(note.name.clone()))
+                            .child(div().flex().flex_col().font_weight(FontWeight::NORMAL).text_color(t.muted_foreground).child(mantis_ui::ChatText::new(note.content.clone()))),
+                    )
+                    .child(Button::icon(("forget", i), "trash").variant(ButtonVariant::Ghost).size(ButtonSize::IconSm).tooltip("Forget").on_click(click(cx, move |this, _, cx| this.forget(scope.clone(), name.clone(), cx)))),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// Take a note out of the agent's memory.
+    fn forget(&mut self, scope: Option<String>, name: String, cx: &mut Context<Self>) {
+        self.notes.retain(|n| !(n.project == scope && n.name == name));
+        self.store.writer.submit(None, move |store| store.forget(scope.as_deref(), &name).map(drop));
+        self.refresh_workspace(cx);
+    }
+
     pub(super) fn panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_model = self.design.board.cad.is_some();
         let (errors, warnings) = self.derived.as_ref().map_or((0, 0), |d| (d.report.errors(), d.report.warnings()));
         // The results on show are for an earlier version of the design; the next are on their way.
         let behind = self.derived.is_some() && self.current().is_none();
         let tab = if self.tab == Tab::Model && !has_model { Tab::Checks } else { self.tab };
-        let (index, body) = match tab {
-            Tab::Checks => (0, self.checks(cx)),
-            Tab::Parts => (1, self.parts(cx)),
-            Tab::Model => (2, self.model(cx)),
+        // The tabs there are for this project, in order.
+        let tabs: Vec<(Tab, &'static str)> = [(Tab::Checks, "Checks"), (Tab::Parts, "Parts"), (Tab::Model, "Model"), (Tab::Files, "Files"), (Tab::Memory, "Memory")].into_iter().filter(|(t, _)| *t != Tab::Model || has_model).collect();
+        let index = tabs.iter().position(|(t, _)| *t == tab).unwrap_or(0);
+        let body = match tab {
+            Tab::Checks => self.checks(cx),
+            Tab::Parts => self.parts(cx),
+            Tab::Model => self.model(cx),
+            Tab::Files => self.files(cx),
+            Tab::Memory => self.memory(cx),
         };
-        let names: &[&'static str] = if has_model { &["Checks", "Parts", "Model"] } else { &["Checks", "Parts"] };
+        let order: Vec<Tab> = tabs.iter().map(|(t, _)| *t).collect();
         let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         div()
             .flex()
@@ -201,7 +291,13 @@ impl Workspace {
                     .gap(px(8.))
                     .px(px(12.))
                     .py(px(8.))
-                    .child(Tabs::new("panel-tabs", names.iter().copied(), index).on_change(on(cx, |this, i: usize, _, _| this.tab = [Tab::Checks, Tab::Parts, Tab::Model][i.min(2)])))
+                    .child(Tabs::new("panel-tabs", tabs.iter().map(|(_, name)| *name), index).on_change(on(cx, move |this, i: usize, _, cx| {
+                        this.tab = order.get(i).copied().unwrap_or(Tab::Checks);
+                        // Files and notes are read again when they are looked at.
+                        if matches!(this.tab, Tab::Files | Tab::Memory) {
+                            this.refresh_workspace(cx);
+                        }
+                    })))
                     .child(div().flex_1())
                     .when(behind, |d| d.child(Badge::new("Checking").variant(BadgeVariant::Secondary).spinner("checking")))
                     .when(errors > 0, |d| d.child(Badge::new(count(errors, "error", "errors")).variant(BadgeVariant::Destructive)))

@@ -15,13 +15,14 @@ Mantis is a native Mac app built entirely in Rust on [GPUI](https://www.gpui.rs)
 | `mantis-render` | 3D renderer with per-pixel picking: Metal on macOS, with a CPU rasteriser as fallback and reference; runs headless |
 | `mantis-agent` | Claude Opus 5.5 design agent through `aisdk`, with typed board tools. Every turn is streamed: the reply, the model's summary of its reasoning and each tool call arrive as they are written |
 | `mantis-app` | The GPUI app. Its window follows the Breezy workspace: a rail of projects, the conversation in a column with its composer docked under it, and the board in a panel that can be resized, filled or put away. The conversation and the rail are drawn here, in `workspace/thread.rs` and `workspace/sidebar.rs`, at the sizes and timings of the Breezy web app; menus, dialogs, tabs, tables and toasts come from the Mantis UI kit (`GrowlyX/mantis-ui`, pinned by commit in `crates/mantis-app/Cargo.toml`) |
-| `mantis-cli` | The same pipeline without a window |
+| `mantis-store` | Where everything that outlives the window is kept: projects, each one's design and conversation, the trace of every turn, the agent's memory and each project's workspace files. One contract (`Api`), a SQLite store behind it, an HTTP server in front of that, and the client the app uses. Also builds `mantis-server`, the same server as a program of its own |
+| `mantis-cli` | The same pipeline without a window, on `.mantis` folders |
 
 ## Run
 
 ```sh
 cargo run --release -p mantis-app            # opens the project that was open last
-cargo run --release -p mantis-app -- my.mantis
+cargo run --release -p mantis-app -- my.mantis   # brings a .mantis folder in as a project and opens it
 scripts/bundle.sh                            # builds target/Mantis.app
 scripts/install-remote.sh <ssh host>         # installs it on another Mac
 ```
@@ -38,6 +39,27 @@ mantis-cli part C25744                       # import any LCSC part and print it
 mantis-cli chat board.mantis "add a status LED on IO10"
 ```
 
+## Where things are kept
+
+The app keeps nothing in files of its own. Projects, designs, conversations, traces, memory and workspace files all go through the store's HTTP API (`mantis-store`), and the app holds only a client of it.
+
+- **By default the app starts the store itself**, listening only on this machine with a token made for that run, on a SQLite file at `~/Library/Application Support/Mantis/mantis.db`.
+- **To use a store hosted elsewhere**, set `MANTIS_STORE_URL` and `MANTIS_STORE_TOKEN`. Nothing else changes. `mantis-server --db <file> --listen <address:port>` is that store as its own program; it reads its token from `MANTIS_STORE_TOKEN`, refuses to listen beyond this machine without one, and speaks plain HTTP, so put it behind something that terminates TLS.
+- **Nothing in the window waits for the store.** Reads happen on background threads and writes go through a queue, where a newer save of the same design replaces one not yet sent. The queue is emptied before the app quits.
+- **Project folders from earlier builds are brought in once.** Every `~/Mantis/*.mantis` folder becomes a project on first launch, with its conversation; the folders are left as they were and are not written to again. Exported PCBWay packages are still written to `~/Mantis/<project>-pcbway`, and the Gerber zip is also put in the project's workspace under `exports/`.
+
+What a project holds:
+
+| | |
+| --- | --- |
+| Design | The board, whole, with its operation log. Each save is a new revision number |
+| Conversation | The turns as the window shows them |
+| Trace | Every event of every turn as it happened: what was sent, text, thinking, each tool call with its arguments and what it returned. It only grows. `GET /v1/projects/<id>/trace` reads it |
+| Memory | Short notes the agent keeps with `remember` and `forget`, for this project or for everywhere. They are given to it at the start of each turn, and listed in the Memory tab, where each can be removed |
+| Workspace | Files kept with the project, which the agent reads and writes with `list_files`, `read_file`, `write_file` and `delete_file`: notes under `notes/`, firmware sources under `firmware/`. Listed in the Files tab; pressing one opens a copy |
+
+Firmware is not built yet. The workspace is where its sources will live, so a firmware toolchain can be added as tools over the same files.
+
 ## Looking at the app without sitting at it
 
 A snapshot run opens the app in a given state, optionally presses things, writes a picture and quits. Its window stays behind whatever is in use and does not take the keyboard.
@@ -47,7 +69,7 @@ MANTIS_SNAPSHOT=out.png MANTIS_STATE=theme=light,tab=parts,chat=sample mantis bo
 MANTIS_SNAPSHOT=out.png MANTIS_DO='rclick@SW4;item@2' MANTIS_SIZE=900x600 mantis board.mantis
 ```
 
-`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model`, `select=REF`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N`, `mode=copper`, `sidebar=collapsed`, `board=hidden|wide|<width>`, `search=<text>`, `rename=1`, `delete=1`, `draft=<text>` and `chat=` one of `sample`, `open`, `empty`, `failed`, or a turn under way: `waiting`, `thinking`, `calling`, `writing`. A run with `MANTIS_STATE` or `MANTIS_SNAPSHOT` set does not save the window's layout or rename a project. `hold=<ms>` holds the design for that long, a second in, as a slow tool would.
+`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model|files|memory`, `select=REF`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N`, `mode=copper`, `sidebar=collapsed`, `board=hidden|wide|<width>`, `search=<text>`, `rename=1`, `delete=1`, `draft=<text>` and `chat=` one of `sample`, `open`, `empty`, `failed`, or a turn under way: `waiting`, `thinking`, `calling`, `writing`. A run with `MANTIS_STATE` or `MANTIS_SNAPSHOT` set does not save the window's layout or rename a project, but `ask=` does run a real turn and keep it. To keep a test run away from real projects altogether, give it a home folder of its own (`HOME=/tmp/somewhere mantis ...`): the store, the project folders it brings in and the saved key are all found under it. `MANTIS_STATE` is split at commas, so an `ask=` cannot contain one. `hold=<ms>` holds the design for that long, a second in, as a slow tool would.
 
 A snapshot run also prints how the interface thread fared: its longest stall, how many frames were built and the slowest of them. A stall of about a second with nothing else slow is macOS making a hidden window wait for a drawable, not the app.
 

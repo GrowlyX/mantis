@@ -28,3 +28,5 @@ mantis-sim.workspace = true
 mantis-fab.workspace = true
 mantis-render.workspace = true
 mantis-agent.workspace = true
+mantis-store.workspace = true
+uuid.workspace = true

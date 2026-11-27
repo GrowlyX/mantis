@@ -1,0 +1,20 @@
+[package]
+name = "mantis-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mantis-server"
+path = "src/bin/mantis-server.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+ureq.workspace = true
+# SQLite compiled in, so the server needs nothing installed beside it.
+rusqlite = { version = "0.37", features = ["bundled"] }
+tiny_http = "0.12"

@@ -199,7 +199,105 @@ pub fn definitions() -> Vec<Value> {
             &[],
         ),
         tool("undo", "Undo the last change to the board.", json!({}), &[]),
+        tool(
+            "remember",
+            "Note something to know in later conversations, under a short name. Saving under a name that exists replaces the note. Scope `project` is for this design: decisions, constraints and facts a later conversation would otherwise have to rediscover. Scope `everywhere` is for the person: how they like things done, suppliers they use, limits they work to. Do not note what the board already records.",
+            json!({
+                "name": text("A few words that say what the note is about"),
+                "content": text("The note itself: a sentence or a short paragraph"),
+                "scope": {"type": "string", "enum": ["project", "everywhere"], "description": "What the note holds for"},
+            }),
+            &["name", "content", "scope"],
+        ),
+        tool(
+            "forget",
+            "Remove a note from memory, when it is wrong or no longer holds.",
+            json!({"name": text("The note's name"), "scope": {"type": "string", "enum": ["project", "everywhere"], "description": "Where the note is kept"}}),
+            &["name", "scope"],
+        ),
+        tool("list_files", "List the files in this project's workspace, with sizes. The workspace holds notes, calculations, firmware sources and anything else kept with the design.", json!({}), &[]),
+        tool("read_file", "Read a text file from this project's workspace.", json!({"path": text("Path inside the workspace, such as notes/power.md or firmware/src/main.c")}), &["path"]),
+        tool(
+            "write_file",
+            "Write a text file to this project's workspace, replacing it if it exists. Use folders to keep things apart: notes/ for write-ups and calculations, firmware/ for firmware sources.",
+            json!({"path": text("Path inside the workspace"), "content": text("The whole file")}),
+            &["path", "content"],
+        ),
+        tool("delete_file", "Delete a file from this project's workspace.", json!({"path": text("Path inside the workspace")}), &["path"]),
     ]
+}
+
+/// True for the tools that act on the project's memory and files rather than on the board.
+pub fn is_workspace_tool(name: &str) -> bool {
+    matches!(name, "remember" | "forget" | "list_files" | "read_file" | "write_file" | "delete_file")
+}
+
+/// The most of a file that is handed to the model at once.
+const READ_LIMIT: usize = 60_000;
+
+/// Run a memory or workspace-file tool against the project's place in the store.
+pub fn workspace(place: Option<&crate::session::Place>, name: &str, input: &Value) -> Result<Value> {
+    let place = place.context("this design is not in a project, so it has no memory or workspace")?;
+    let (store, project) = (&place.store, place.project.as_str());
+    let scope = || -> Result<Option<&str>> {
+        match need_str(input, "scope")? {
+            "project" => Ok(Some(project)),
+            "everywhere" => Ok(None),
+            other => bail!("scope is `project` or `everywhere`, not `{other}`"),
+        }
+    };
+    match name {
+        "remember" => {
+            let kept = store.remember(scope()?, need_str(input, "name")?, need_str(input, "content")?)?;
+            Ok(json!({"remembered": kept.name, "scope": if kept.project.is_some() { "project" } else { "everywhere" }}))
+        }
+        "forget" => {
+            let name = need_str(input, "name")?;
+            if !store.forget(scope()?, name)? {
+                bail!("there is no note called `{name}` there");
+            }
+            Ok(json!({"forgotten": name}))
+        }
+        "list_files" => Ok(json!({"files": store.files(project)?.iter().map(|f| json!({"path": f.path, "bytes": f.size, "type": f.media_type})).collect::<Vec<_>>()})),
+        "read_file" => {
+            let path = need_str(input, "path")?;
+            let bytes = store.read_file(project, path)?;
+            match String::from_utf8(bytes) {
+                Ok(text) if text.len() > READ_LIMIT => {
+                    let cut = (0..=READ_LIMIT).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+                    Ok(json!({"path": path, "content": &text[..cut], "truncated": true, "bytes": text.len()}))
+                }
+                Ok(text) => Ok(json!({"path": path, "content": text})),
+                Err(raw) => bail!("{path} is not text ({} bytes), so it cannot be read here", raw.as_bytes().len()),
+            }
+        }
+        "write_file" => {
+            let kept = store.write_file(project, need_str(input, "path")?, need_str(input, "content")?.as_bytes(), "")?;
+            Ok(json!({"written": kept.path, "bytes": kept.size}))
+        }
+        "delete_file" => {
+            let path = need_str(input, "path")?;
+            if !store.delete_file(project, path)? {
+                bail!("there is no file at `{path}`");
+            }
+            Ok(json!({"deleted": path}))
+        }
+        other => bail!("`{other}` is not a workspace tool"),
+    }
+}
+
+/// What the agent has noted before, as a block for the head of a turn. Empty when there is nothing.
+pub fn memory_block(place: Option<&crate::session::Place>) -> String {
+    let Some(place) = place else { return String::new() };
+    let Ok(notes) = place.store.memories(Some(&place.project)) else { return String::new() };
+    if notes.is_empty() {
+        return String::new();
+    }
+    let mut block = String::from("\n\nWhat you have noted in earlier conversations. Treat it as what you already know; correct it with remember or forget when it turns out wrong.\n");
+    for note in notes {
+        block.push_str(&format!("- [{}] {}: {}\n", if note.project.is_some() { "this project" } else { "everywhere" }, note.name, note.content.trim()));
+    }
+    block
 }
 
 fn need_str<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
@@ -949,5 +1047,5 @@ pub fn call(s: &mut Session, name: &str, input: &Value) -> Result<Value> {
 
 /// True for tools that can change the board, so the view knows to redraw.
 pub fn mutates(name: &str) -> bool {
-    !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "read_datasheet" | "get_enclosure" | "inspect" | "run_checks" | "quote" | "export_pcbway")
+    !is_workspace_tool(name) && !matches!(name, "get_board" | "list_blocks" | "search_parts" | "get_part" | "read_datasheet" | "get_enclosure" | "inspect" | "run_checks" | "quote" | "export_pcbway")
 }

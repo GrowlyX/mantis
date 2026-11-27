@@ -12,6 +12,16 @@ use mantis_core::{Board, Library};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// Where a session's project lives in the store: what its design is saved to, and what
+/// the agent's memory and workspace-file tools read and write.
+#[derive(Clone)]
+pub struct Place {
+    pub store: Arc<dyn mantis_store::Api>,
+    /// Saves go through here so that nobody waits for one.
+    pub writer: mantis_store::Writer,
+    pub project: String,
+}
+
 /// The design as of one change. Cheap to hold and to pass to another thread.
 #[derive(Clone)]
 pub struct Snapshot {
@@ -38,6 +48,9 @@ pub struct Session {
     /// Bumped on every change to the board.
     pub version: u64,
     pub path: Option<PathBuf>,
+    /// The project in the store, when the session is of one. Saving goes there; without it,
+    /// saving writes the folder at `path`.
+    pub place: Option<Place>,
     /// Set while the user is dragging something.
     pub live: bool,
     /// Bumped when only wire shapes change.
@@ -53,7 +66,7 @@ impl Session {
         // Boards with a CAD program draw their parts through the CAD crate.
         mantis_cad::install();
         let published = Published(Arc::new(Mutex::new(Snapshot { board: Arc::new(board.clone()), version: 1, wire_version: 0 })));
-        Session { board, lib: Library::builtin(), version: 1, path, live: false, wire_version: 0, undo: Vec::new(), report: None, gravity: None, published }
+        Session { board, lib: Library::builtin(), version: 1, path, place: None, live: false, wire_version: 0, undo: Vec::new(), report: None, gravity: None, published }
     }
 
     /// Where readers that must not wait on the session find the design.
@@ -139,10 +152,24 @@ impl Session {
         self.gravity.clone()
     }
 
+    /// A session of a project in the store.
+    pub fn at(board: Board, place: Place) -> Session {
+        let mut session = Session::new(board, None);
+        session.place = Some(place);
+        session
+    }
+
+    /// Keep the design as it now is. In the store this returns at once: the write is queued,
+    /// and a later save of the same project replaces one still waiting.
     pub fn save(&self) -> anyhow::Result<()> {
-        match &self.path {
-            Some(p) => self.board.save(p),
-            None => Ok(()),
+        match (&self.place, &self.path) {
+            (Some(place), _) => {
+                let (board, project) = (Arc::new(self.board.clone()), place.project.clone());
+                place.writer.submit(Some(format!("board:{project}")), move |store| store.put_board(&project, &serde_json::to_value(&*board)?).map(drop));
+                Ok(())
+            }
+            (None, Some(p)) => self.board.save(p),
+            (None, None) => Ok(()),
         }
     }
 }
