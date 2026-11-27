@@ -5,6 +5,10 @@
 //! It runs headless, which lets tests and the CLI render the same frames the
 //! app shows.
 
+// Colour maths indexes several arrays by channel in one loop, and scene builders take
+// the whole of what they draw from.
+#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+
 #[cfg(target_os = "macos")]
 pub mod gpu;
 pub mod raster;
@@ -249,7 +253,7 @@ impl Frame {
     pub fn png(&self) -> Vec<u8> {
         let mut rgba = self.rgba.clone();
         if self.bgra {
-            rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
         }
         let mut out = std::io::Cursor::new(Vec::new());
         let _ = image::write_buffer_with_format(&mut out, &rgba, self.w as u32, self.h as u32, image::ColorType::Rgba8, image::ImageFormat::Png);
@@ -259,7 +263,7 @@ impl Frame {
     pub fn save_png(&self, path: &std::path::Path) -> image::ImageResult<()> {
         if self.bgra {
             let mut rgba = self.rgba.clone();
-            rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
             return image::save_buffer(path, &rgba, self.w as u32, self.h as u32, image::ColorType::Rgba8);
         }
         image::save_buffer(path, &self.rgba, self.w as u32, self.h as u32, image::ColorType::Rgba8)
@@ -372,7 +376,7 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize, opts: &RenderOpti
         .collect();
 
     let mut color = vec![0u8; sw * sh * 3];
-    for px in color.chunks_exact_mut(3) {
+    for px in color.as_chunks_mut::<3>().0 {
         px.copy_from_slice(&opts.background);
     }
     let mut ids = vec![0u32; sw * sh];

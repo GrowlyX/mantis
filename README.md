@@ -122,6 +122,17 @@ The JSX runs inside the CAD engine with React 19's static renderer and sucrase, 
 
 `vendor/aisdk` is aisdk 0.6.14 with a few patches; see `vendor/aisdk/MANTIS.md`.
 
+## Research
+
+The agent settles what a part's own data leaves open instead of handing it to you to check. `web_search` finds the full datasheet, the manufacturer's hardware design guide, a reference design or an application note; `read_url` reads a page, a PDF or a picture. A PDF can be searched with `find`, and chosen pages (`pages`, up to six at once) are shown to the model as printed, so pinout drawings, tables and package outlines are read as they are. `read_datasheet` does the same for the datasheet the distributor links. Distributor links that open a PDF viewer are followed to the PDF behind them. Downloaded PDFs are cached in `~/Library/Caches/Mantis/documents`.
+
+Search goes through [Exa](https://exa.ai) when there is a key: set `EXA_API_KEY`, or send `/exa <key>` in the composer, which keeps it as `exa_api_key` in `~/.config/mantis/config.json`. Without one, search runs through the model provider's own web search, in a request of its own.
+
+```sh
+mantis-cli tool board.mantis web_search '{"query":"Quectel L86 hardware design guide"}'
+mantis-cli tool board.mantis read_url '{"url":"https://…/L86_Hardware_Design.pdf","pages":"14-15"}' --views out/   # saves the pages as out/pages.pdf
+```
+
 ## What the checks mean
 
 Eight tiers run on every change, and export is blocked while any error is unwaived. Tiers 1 and 2 are exact checks of stored data. Tiers 3 to 7 are rules and arithmetic against part data, PCBWay's published limits and the enclosure's fit. No circuit is simulated, so a passing board is manufacturable as drawn, not proven to work.
@@ -135,7 +146,6 @@ PCBWay has no parts catalogue: its assembly service sources each BOM line by man
 ## Known limits
 
 - Two copper layers, no copper pours, no impedance control or length matching.
-- The agent's replies arrive a step at a time: `aisdk` 0.6.14 cannot complete a streamed Anthropic tool call.
 - Imported parts are drawn as plain blocks in 3D, and their pin roles are inferred from pin names unless corrected.
 - No BSP generation or simulation yet.
 

@@ -89,10 +89,7 @@ impl From<LanguageModelOptions> for AnthropicOptions {
                                 tool_use_id: tool.tool.id,
                                 // Mantis patch: a tool that returns `{"$content": [...]}` is
                                 // sent as those content blocks, so a result can carry images.
-                                content: match tool.output.unwrap_or_default() {
-                                    serde_json::Value::Object(mut o) if o.get("$content").is_some_and(|c| c.is_array()) => o.remove("$content").unwrap_or_default(),
-                                    other => serde_json::Value::String(other.to_string()),
-                                },
+                                content: tool_result_content(tool.output.unwrap_or_default()),
                             },
                         ]),
                     });
@@ -310,5 +307,60 @@ mod tests {
         assert_eq!(sdk_usage.output_tokens, Some(7));
         assert_eq!(sdk_usage.cached_tokens, Some(5));
         assert_eq!(sdk_usage.reasoning_tokens, None);
+    }
+}
+
+/// Mantis patch: what a tool returned, as the content of its `tool_result` block.
+///
+/// Tools hand back text, so a result is usually a string, which goes as it is. A string
+/// that is a JSON object with a `$content` list is sent as that list of content blocks
+/// (text, image, document), so a tool can show the model pictures and pages. Before this,
+/// such a result went as escaped text: the model read base64 instead of seeing the image,
+/// and a few pictures filled the context until every request was refused.
+pub(crate) fn tool_result_content(output: serde_json::Value) -> serde_json::Value {
+    fn blocks(mut o: serde_json::Map<String, serde_json::Value>) -> Option<serde_json::Value> {
+        match o.remove("$content") {
+            Some(list @ serde_json::Value::Array(_)) => Some(list),
+            _ => None,
+        }
+    }
+    match output {
+        serde_json::Value::String(text) => {
+            if text.trim_start().starts_with('{') && text.contains("\"$content\"") {
+                if let Ok(serde_json::Value::Object(o)) = serde_json::from_str(&text) {
+                    if let Some(list) = blocks(o) {
+                        return list;
+                    }
+                }
+            }
+            serde_json::Value::String(text)
+        }
+        serde_json::Value::Object(o) => match blocks(o.clone()) {
+            Some(list) => list,
+            None => serde_json::Value::String(serde_json::Value::Object(o).to_string()),
+        },
+        other => serde_json::Value::String(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod mantis_tests {
+    use super::tool_result_content;
+    use serde_json::json;
+
+    #[test]
+    fn a_result_with_pictures_goes_as_blocks() {
+        let blocks = json!([{"type": "text", "text": "View `top`:"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBOR"}}]);
+        let text = json!({"summary": "1 view", "$content": blocks}).to_string();
+        assert_eq!(tool_result_content(json!(text)), blocks);
+        assert_eq!(tool_result_content(json!({"$content": blocks})), blocks);
+    }
+
+    #[test]
+    fn a_plain_result_goes_as_its_text() {
+        let text = json!({"board": {"name": "t"}}).to_string();
+        assert_eq!(tool_result_content(json!(text.clone())), json!(text));
+        assert_eq!(tool_result_content(json!("Error: no such part")), json!("Error: no such part"));
+        assert_eq!(tool_result_content(json!({"$content": "not a list"})), json!(json!({"$content": "not a list"}).to_string()));
     }
 }

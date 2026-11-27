@@ -579,9 +579,9 @@ fn setup(board: &Board, asm: Option<&Assembly>) -> Setup {
     }
     let mut roots: Vec<usize> = Vec::new();
     let mut group = vec![0; parts.len()];
-    for i in 0..parts.len() {
+    for (i, slot) in group.iter_mut().enumerate() {
         let r = find(&mut parent, i);
-        group[i] = match roots.iter().position(|x| *x == r) {
+        *slot = match roots.iter().position(|x| *x == r) {
             Some(g) => g,
             None => {
                 roots.push(r);

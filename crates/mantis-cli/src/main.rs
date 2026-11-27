@@ -49,11 +49,15 @@ fn show(out: &serde_json::Value, views: Option<&Path>) -> Result<()> {
         for b in blocks.as_array().into_iter().flatten() {
             if b["type"] == "text" {
                 label = b["text"].as_str().unwrap_or("").to_string();
+                println!("{}", label.chars().take(1500).collect::<String>());
             } else if let (Some(dir), Some(data)) = (views, b["source"]["data"].as_str()) {
                 use base64::Engine;
                 std::fs::create_dir_all(dir)?;
-                let name = label.split('`').nth(1).unwrap_or("view");
-                std::fs::write(dir.join(format!("{name}.png")), base64::engine::general_purpose::STANDARD.decode(data)?)?;
+                let name = label.split('`').nth(1).unwrap_or(if b["type"] == "document" { "pages" } else { "view" });
+                let ext = if b["type"] == "document" { "pdf" } else { "png" };
+                std::fs::write(dir.join(format!("{name}.{ext}")), base64::engine::general_purpose::STANDARD.decode(data)?)?;
+            } else if b["type"] == "text" || b["type"] == "document" {
+                println!("{}", b["title"].as_str().unwrap_or(""));
             }
         }
     }
@@ -132,7 +136,12 @@ fn main() -> Result<()> {
             if let Some(key) = mantis_agent::tools::part_argument(name, &input) {
                 mantis_agent::tools::ensure_part(&session, key)?;
             }
-            let out = if name == "read_datasheet" { mantis_agent::tools::read_datasheet(&session, &input)? } else { mantis_agent::tools::call(&mut session.lock().unwrap(), name, &input)? };
+            let out = match name.as_str() {
+                "read_datasheet" => mantis_agent::tools::read_datasheet(&session, &input)?,
+                "read_url" => mantis_agent::web::read_url(&input)?,
+                "web_search" => mantis_agent::web::search(&input, mantis_agent::anthropic_key().as_deref(), mantis_agent::ModelChoice::default().label())?,
+                _ => mantis_agent::tools::call(&mut session.lock().unwrap(), name, &input)?,
+            };
             show(&out, args.iter().position(|a| a == "--views").and_then(|i| args.get(i + 1)).map(Path::new))?;
             session.lock().unwrap().save()?;
         }

@@ -189,7 +189,7 @@ fn draw_frames(wanted: Arc<Wanted>, models: Arc<Mutex<ModelStore>>, fetched: Arc
         // needed afterwards, so the pixels are handed over, not copied.
         let mut pixels = std::mem::take(&mut frame.rgba);
         if !frame.bgra {
-            for px in pixels.chunks_exact_mut(4) {
+            for px in pixels.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
         }

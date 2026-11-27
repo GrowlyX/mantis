@@ -140,7 +140,7 @@ impl Writer {
     fn finish(self, board: &Board, layer: GerberLayer) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "%TF.GenerationSoftware,Mantis,Mantis,{}*%", env!("CARGO_PKG_VERSION"));
-        let _ = writeln!(out, "%TF.ProjectId,{},{},1*%", sanitize(&board.name), "00000000-0000-0000-0000-000000000000");
+        let _ = writeln!(out, "%TF.ProjectId,{},00000000-0000-0000-0000-000000000000,1*%", sanitize(&board.name));
         let _ = writeln!(out, "%TF.SameCoordinates,Original*%");
         let _ = writeln!(out, "%TF.FileFunction,{}*%", layer.file_function());
         let _ = writeln!(out, "%TF.FilePolarity,{}*%", layer.polarity());

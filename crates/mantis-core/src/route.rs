@@ -381,11 +381,11 @@ fn route_net(board: &Board, g: &Grid, name: &str, id: u16, class: usize) -> Opti
             if d > dist[n] {
                 continue;
             }
-            if let Some(&ti) = target_of.get(&n) {
-                if !joined[ti] {
-                    hit = Some((n, ti));
-                    break;
-                }
+            if let Some(&ti) = target_of.get(&n)
+                && !joined[ti]
+            {
+                hit = Some((n, ti));
+                break;
             }
             let (l, cell) = (n / plane, n % plane);
             let (x, y) = ((cell % g.nx) as isize, (cell / g.nx) as isize);

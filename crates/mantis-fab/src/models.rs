@@ -74,27 +74,62 @@ pub fn missing(board: &Board, store: &ModelStore) -> Vec<String> {
     ids
 }
 
+/// A datasheet's PDF, from the cache when present. PDFs are cached by `key`.
+pub fn datasheet_pdf(key: &str, url: &str) -> Result<Vec<u8>> {
+    let path = cache_dir("datasheets").join(format!("{}.pdf", safe(key)?));
+    if let Ok(b) = std::fs::read(&path) {
+        return Ok(b);
+    }
+    let b = get(url)?;
+    if !b.starts_with(b"%PDF") {
+        bail!("the datasheet link did not return a PDF");
+    }
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(&path, &b)?;
+    Ok(b)
+}
+
 /// A datasheet's text, page by page. PDFs are cached by `key`.
 pub fn datasheet_pages(key: &str, url: &str) -> Result<Vec<String>> {
-    let path = cache_dir("datasheets").join(format!("{}.pdf", safe(key)?));
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(_) => {
-            let b = get(url)?;
-            if !b.starts_with(b"%PDF") {
-                bail!("the datasheet link did not return a PDF");
-            }
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(&path, &b)?;
-            b
-        }
-    };
-    // The extractor can panic on malformed files; a bad PDF must not take the app down.
-    let pages = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem_by_pages(&bytes)).map_err(|_| anyhow::anyhow!("the datasheet could not be read"))?.context("extracting datasheet text")?;
+    let pages = pdf_text(&datasheet_pdf(key, url)?)?;
     if pages.iter().all(|p| p.trim().is_empty()) {
         bail!("the datasheet has no extractable text (it may be scanned images)");
     }
     Ok(pages)
+}
+
+/// A PDF's text, page by page. A page with no text layer (a scan, a drawing) comes back empty.
+pub fn pdf_text(bytes: &[u8]) -> Result<Vec<String>> {
+    // The extractor can panic on malformed files; a bad PDF must not take the app down.
+    std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem_by_pages(bytes)).map_err(|_| anyhow::anyhow!("the PDF could not be read"))?.context("extracting the PDF's text")
+}
+
+/// How many pages a PDF has, without reading their text.
+pub fn pdf_page_count(bytes: &[u8]) -> Result<usize> {
+    let doc = std::panic::catch_unwind(|| lopdf::Document::load_mem(bytes)).map_err(|_| anyhow::anyhow!("the PDF could not be read"))?.context("reading the PDF")?;
+    Ok(doc.get_pages().len())
+}
+
+/// A new PDF holding only `pages` (numbered from 1) of `bytes`, so a few pages of a long
+/// document can be shown to the model as pages, drawings and all.
+pub fn pdf_extract_pages(bytes: &[u8], pages: &[usize]) -> Result<Vec<u8>> {
+    let run = || -> Result<Vec<u8>> {
+        let mut doc = lopdf::Document::load_mem(bytes).context("reading the PDF")?;
+        let total = doc.get_pages().len();
+        for &p in pages {
+            if p == 0 || p > total {
+                bail!("page {p} does not exist; the document has {total} pages");
+            }
+        }
+        let drop: Vec<u32> = (1..=total as u32).filter(|n| !pages.contains(&(*n as usize))).collect();
+        doc.delete_pages(&drop);
+        doc.prune_objects();
+        doc.compress();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).context("writing the pages")?;
+        Ok(out)
+    };
+    std::panic::catch_unwind(run).map_err(|_| anyhow::anyhow!("the PDF could not be split"))?
 }
 
 /// The pages that best match `find`, most relevant first, as (page number, text).

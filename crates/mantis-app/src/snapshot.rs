@@ -144,7 +144,7 @@ pub fn capture(window_id: u32, path: &Path) -> Result<()> {
     let bytes = data.bytes();
     let mut rgba = Vec::with_capacity(w * h * 4);
     for row in 0..h {
-        for px in bytes[row * stride..row * stride + w * 4].chunks_exact(4) {
+        for px in bytes[row * stride..row * stride + w * 4].as_chunks::<4>().0 {
             // The window server hands back BGRA.
             rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }

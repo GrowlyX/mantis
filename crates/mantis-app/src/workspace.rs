@@ -1354,6 +1354,18 @@ impl Workspace {
             self.compact(cx);
             return;
         }
+        // The Exa key is a setting, not something to say to the model.
+        if let Some(key) = text.strip_prefix("/exa").filter(|k| k.is_empty() || k.starts_with(' ')).map(str::trim) {
+            if key.len() < 20 {
+                Toast::error("No Exa key").description("Write /exa followed by the key from dashboard.exa.ai").show(cx);
+            } else {
+                match mantis_agent::save_exa_key(key) {
+                    Ok(()) => Toast::success("Exa key saved").description("Web search now goes through Exa").show(cx),
+                    Err(e) => Toast::error("Could not save the Exa key").description(format!("{e:#}")).show(cx),
+                };
+            }
+            return;
+        }
         if self.busy() {
             // Written while a turn runs, a message waits its turn. From the queue it can be
             // handed to the running turn instead, or taken back.

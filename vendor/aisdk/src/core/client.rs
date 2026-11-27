@@ -404,9 +404,26 @@ pub(crate) trait LanguageModelClient {
         // Map events to deserialized StreamEvent ( ProviderStreamEvent )
         // Filter out Event::Open (connection acknowledgement with no data) before parsing,
         // so providers never receive a spurious NotSupported chunk as the first stream item.
+        // Mantis patch: a refused request carries the reason in its body ("prompt is too
+        // long", "messages.3: ..."). Read it, so the error says why and not only the status.
         let mapped_stream = events_stream
             .filter(|e| futures::future::ready(!matches!(e, Ok(Event::Open))))
-            .map(|event_result| Self::parse_stream_sse(event_result));
+            .then(|event_result| async move {
+                match event_result {
+                    Err(reqwest_eventsource::Error::InvalidStatusCode(status, response)) => {
+                        let body = response.text().await.unwrap_or_default();
+                        let reason = serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v["error"]["message"].as_str().map(String::from))
+                            .unwrap_or_else(|| body.chars().take(600).collect());
+                        Err(Error::ApiError {
+                            status_code: Some(status),
+                            details: format!("{status}: {reason}"),
+                        })
+                    }
+                    other => Self::parse_stream_sse(other),
+                }
+            });
 
         // State that indicates if the stream has ended
         let ended = std::sync::Arc::new(std::sync::Mutex::new(false));

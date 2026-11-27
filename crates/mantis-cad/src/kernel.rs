@@ -137,7 +137,7 @@ pub fn triangles(shape: &[Solid], coarse: bool) -> Res<Vec<[[f32; 3]; 3]>> {
         let v = mesh.vertices[i];
         [v.x as f32, v.y as f32, v.z as f32]
     };
-    Ok(mesh.indices.chunks_exact(3).map(|t| [p(t[0]), p(t[1]), p(t[2])]).collect())
+    Ok(mesh.indices.as_chunks::<3>().0.iter().map(|t| [p(t[0]), p(t[1]), p(t[2])]).collect())
 }
 
 pub fn step(shape: &[Solid]) -> Option<String> {

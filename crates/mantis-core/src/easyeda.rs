@@ -25,7 +25,7 @@ fn num(s: &str) -> f64 {
 pub fn role_from_name(name: &str, pin_count: usize) -> PinKind {
     let n = name.to_uppercase();
     let n = n.trim();
-    let is = |list: &[&str]| list.iter().any(|x| n == *x);
+    let is = |list: &[&str]| list.contains(&n);
     let starts = |list: &[&str]| list.iter().any(|x| n.starts_with(x));
     if pin_count <= 2 {
         return PinKind::Passive;
@@ -58,7 +58,7 @@ fn prefix_of(pre: &str) -> String {
 /// Parse `10kΩ`, `4.7uF`, `100nF 16V` style text into the attributes checks use.
 pub fn passive_attrs(prefix: &str, text: &str) -> BTreeMap<String, f64> {
     let mut out = BTreeMap::new();
-    let t = text.replace('μ', "u").replace('µ', "u").replace('Ω', "R");
+    let t = text.replace(['μ', 'µ'], "u").replace('Ω', "R");
     let tokens: Vec<&str> = t.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ';' || c == ',').filter(|s| !s.is_empty()).collect();
     let split = |tok: &str| -> Option<(f64, String)> {
         let end = tok.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
@@ -173,7 +173,7 @@ pub fn parse(result: &Value, lcsc: &str, fetched: &str) -> Result<(Part, Footpri
             // Layer 3 is the top silkscreen.
             "TRACK" if f.len() > 4 && f[2] == "3" => {
                 let pts: Vec<f64> = f[4].split_whitespace().map(num).collect();
-                let pts: Vec<Pt> = pts.chunks_exact(2).map(|p| at(p[0], p[1])).collect();
+                let pts: Vec<Pt> = pts.as_chunks::<2>().0.iter().map(|p| at(p[0], p[1])).collect();
                 let w = len(num(f[1])).max(mm(0.12));
                 silk.extend(pts.windows(2).map(|p| Line { a: p[0], b: p[1], w }));
             }
