@@ -226,7 +226,8 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
                 route
             }
             Some(l) => l,
-            None => route * 1.12 + 4.0,
+            // A little slack: enough to plug in, not enough to bunch up.
+            None => route * 1.05 + 1.5,
         };
 
         let own = |label: &str| !label.is_empty() && (label == a.owner || label == b.owner);
@@ -236,6 +237,9 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
         // Lay particles along the route, then let the rope settle.
             let n = ((length / 1.5).ceil() as usize).clamp(12, 160);
             let seg = length / (n - 1) as f64;
+            // Tightest bend: a radius of three wire diameters.
+            let bend = (radius * 6.0).max(seg * 0.75);
+            let min_chord = 2.0 * seg * (1.0 - (seg / (2.0 * bend)).powi(2)).max(0.0).sqrt();
             let mut pts: Vec<[f64; 3]> = Vec::with_capacity(n);
             let mut pinned: Vec<Option<[f64; 3]>> = vec![None; n];
             for i in 0..n {
@@ -251,6 +255,17 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
                     s -= l;
                 }
                 pts.push(p);
+            }
+            // The wire is longer than its route. Starting it straight would leave the
+            // particles squeezed together, and they would spring apart into a
+            // sawtooth. Start it instead as one smooth bow of the right length,
+            // arched away from the board so it settles onto things rather than
+            // starting inside them.
+            let spare = (length - route).max(0.0);
+            let bow = (2.0 / std::f64::consts::PI) * (route * spare).sqrt();
+            let away = if a.pos[2].max(b.pos[2]) > -t / 2.0 { 1.0 } else { -1.0 };
+            for (i, p) in pts.iter_mut().enumerate() {
+                p[2] += away * bow * (std::f64::consts::PI * i as f64 / (n - 1) as f64).sin();
             }
             let mut along = 0.0;
             for (k, anchor) in anchors.iter().enumerate() {
@@ -276,8 +291,11 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
                     pts[i] = [pts[i][0] + v[0], pts[i][1] + v[1], pts[i][2] + v[2] - 0.035];
                 }
                 pinch = 0.0;
-                for _ in 0..10 {
-                    for i in 0..n - 1 {
+                for sweep in 0..14 {
+                    // Sweep alternately from each end, so neither end is favoured.
+                    let forward = sweep % 2 == 0;
+                    for j in 0..n - 1 {
+                        let i = if forward { j } else { n - 2 - j };
                         let d = dist(pts[i], pts[i + 1]).max(1e-9);
                         let err = (d - seg) / d;
                         let (fa, fb) = match (pinned[i].is_some(), pinned[i + 1].is_some()) {
@@ -292,11 +310,30 @@ pub fn solve_in(board: &Board, cavity: Option<[f64; 6]>) -> (Vec<WirePath>, Vec<
                             pts[i + 1][k] -= delta * fb;
                         }
                     }
-                    // A little stiffness, so the wire curves instead of kinking.
-                    for i in 1..n - 1 {
+                    // Stiffness. A wire cannot bend tighter than a few times its own
+                    // thickness, so points two apart may not come closer than the
+                    // chord of that bend. This is what stops kinks.
+                    for j in 1..n - 1 {
+                        let i = if forward { j } else { n - 1 - j };
+                        let d = dist(pts[i - 1], pts[i + 1]).max(1e-9);
+                        if d < min_chord {
+                            let push = (min_chord - d) / d * 0.5;
+                            let (fa, fb) = match (pinned[i - 1].is_some(), pinned[i + 1].is_some()) {
+                                (true, true) => (0.0, 0.0),
+                                (true, false) => (0.0, 2.0),
+                                (false, true) => (2.0, 0.0),
+                                _ => (1.0, 1.0),
+                            };
+                            for k in 0..3 {
+                                let delta = (pts[i + 1][k] - pts[i - 1][k]) * push;
+                                pts[i - 1][k] -= delta * fa;
+                                pts[i + 1][k] += delta * fb;
+                            }
+                        }
+                        // And a gentle pull toward the line between its neighbours, to even out the curve.
                         if pinned[i].is_none() {
                             for k in 0..3 {
-                                pts[i][k] += ((pts[i - 1][k] + pts[i + 1][k]) / 2.0 - pts[i][k]) * 0.12;
+                                pts[i][k] += ((pts[i - 1][k] + pts[i + 1][k]) / 2.0 - pts[i][k]) * 0.2;
                             }
                         }
                     }
@@ -401,6 +438,66 @@ mod tests {
         assert!(!problems.iter().any(|p| p.check == "wire-through-board"), "{problems:?}");
         // Somewhere it passes outside the board outline to get from one face to the other.
         assert!(paths[0].pts.iter().any(|q| q[0] < 0.0 || q[1] < 0.0 || q[0] > 34.0 || q[1] > 50.0));
+    }
+
+    /// The sharpest turn along a path, in degrees.
+    fn sharpest_turn(pts: &[[f64; 3]]) -> f64 {
+        pts.windows(3)
+            .map(|w| {
+                let (a, b) = ([w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]], [w[2][0] - w[1][0], w[2][1] - w[1][1], w[2][2] - w[1][2]]);
+                let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                let (la, lb) = (dist(w[0], w[1]), dist(w[1], w[2]));
+                (dot / (la * lb).max(1e-12)).clamp(-1.0, 1.0).acos().to_degrees()
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Places where the wire bends sharply one way and then sharply back: a sawtooth.
+    fn reversals(pts: &[[f64; 3]]) -> usize {
+        let bend = |w: &[[f64; 3]]| {
+            let (a, b) = ([w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]], [w[2][0] - w[1][0], w[2][1] - w[1][1], w[2][2] - w[1][2]]);
+            ([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], sharpest_turn(w))
+        };
+        pts.windows(4)
+            .filter(|w| {
+                let ((c1, t1), (c2, t2)) = (bend(&w[0..3]), bend(&w[1..4]));
+                t1 > 15.0 && t2 > 15.0 && c1[0] * c2[0] + c1[1] * c2[1] + c1[2] * c2[2] < 0.0
+            })
+            .count()
+    }
+
+    #[test]
+    fn slack_wires_curve_smoothly_instead_of_kinking() {
+        // Short leads with plenty of spare length are where a rope solver buckles.
+        for (span, length) in [(15.0, None), (15.0, Some(24.0)), (40.0, Some(52.0)), (8.0, Some(13.0))] {
+            let mut b = Board::new("t", 60.0, 40.0);
+            let mut w = wire(WireEnd::Point { pos: [10.0, 20.0, 6.0] }, WireEnd::Point { pos: [10.0 + span, 20.0, 6.0] });
+            w.length_mm = length;
+            b.wires.push(w);
+            let (paths, problems) = solve(&b, None);
+            assert!(problems.is_empty(), "{problems:?}");
+            let pts = &paths[0].pts;
+            let turn = sharpest_turn(pts);
+            // The tightest allowed bend is about 22 degrees a step; landing on a surface adds a little.
+            assert!(turn < 40.0, "span {span} length {length:?}: a {turn:.0} degree kink");
+            assert_eq!(reversals(pts), 0, "span {span} length {length:?}: the wire zigzags");
+        }
+    }
+
+    #[test]
+    fn a_dragged_wire_stays_smooth() {
+        let mut b = Board::new("t", 60.0, 40.0);
+        let mut w = wire(WireEnd::Point { pos: [10.0, 20.0, 5.0] }, WireEnd::Point { pos: [30.0, 20.0, 5.0] });
+        // Pulled well off to one side, as a user would by dragging.
+        w.waypoints = vec![[20.0, 32.0, 5.0]];
+        b.wires.push(w);
+        let (paths, _) = solve(&b, None);
+        let pts = &paths[0].pts;
+        // Away from the held point itself, the wire must not kink.
+        let held = pts.iter().position(|p| (p[0] - 20.0).abs() < 1e-6 && (p[1] - 32.0).abs() < 1e-6).unwrap();
+        let turn = sharpest_turn(&pts[..held.saturating_sub(1).max(3)]).max(sharpest_turn(&pts[(held + 2).min(pts.len() - 3)..]));
+        assert!(turn < 40.0, "a {turn:.0} degree kink beside the held point");
+        assert_eq!(reversals(pts), 0, "the dragged wire zigzags");
     }
 
     #[test]

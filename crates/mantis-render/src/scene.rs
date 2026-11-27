@@ -329,7 +329,25 @@ pub fn build_wires(board: &Board, cavity: Option<[f64; 6]>) -> Scene {
 
 /// A round tube through `pts`.
 fn tube(s: &mut Scene, pts: &[[f64; 3]], r: f32, color: Rgb, id: u32) {
-    const SIDES: usize = 8;
+    const SIDES: usize = 10;
+    // Draw a smooth curve through the solved points rather than the straight runs between them.
+    let pts: Vec<[f64; 3]> = {
+        let n = pts.len();
+        let at = |i: isize| pts[i.clamp(0, n as isize - 1) as usize];
+        let mut out = Vec::with_capacity(n * 4);
+        for i in 0..n.saturating_sub(1) as isize {
+            let (p0, p1, p2, p3) = (at(i - 1), at(i), at(i + 1), at(i + 2));
+            for step in 0..4 {
+                let t = step as f64 / 4.0;
+                out.push(std::array::from_fn(|k| {
+                    0.5 * (2.0 * p1[k] + (p2[k] - p0[k]) * t + (2.0 * p0[k] - 5.0 * p1[k] + 4.0 * p2[k] - p3[k]) * t * t + (3.0 * p1[k] - p0[k] - 3.0 * p2[k] + p3[k]) * t * t * t)
+                }));
+            }
+        }
+        out.extend(pts.last().copied());
+        out
+    };
+    let pts = &pts[..];
     let v = |p: [f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
     let mut rings: Vec<[V3; SIDES]> = Vec::with_capacity(pts.len());
     for i in 0..pts.len() {

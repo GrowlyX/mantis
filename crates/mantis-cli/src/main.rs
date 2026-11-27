@@ -162,6 +162,14 @@ fn main() -> Result<()> {
             if let Some(i) = args.iter().position(|a| a == "--pitch") {
                 cam.pitch = args[i + 1].parse()?;
             }
+            if let Some(i) = args.iter().position(|a| a == "--look") {
+                // --look x,y,dist: aim at a point on the board from a set distance.
+                let v: Vec<f32> = args[i + 1].split(',').filter_map(|x| x.parse().ok()).collect();
+                if v.len() == 3 {
+                    cam.target = [v[0], v[1], cam.target[2]];
+                    cam.dist = v[2];
+                }
+            }
             let cpu = args.iter().any(|a| a == "--cpu");
             let frame = match (cpu, mantis_render::gpu::GpuRenderer::new()) {
                 (false, Some(mut gpu)) => {
