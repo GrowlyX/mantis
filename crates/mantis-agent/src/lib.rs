@@ -10,7 +10,7 @@ pub mod cad_tool;
 pub mod session;
 pub mod tools;
 
-pub use session::Session;
+pub use session::{Published, Session, Snapshot};
 
 use aisdk::core::capabilities::{TextInputSupport, ToolCallSupport};
 use aisdk::core::language_model::{LanguageModel, LanguageModelStreamChunkType as Chunk};

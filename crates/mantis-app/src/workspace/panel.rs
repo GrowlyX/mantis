@@ -37,13 +37,18 @@ fn mono(text: impl Into<SharedString>) -> gpui::Div {
     div().font_family(FONT_MONO).child(text.into())
 }
 
+/// What a tab shows until the first results for a design are in.
+fn working_out(what: &'static str) -> AnyElement {
+    div().flex().flex_col().size_full().items_center().justify_center().child(Empty::new(what).icon("loader")).into_any_element()
+}
+
 impl Workspace {
     fn checks(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = Theme::of(cx);
-        let (refs, report) = {
-            let mut s = self.session.lock().unwrap();
-            (s.board.components.iter().map(|c| c.refdes.clone()).collect::<Vec<_>>(), s.report().clone())
-        };
+        // The checks run on another thread; until a design's first are in there is nothing to list.
+        // After that the last results stay up while the next are worked out.
+        let Some(derived) = self.derived.clone() else { return working_out("Checking") };
+        let (refs, report) = (self.design.board.components.iter().map(|c| c.refdes.clone()).collect::<Vec<_>>(), &derived.report);
         let mut list = div().flex().flex_col().px(px(16.)).pb(px(12.));
         for (tier, name, method) in TIERS {
             let worst = match report.tier_worst(tier) {
@@ -88,10 +93,8 @@ impl Workspace {
 
     fn parts(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = Theme::of(cx);
-        let (quote, index) = {
-            let s = self.session.lock().unwrap();
-            (bom::quote(&s.board, 5), s.board.components.iter().enumerate().map(|(i, c)| (c.refdes.clone(), i)).collect::<Vec<_>>())
-        };
+        let Some(derived) = self.derived.clone() else { return working_out("Pricing") };
+        let (quote, index) = (&derived.quote, self.design.board.components.iter().enumerate().map(|(i, c)| (c.refdes.clone(), i)).collect::<Vec<_>>());
         if quote.lines.is_empty() {
             return div().flex().flex_col().size_full().items_center().justify_center().child(Empty::new("No parts").icon("inbox")).into_any_element();
         }
@@ -124,8 +127,7 @@ impl Workspace {
 
     /// The CAD program's parameters. A dragged value shows at once and is applied when the dragging pauses.
     fn model(&self, cx: &mut Context<Self>) -> AnyElement {
-        let built = self.session.lock().ok().and_then(|s| mantis_cad::built(&s.board));
-        let params = built.map(|b| b.params.clone()).unwrap_or_default();
+        let params = self.derived.as_ref().and_then(|d| d.built.as_ref()).map(|b| b.params.clone()).unwrap_or_default();
         if params.is_empty() {
             return div().flex().flex_col().size_full().items_center().justify_center().child(Empty::new("No parameters").icon("ruler-measure")).into_any_element();
         }
@@ -175,10 +177,10 @@ impl Workspace {
     }
 
     pub(super) fn panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (has_model, errors, warnings) = {
-            let mut s = self.session.lock().unwrap();
-            (s.board.cad.is_some(), s.report().errors(), s.report().warnings())
-        };
+        let has_model = self.design.board.cad.is_some();
+        let (errors, warnings) = self.derived.as_ref().map_or((0, 0), |d| (d.report.errors(), d.report.warnings()));
+        // The results on show are for an earlier version of the design; the next are on their way.
+        let behind = self.derived.is_some() && self.current().is_none();
         let tab = if self.tab == Tab::Model && !has_model { Tab::Checks } else { self.tab };
         let (index, body) = match tab {
             Tab::Checks => (0, self.checks(cx)),
@@ -201,6 +203,7 @@ impl Workspace {
                     .py(px(8.))
                     .child(Tabs::new("panel-tabs", names.iter().copied(), index).on_change(on(cx, |this, i: usize, _, _| this.tab = [Tab::Checks, Tab::Parts, Tab::Model][i.min(2)])))
                     .child(div().flex_1())
+                    .when(behind, |d| d.child(Badge::new("Checking").variant(BadgeVariant::Secondary).spinner("checking")))
                     .when(errors > 0, |d| d.child(Badge::new(count(errors, "error", "errors")).variant(BadgeVariant::Destructive)))
                     .when(warnings > 0, |d| d.child(Badge::new(count(warnings, "warning", "warnings")))),
             )

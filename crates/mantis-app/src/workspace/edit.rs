@@ -115,8 +115,7 @@ impl Workspace {
         if self.busy() || !Self::movable(subject) || subject != self.view.borrow().selected {
             return None;
         }
-        let s = self.session.lock().ok()?;
-        let (at, z) = Self::place_of(&s.board, subject)?;
+        let (at, z) = Self::place_of(&self.design.board, subject)?;
         let under = self.view.borrow().plane_point(pos, z)?;
         Some(Grab { subject, offset: [at[0] - under[0] as f64, at[1] - under[1] as f64], z, started: false })
     }
@@ -145,7 +144,9 @@ impl Workspace {
         let subject = g.subject;
         s.touch_wires(|b| Self::set_place(b, subject, at));
         drop(s);
-        cx.notify();
+        // Only the board is drawn again for each step of a drag.
+        self.sync(cx);
+        self.touch(Column::Board, cx);
         true
     }
 
@@ -280,7 +281,7 @@ impl Workspace {
         }
         if let Pick::Piece(_) = target {
             // Only caps and custom parts can go; the case itself is changed through its settings.
-            let source = self.session.lock().ok().and_then(|s| Self::fitted(&s.board, target));
+            let source = Self::fitted(&self.design.board, target);
             let Some(source) = source else { return };
             self.view.borrow_mut().selected = Pick::None;
             self.change(cx, |b| {
@@ -397,7 +398,7 @@ impl Workspace {
         let flip = (Command::Flip, "Flip", "flip-vertical", "", false);
         let reroute = (Command::Reroute, "Reroute", "route", "", false);
         let delete = (Command::Delete, "Delete", "trash", "\u{232b}", true);
-        let fitted = self.session.lock().map(|s| Self::fitted(&s.board, target).is_some()).unwrap_or(false);
+        let fitted = Self::fitted(&self.design.board, target).is_some();
         match target {
             Pick::Component(_) => vec![ask, suggest, rotate, flip, reroute, delete],
             Pick::Piece(_) if fitted => vec![ask, suggest, delete],

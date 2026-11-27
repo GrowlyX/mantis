@@ -2,11 +2,35 @@
 //!
 //! The app and the agent share one `Session` behind a mutex. Every change goes
 //! through it, so the view only ever has to watch `version`.
+//!
+//! A tool can hold that mutex for seconds (a CAD program, a route, a datasheet),
+//! and the interface must not wait for it. So each change also publishes a
+//! [`Snapshot`], which a reader takes without touching the session at all.
 
 use mantis_core::check::Report;
 use mantis_core::{Board, Library};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// The design as of one change. Cheap to hold and to pass to another thread.
+#[derive(Clone)]
+pub struct Snapshot {
+    pub board: Arc<Board>,
+    pub version: u64,
+    pub wire_version: u64,
+}
+
+/// Where a session's latest [`Snapshot`] is kept. Its lock is held only to swap or copy
+/// two pointers, never while anything is computed.
+#[derive(Clone)]
+pub struct Published(Arc<Mutex<Snapshot>>);
+
+impl Published {
+    /// The design as last published.
+    pub fn get(&self) -> Snapshot {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+}
 
 pub struct Session {
     pub board: Board,
@@ -21,13 +45,27 @@ pub struct Session {
     undo: Vec<Board>,
     report: Option<(u64, Report)>,
     gravity: Option<Arc<mantis_sim::Report>>,
+    published: Published,
 }
 
 impl Session {
     pub fn new(board: Board, path: Option<PathBuf>) -> Session {
         // Boards with a CAD program draw their parts through the CAD crate.
         mantis_cad::install();
-        Session { board, lib: Library::builtin(), version: 1, path, live: false, wire_version: 0, undo: Vec::new(), report: None, gravity: None }
+        let published = Published(Arc::new(Mutex::new(Snapshot { board: Arc::new(board.clone()), version: 1, wire_version: 0 })));
+        Session { board, lib: Library::builtin(), version: 1, path, live: false, wire_version: 0, undo: Vec::new(), report: None, gravity: None, published }
+    }
+
+    /// Where readers that must not wait on the session find the design.
+    pub fn published(&self) -> Published {
+        self.published.clone()
+    }
+
+    /// Make the design as it now is the one readers see. Every method here that changes
+    /// the board does this; call it after changing `board` directly.
+    pub fn publish(&self) {
+        let now = Snapshot { board: Arc::new(self.board.clone()), version: self.version, wire_version: self.wire_version };
+        *self.published.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
     }
 
     /// Run `f` as one undoable change. A failed change leaves the board untouched.
@@ -40,6 +78,7 @@ impl Session {
                     self.undo.remove(0);
                 }
                 self.version += 1;
+                self.publish();
                 Ok(v)
             }
             Err(e) => {
@@ -54,6 +93,7 @@ impl Session {
             Some(b) => {
                 self.board = b;
                 self.version += 1;
+                self.publish();
                 true
             }
             None => false,
@@ -69,6 +109,7 @@ impl Session {
     pub fn touch(&mut self, f: impl FnOnce(&mut Board)) {
         f(&mut self.board);
         self.version += 1;
+        self.publish();
     }
 
     /// Reshape wires without touching anything else. Only `wire_version`
@@ -77,6 +118,7 @@ impl Session {
     pub fn touch_wires(&mut self, f: impl FnOnce(&mut Board)) {
         f(&mut self.board);
         self.wire_version += 1;
+        self.publish();
     }
 
     /// Check results for the current board, computed once per version. While

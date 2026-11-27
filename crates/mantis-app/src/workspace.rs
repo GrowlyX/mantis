@@ -9,7 +9,7 @@ use gpui::{
     App, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent,
     Subscription, Window, actions, prelude::*, px,
 };
-use mantis_agent::{Agent, AgentEvent, ModelChoice, Session};
+use mantis_agent::{Agent, AgentEvent, ModelChoice, Published, Session, Snapshot};
 use mantis_core::board::Layer;
 use mantis_core::check::{Severity, TIERS};
 use mantis_core::geom::to_mm;
@@ -27,12 +27,14 @@ use std::sync::{Arc, Mutex};
 mod edit;
 mod markdown;
 mod panel;
+mod panes;
 mod shell;
 mod sidebar;
 mod stage;
 mod thread;
 mod ui;
 
+use panes::{Pane, Part as Column};
 use thread::Effort;
 
 /// The band across the top of the window. It holds the window's own buttons, the sidebar's
@@ -68,6 +70,8 @@ struct Drag {
 #[derive(Clone)]
 struct Loaded {
     session: Arc<Mutex<Session>>,
+    /// The design as the session last published it, which is what the interface reads.
+    published: Published,
     agent: Arc<Mutex<Option<Agent>>>,
     /// Set to end the running turn.
     stop: Arc<AtomicBool>,
@@ -76,9 +80,23 @@ struct Loaded {
 pub struct Workspace {
     /// The project that is open, and what is loaded for it.
     path: PathBuf,
+    /// Taken only to change the design by hand, never to read it: a tool may hold it for
+    /// seconds, and the interface reads `design` instead.
     session: Arc<Mutex<Session>>,
+    published: Published,
+    /// The design as last published, and what has been worked out from it in the background.
+    design: Snapshot,
+    derived: Option<Arc<Derived>>,
+    /// The project and version being worked out now.
+    deriving: Option<(PathBuf, u64)>,
+    /// A gravity replay asked for before the test it shows had been run.
+    wants_gravity: Option<Option<usize>>,
+    /// What was last said about the selection, and for which selection of which design.
+    described: RefCell<Option<((u64, u64, Pick), Option<(String, String, String)>)>>,
     agent: Arc<Mutex<Option<Agent>>>,
     stop: Arc<AtomicBool>,
+    /// The three columns, each drawn and cached on its own.
+    panes: Option<[Entity<Pane>; 3]>,
     /// Every project opened this run, the open one included, and each one's conversation.
     loaded: HashMap<PathBuf, Loaded>,
     chats: HashMap<PathBuf, Chat>,
@@ -145,6 +163,27 @@ pub fn scripted_mode() -> Option<Mode> {
         "theme=dark" => Some(Mode::Dark),
         _ => None,
     })
+}
+
+/// Frames drawn and the longest any one took to build, in microseconds, for a measured run.
+pub(crate) static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SLOWEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count a frame that took this long to build.
+pub(crate) fn frame_built(since: std::time::Instant) {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+    SLOWEST.fetch_max(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// What is worked out from one version of the design, off the interface's thread: the
+/// checks, the gravity test behind the fastening ones, the parts to buy, and what the CAD
+/// program built.
+pub(crate) struct Derived {
+    version: u64,
+    report: mantis_core::check::Report,
+    gravity: Option<Arc<mantis_sim::Report>>,
+    quote: bom::Quote,
+    built: Option<Arc<mantis_cad::Built>>,
 }
 
 /// True for a run that only takes a picture, which must leave what is saved alone.
@@ -221,9 +260,9 @@ impl Workspace {
         let subs = vec![
             cx.subscribe(&input, |this, _, ev: &Submitted, cx| this.submit(ev.0.clone(), cx)),
             // What is typed decides whether the button sends or stops.
-            cx.subscribe(&input, |_, _, _: &Changed, cx| cx.notify()),
+            cx.subscribe(&input, |this, _, _: &Changed, cx| this.touch(Column::Conversation, cx)),
             cx.subscribe(&key_input, |this, _, ev: &Submitted, cx| this.save_key(ev.0.clone(), cx)),
-            cx.subscribe(&search_input, |_, _, _: &Changed, cx| cx.notify()),
+            cx.subscribe(&search_input, |this, _, _: &Changed, cx| this.touch(Column::Rail, cx)),
             cx.subscribe(&rename_input, |this, _, ev: &Submitted, cx| this.commit_rename(ev.0.clone(), cx)),
             // Leaving the name keeps it, as pressing Return does.
             cx.on_blur(&rename_focus, window, |this, _, cx| {
@@ -240,6 +279,7 @@ impl Workspace {
         let chat = Chat::load(&path);
         let stop = Arc::new(AtomicBool::new(false));
         let first = Loaded {
+            published: session.published(),
             session: Arc::new(Mutex::new(session)),
             agent: Arc::new(Mutex::new(key.map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_transcript(chat.spoken())))),
             stop,
@@ -247,8 +287,15 @@ impl Workspace {
         let mut ws = Workspace {
             path: path.clone(),
             session: first.session.clone(),
+            design: first.published.get(),
+            published: first.published.clone(),
+            derived: None,
+            deriving: None,
+            wants_gravity: None,
+            described: RefCell::new(None),
             agent: first.agent.clone(),
             stop: first.stop.clone(),
+            panes: None,
             loaded: HashMap::from([(path.clone(), first)]),
             chats: HashMap::from([(path, chat)]),
             projects: Vec::new(),
@@ -293,24 +340,28 @@ impl Workspace {
         ws.load_layout();
         ws.refresh_projects();
         ws.upgrade_parts();
-        // Parts' models and datasheets arrive in the background, and the list of projects
-        // follows what is on disk.
+        ws.listen_for_frames(cx);
+        // Parts' models arrive in the background, a change made off this thread is picked up,
+        // and the list of projects follows what is on disk.
         cx.spawn(async move |this, cx| {
             let mut ticks = 0u32;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
                 ticks += 1;
                 let alive = this.update(cx, |this, cx| {
-                    let fetched = this.view.borrow().fetched.swap(false, Ordering::SeqCst);
+                    if this.view.borrow().fetched.swap(false, Ordering::SeqCst) {
+                        this.view.borrow_mut().redraw();
+                        this.touch(Column::Board, cx);
+                    }
+                    if this.sync(cx) {
+                        this.touch(Column::Board, cx);
+                    }
                     if ticks.is_multiple_of(8) {
                         let before = std::mem::take(&mut this.projects);
                         this.refresh_projects();
                         if before != this.projects {
-                            cx.notify();
+                            this.touch(Column::Rail, cx);
                         }
-                    }
-                    if fetched {
-                        cx.notify();
                     }
                 });
                 if alive.is_err() {
@@ -343,6 +394,96 @@ impl Workspace {
             }
             done.store(true, Ordering::SeqCst);
         });
+    }
+
+    // The design, read without waiting ----------------------------------------------------
+
+    /// Make the three columns. Called once the workspace exists, before it is first drawn.
+    pub fn attach_panes(&mut self, cx: &mut Context<Self>) {
+        let me = cx.entity();
+        self.panes = Some([Column::Rail, Column::Conversation, Column::Board].map(|part| Pane::new(part, &me, cx)));
+    }
+
+    /// Have one column drawn again. Anything that changes several is a plain `cx.notify()`.
+    fn touch(&self, part: Column, cx: &mut App) {
+        if let Some(panes) = &self.panes {
+            cx.notify(panes[part as usize].entity_id());
+        }
+    }
+
+    /// Take up the design as last published. True if it had changed. Never waits on the session.
+    fn sync(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = self.published.get();
+        let changed = now.version != self.design.version || now.wire_version != self.design.wire_version;
+        if changed {
+            self.design = now;
+        }
+        self.derive(cx);
+        changed
+    }
+
+    /// What has been worked out from the design, if it is for the design as it now is.
+    fn current(&self) -> Option<&Arc<Derived>> {
+        self.derived.as_ref().filter(|d| d.version == self.design.version)
+    }
+
+    /// Work out the checks, the gravity test, the parts to buy and the CAD parts for the
+    /// design as it now is, on another thread. One at a time; the newest version is started
+    /// when the one under way finishes.
+    fn derive(&mut self, cx: &mut Context<Self>) {
+        if self.current().is_some() || self.deriving.is_some() {
+            return;
+        }
+        let (path, version, board) = (self.path.clone(), self.design.version, self.design.board.clone());
+        self.deriving = Some((path.clone(), version));
+        let work = cx.background_executor().spawn(async move {
+            let built = mantis_cad::built(&board);
+            let (report, gravity) = mantis_sim::check(&board);
+            Derived { version, report, gravity: gravity.map(Arc::new), quote: bom::quote(&board, 5), built }
+        });
+        cx.spawn(async move |this, cx| {
+            let derived = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.deriving.as_ref() == Some(&(path.clone(), version)) {
+                    this.deriving = None;
+                }
+                if this.path != path {
+                    // The project was changed while this ran; work out the one that is open.
+                    this.derive(cx);
+                    return;
+                }
+                this.derived = Some(Arc::new(derived));
+                this.derive(cx);
+                if this.current().is_some()
+                    && let Some(way) = this.wants_gravity.take()
+                {
+                    this.gravity(way, cx);
+                }
+                // The selection's card may name a part of the case, which is known now.
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Pass each frame the render thread finishes to the board view, and draw it.
+    fn listen_for_frames(&mut self, cx: &mut Context<Self>) {
+        let Some(mut frames) = self.view.borrow_mut().frames() else { return };
+        let view = Rc::downgrade(&self.view);
+        cx.spawn(async move |this, cx| {
+            while let Some(mut frame) = frames.next().await {
+                // Only the newest of those waiting is worth showing.
+                while let Ok(newer) = frames.try_recv() {
+                    frame = newer;
+                }
+                let Some(view) = view.upgrade() else { return };
+                view.borrow_mut().show(frame);
+                if this.update(cx, |this, cx| this.touch(Column::Board, cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     // The open project's conversation ---------------------------------------------------
@@ -453,7 +594,7 @@ impl Workspace {
         let stop = Arc::new(AtomicBool::new(false));
         // The agent picks the conversation up from what was said, without the working behind it.
         let agent = mantis_agent::anthropic_key().map(|k| Agent::new(ModelChoice::default(), k).with_cancel(stop.clone()).with_transcript(chat.spoken()));
-        let loaded = Loaded { session: Arc::new(Mutex::new(session)), agent: Arc::new(Mutex::new(agent)), stop };
+        let loaded = Loaded { published: session.published(), session: Arc::new(Mutex::new(session)), agent: Arc::new(Mutex::new(agent)), stop };
         self.loaded.insert(path.to_path_buf(), loaded.clone());
         self.chats.insert(path.to_path_buf(), chat);
         Ok(loaded)
@@ -471,10 +612,17 @@ impl Workspace {
             }
         };
         (self.session, self.agent, self.stop) = (loaded.session, loaded.agent, loaded.stop);
+        self.published = loaded.published;
+        self.design = self.published.get();
+        self.derived = None;
+        self.wants_gravity = None;
+        *self.described.borrow_mut() = None;
         self.path = path;
         self.chat_mut().unseen = false;
         // The board view, its selection and the transcript's place all belong to the project.
         self.view = Rc::new(RefCell::new(Viewport::new()));
+        self.listen_for_frames(cx);
+        self.derive(cx);
         self.scroller = MessageScrollerHandle::new();
         self.drag = None;
         self.menu_target = Pick::None;
@@ -528,6 +676,7 @@ impl Workspace {
             if let Ok(mut s) = loaded.session.lock() {
                 s.path = Some(to.clone());
                 s.board.name = projects::title_of(&to);
+                s.publish();
                 let _ = s.save();
             }
             self.loaded.insert(to.clone(), loaded);
@@ -609,7 +758,7 @@ impl Workspace {
         for part in std::env::var("MANTIS_STATE").unwrap_or_default().split(',') {
             match part.split_once('=') {
                 Some(("select", refdes)) => {
-                    let found = self.session.lock().ok().and_then(|s| s.board.comp_index(refdes));
+                    let found = self.design.board.comp_index(refdes);
                     if let Some(i) = found {
                         self.view.borrow_mut().selected = Pick::Component(i);
                     }
@@ -628,10 +777,9 @@ impl Workspace {
                         cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
                             let _ = this.update(cx, |this, cx| {
-                                if let Ok(s) = this.session.lock()
-                                    && let Some(wi) = s.board.wires.iter().position(|w| w.name == name)
-                                {
-                                    this.view.borrow_mut().hold_wire_near(&s.board, wi, [v[0], v[1], v[2]]);
+                                let board = this.design.board.clone();
+                                if let Some(wi) = board.wires.iter().position(|w| w.name == name) {
+                                    this.view.borrow_mut().hold_wire_near(&board, wi, [v[0], v[1], v[2]]);
                                 }
                                 cx.notify();
                             });
@@ -664,7 +812,7 @@ impl Workspace {
                 Some(("drag", spec)) => {
                     let mut it = spec.split(':');
                     if let (Some(refdes), Some(x), Some(y)) = (it.next(), it.next().and_then(|v| v.parse::<f64>().ok()), it.next().and_then(|v| v.parse::<f64>().ok())) {
-                        let found = self.session.lock().ok().and_then(|s| s.board.comp_index(refdes));
+                        let found = self.design.board.comp_index(refdes);
                         if let Some(i) = found {
                             self.view.borrow_mut().selected = Pick::Component(i);
                             self.scripted_move(Pick::Component(i), [x, y], cx);
@@ -686,6 +834,17 @@ impl Workspace {
                     self.begin_rename(path, window, cx);
                 }
                 Some(("delete", _)) => self.pending_delete = Some(self.path.clone()),
+                // Stand in for a tool that works on the design for a while: hold it for this many
+                // milliseconds, a second in. The window must go on drawing meanwhile.
+                Some(("hold", ms)) => {
+                    let (session, ms) = (self.session.clone(), ms.parse().unwrap_or(2000));
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(1000));
+                        let held = session.lock();
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        drop(held);
+                    });
+                }
                 Some(("draft", text)) => self.input.update(cx, |input, cx| input.set_text(&text.replace("\\n", "\n"), cx)),
                 // The conversation in each state it passes through. `sample` has been read; the
                 // others are a turn under way: nothing back yet, thinking, calling tools, writing.
@@ -754,6 +913,21 @@ impl Workspace {
         self.scripted_presses(window, cx);
         let Some(path) = std::env::var_os("MANTIS_SNAPSHOT").map(PathBuf::from) else { return };
         let id = crate::snapshot::window_id(window);
+        // How long the interface thread went without running anything, measured by a task
+        // that should wake every 5 ms. A stall is the window not answering.
+        let stalls = Rc::new(Cell::new((0f64, 0u32)));
+        let meter = stalls.clone();
+        cx.spawn(async move |_, cx| {
+            let mut last = std::time::Instant::now();
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(5)).await;
+                let gap = last.elapsed().as_secs_f64() * 1000.;
+                last = std::time::Instant::now();
+                let (worst, long) = meter.get();
+                meter.set((worst.max(gap), long + u32::from(gap > 50.)));
+            }
+        })
+        .detach();
         // The snapshot window stays behind whatever is in use, where macOS would not draw it.
         cx.spawn_in(window, async move |_, cx| {
             loop {
@@ -771,6 +945,16 @@ impl Workspace {
                 Some(id) => crate::snapshot::capture(id, &path),
                 None => Err(anyhow::anyhow!("no window id")),
             };
+            let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: the pointer is to a live rusage, which getrusage fills in.
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut used) };
+            let cpu = (used.ru_utime.tv_sec + used.ru_stime.tv_sec) as f64 * 1000. + (used.ru_utime.tv_usec + used.ru_stime.tv_usec) as f64 / 1000.;
+            let (worst, long) = stalls.get();
+            println!(
+                "interface: longest stall {worst:.0} ms, {long} over 50 ms, {} frames built, slowest {:.1} ms, {cpu:.0} ms of processor time",
+                FRAMES.load(Ordering::Relaxed),
+                SLOWEST.load(Ordering::Relaxed) as f64 / 1000.
+            );
             match result {
                 Ok(()) => println!("snapshot {}", path.display()),
                 Err(e) => eprintln!("snapshot failed: {e:#}"),
@@ -814,8 +998,7 @@ impl Workspace {
                     let point = if xy.len() == 2 {
                         Some((xy[0], xy[1]))
                     } else {
-                        let s = this.session.lock().ok()?;
-                        let c = s.board.comp(arg)?;
+                        let c = this.design.board.comp(arg)?;
                         let p = this.view.borrow().screen_point([to_mm(c.pos.x) as f32, to_mm(c.pos.y) as f32, 0.5])?;
                         Some((f32::from(p.x), f32::from(p.y)))
                     };
@@ -842,8 +1025,28 @@ impl Workspace {
 
     /// Short label and one line of detail for whatever is selected.
     fn describe(&self, pick: Pick) -> Option<(String, String, String)> {
-        let s = self.session.lock().ok()?;
-        let b = &s.board;
+        if pick == Pick::None {
+            return None;
+        }
+        let key = (self.design.version, self.design.wire_version, pick);
+        if let Some((for_key, said)) = self.described.borrow().as_ref() {
+            // A wire's length and a case part's size come from the CAD parts. Until those have
+            // been worked out for this version, what was last said about the same thing stands.
+            let waiting = matches!(pick, Pick::Wire(_) | Pick::Piece(_)) && self.current().is_none();
+            if *for_key == key || (waiting && for_key.2 == pick) {
+                return said.clone();
+            }
+        }
+        if matches!(pick, Pick::Wire(_) | Pick::Piece(_)) && self.current().is_none() {
+            return None;
+        }
+        let said = self.describe_now(pick);
+        *self.described.borrow_mut() = Some((key, said.clone()));
+        said
+    }
+
+    fn describe_now(&self, pick: Pick) -> Option<(String, String, String)> {
+        let b = &*self.design.board;
         match pick {
             Pick::Component(i) => {
                 let c = b.components.get(i)?;
@@ -906,8 +1109,7 @@ impl Workspace {
     /// The line prepended to a chat message so Claude knows what is selected.
     fn selection_context(&self) -> Option<String> {
         let pick = self.view.borrow().selected;
-        let s = self.session.lock().ok()?;
-        let b = &s.board;
+        let b = &*self.design.board;
         Some(match pick {
             Pick::Component(i) => format!("[Selected component {}]", b.components.get(i)?.refdes),
             Pick::Pad { comp, pad } => {
@@ -919,7 +1121,7 @@ impl Workspace {
             Pick::Mechanical(i) => format!("[Selected off-board item {}]", b.mechanicals.get(i)?.name),
             Pick::Mount(i) => format!("[Selected mounting hole {}]", b.mount_holes.get(i)?.name),
             Pick::Wire(i) => format!("[Selected wire {}]", b.wires.get(i)?.name),
-            Pick::Piece(i) => format!("[Selected enclosure piece {}]", mantis_core::mech::build(b)?.pieces.get(i)?.name),
+            Pick::Piece(_) => format!("[Selected enclosure piece {}]", self.describe(pick)?.0),
             _ => return None,
         })
     }
@@ -1012,9 +1214,14 @@ impl Workspace {
             }
         });
         cx.spawn(async move |this, cx| {
-            while let Some(ev) = rx.next().await {
+            while let Some(first) = rx.next().await {
+                // Everything that has arrived since the last frame is taken in one go.
+                let mut events = vec![first];
+                while let Ok(more) = rx.try_recv() {
+                    events.push(more);
+                }
                 let project = path.clone();
-                if this.update(cx, |this, cx| this.on_agent_event(&project, ev, cx)).is_err() {
+                if this.update(cx, |this, cx| this.on_agent_events(&project, events, cx)).is_err() {
                     return;
                 }
             }
@@ -1024,15 +1231,28 @@ impl Workspace {
         cx.notify();
     }
 
-    fn on_agent_event(&mut self, path: &Path, ev: AgentEvent, cx: &mut Context<Self>) {
-        // Being stopped is how a turn ends when asked to, not something that went wrong with it.
-        let stopped = matches!(&ev, AgentEvent::Error(e) if e.starts_with("Stopped"));
-        if let Some(chat) = self.chats.get_mut(path)
-            && !stopped
-        {
-            chat.apply(ev);
+    fn on_agent_events(&mut self, path: &Path, events: Vec<AgentEvent>, cx: &mut Context<Self>) {
+        let mut board = false;
+        if let Some(chat) = self.chats.get_mut(path) {
+            for ev in events {
+                board |= matches!(ev, AgentEvent::BoardChanged | AgentEvent::ToolDone { .. });
+                // Being stopped is how a turn ends when asked to, not something that went wrong with it.
+                if !matches!(&ev, AgentEvent::Error(e) if e.starts_with("Stopped")) {
+                    chat.apply(ev);
+                }
+            }
         }
-        cx.notify();
+        // Only the columns this touches are drawn again: the conversation for every event,
+        // the board when the design moved.
+        if path == self.path {
+            self.touch(Column::Conversation, cx);
+            if board && self.sync(cx) {
+                self.touch(Column::Board, cx);
+                if self.view.borrow().selected != Pick::None {
+                    self.touch(Column::Conversation, cx);
+                }
+            }
+        }
     }
 
     fn end_turn(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -1064,50 +1284,73 @@ impl Workspace {
 
     // Board actions --------------------------------------------------------------
 
+    /// Route every net, on another thread, and take the result if the design has not moved on.
     fn route(&mut self, cx: &mut Context<Self>) {
-        let result = self.session.lock().unwrap().edit(|b, _| {
-            let r = route::autoroute(b);
-            b.record("user", "autoroute", serde_json::to_value(&r)?);
-            Ok(r)
-        });
-        match result {
-            Ok(r) if r.nets_failed.is_empty() => drop(Toast::success("Routed").show(cx)),
-            Ok(r) => drop(Toast::error("Could not route").description(r.nets_failed.join(", ")).show(cx)),
-            Err(e) => drop(Toast::error("Could not route").description(format!("{e:#}")).show(cx)),
+        if self.busy() {
+            return;
         }
-        let _ = self.session.lock().unwrap().save();
-        cx.notify();
+        let (session, version, mut board) = (self.session.clone(), self.design.version, (*self.design.board).clone());
+        let toast = Toast::loading("Routing").show(cx);
+        let work = cx.background_executor().spawn(async move {
+            let routed = route::autoroute(&mut board);
+            let mut s = session.lock().map_err(|_| anyhow::anyhow!("the design is unavailable"))?;
+            if s.version != version {
+                anyhow::bail!("The design changed while it was being routed");
+            }
+            s.edit(|b, _| {
+                *b = board;
+                b.record("user", "autoroute", serde_json::to_value(&routed)?);
+                Ok(())
+            })?;
+            let _ = s.save();
+            Ok(routed)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(r) if r.nets_failed.is_empty() => Toast::success("Routed").replace(toast, cx),
+                    Ok(r) => Toast::error("Could not route").description(r.nets_failed.join(", ")).replace(toast, cx),
+                    Err(e) => Toast::error("Could not route").description(format!("{e:#}")).replace(toast, cx),
+                }
+                this.sync(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
+    /// Write the PCBWay package, on another thread: it runs every check first.
     fn export(&mut self, cx: &mut Context<Self>) {
-        let (board, dir) = {
-            let s = self.session.lock().unwrap();
-            let dir = match &s.path {
-                Some(p) => p.with_file_name(format!("{}-pcbway", p.file_stem().and_then(|f| f.to_str()).unwrap_or("board"))),
-                None => std::env::temp_dir().join("mantis-pcbway"),
-            };
-            (s.board.clone(), dir)
-        };
-        match export_pcbway(&board, &dir, &ExportOptions::default()) {
-            Ok(r) => {
-                cx.reveal_path(&r.gerber_zip);
-                self.note(Turn::Exported { dir: r.dir, zip: r.gerber_zip, files: r.gerber_files.len() + 3 + r.mechanical.len() });
-            }
-            Err(e) => {
-                // The reasons are the failing checks, so show them.
-                self.tab = Tab::Checks;
-                Toast::error("Could not export").description(format!("{e:#}")).show(cx);
-            }
-        }
-        cx.notify();
+        let board = self.design.board.clone();
+        let dir = self.path.with_file_name(format!("{}-pcbway", projects::title_of(&self.path)));
+        let toast = Toast::loading("Exporting").show(cx);
+        let work = cx.background_executor().spawn(async move { export_pcbway(&board, &dir, &ExportOptions::default()) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(r) => {
+                        mantis_ui::dismiss_toast(toast, cx);
+                        cx.reveal_path(&r.gerber_zip);
+                        this.note(Turn::Exported { dir: r.dir, zip: r.gerber_zip, files: r.gerber_files.len() + 3 + r.mechanical.len() });
+                    }
+                    Err(e) => {
+                        // The reasons are the failing checks, so show them.
+                        this.tab = Tab::Checks;
+                        Toast::error("Could not export").description(format!("{e:#}")).replace(toast, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Send the Gerber zip to PCBWay's cart and open the pre-filled order page.
     fn upload(&mut self, zip: PathBuf, cx: &mut Context<Self>) {
-        let (w, h, layers) = {
-            let s = self.session.lock().unwrap();
-            (to_mm(s.board.outline.w), to_mm(s.board.outline.h), s.board.stackup.copper_layers)
-        };
+        let b = &self.design.board;
+        let (w, h, layers) = (to_mm(b.outline.w), to_mm(b.outline.h), b.stackup.copper_layers);
         let task = cx.background_executor().spawn(async move { pricing::upload_to_pcbway(&zip, w, h, layers) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1126,19 +1369,32 @@ impl Workspace {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.busy() {
-            self.session.lock().unwrap().undo();
+        // Not while a turn has the design: this must never wait for it.
+        let session = self.session.clone();
+        if !self.busy()
+            && let Ok(mut s) = session.try_lock()
+        {
+            s.undo();
+            drop(s);
+            self.sync(cx);
             cx.notify();
         }
     }
 
     /// Replay the gravity test in the view, starting with the way up that shows the most.
+    /// If the test for this version of the design is still running, the replay starts when it is done.
     fn gravity(&mut self, way: Option<usize>, cx: &mut Context<Self>) {
-        if let Ok(mut s) = self.session.lock()
-            && let Some(report) = s.gravity()
-        {
-            let run = way.unwrap_or_else(|| report.worst_run());
-            self.view.borrow_mut().start_play(&s.board, s.version, report, run);
+        match self.current().map(|d| d.gravity.clone()) {
+            Some(Some(report)) => {
+                let run = way.unwrap_or_else(|| report.worst_run());
+                self.view.borrow_mut().start_play(&self.design.board, self.design.version, report, run);
+            }
+            // Nothing in this design could come loose.
+            Some(None) => {}
+            None => {
+                self.wants_gravity = Some(way);
+                self.derive(cx);
+            }
         }
         cx.notify();
     }
@@ -1174,9 +1430,8 @@ impl Workspace {
         if self.busy() {
             return None;
         }
-        let s = self.session.lock().ok()?;
         let mut view = self.view.borrow_mut();
-        if !view.hold_wire(&s.board, wi, pos) {
+        if !view.hold_wire(&self.design.board, wi, pos) {
             return None;
         }
         view.live.as_ref().map(|l| l.target[2] as f32)
@@ -1216,13 +1471,14 @@ impl Workspace {
                     *z -= dy * per_px;
                 }
                 let (at, cavity, z) = (view.plane_point(ev.position, *z), view.cavity(), *z);
-                if let (Some(at), Ok(s), Some(live)) = (at, self.session.lock(), view.live.as_mut()) {
+                if let (Some(at), Some(live)) = (at, view.live.as_mut()) {
                     // Aim for where the pointer is, kept to places a wire can be. The
                     // wire itself decides how far it can follow: it has a fixed length.
-                    live.target = mantis_core::wires::reachable(&s.board, cavity, [at[0] as f64, at[1] as f64, z as f64], live.rope.radius);
+                    live.target = mantis_core::wires::reachable(&self.design.board, cavity, [at[0] as f64, at[1] as f64, z as f64], live.rope.radius);
                     live.moved = true;
                 }
-                cx.notify();
+                drop(view);
+                self.touch(Column::Board, cx);
                 return;
             }
             let (scale, fh) = (view.scale, view.frame_height());
@@ -1230,7 +1486,9 @@ impl Workspace {
                 if d.pan { cam.pan(dx * scale, dy * scale, fh) } else { cam.orbit(dx, dy) }
             }
             view.hovered = Pick::None;
-            cx.notify();
+            drop(view);
+            // Turning the view is the board's business alone; nothing else is drawn again.
+            self.touch(Column::Board, cx);
         } else {
             let hit = match view.pick_at(ev.position) {
                 Pick::Board => Pick::None,
@@ -1238,7 +1496,8 @@ impl Workspace {
             };
             if hit != view.hovered {
                 view.hovered = hit;
-                cx.notify();
+                drop(view);
+                self.touch(Column::Board, cx);
             }
         }
     }
@@ -1294,7 +1553,7 @@ impl Workspace {
         if let Some(cam) = self.view.borrow_mut().camera.as_mut() {
             cam.zoom((-dy * 0.004).exp());
         }
-        cx.notify();
+        self.touch(Column::Board, cx);
     }
 
 }
@@ -1307,10 +1566,9 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A held wire or a replay is a running simulation: keep drawing frames while it moves.
-        if self.view.borrow_mut().animating() {
-            window.request_animation_frame();
-        }
+        let started = std::time::Instant::now();
+        let columns = self.shell(window);
+        frame_built(started);
         mantis_ui::root(cx)
             .size_full()
             .flex()
@@ -1323,7 +1581,7 @@ impl Render for Workspace {
             .when(self.resizing.is_some(), |d| d.cursor_col_resize())
             // Takes no room; it is what lets a toast show from anywhere.
             .child(mantis_ui::toaster(cx))
-            .child(self.shell(window, cx))
+            .child(columns)
             .child(self.sidebar_control(window, cx))
             .child(self.upload_dialog(cx))
             .child(self.delete_dialog(cx))

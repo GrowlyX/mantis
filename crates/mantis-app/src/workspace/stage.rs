@@ -15,7 +15,7 @@ impl Workspace {
             let v = self.view.borrow();
             (v.mode, v.case, v.exploded)
         };
-        let has_case = self.session.lock().map(|s| s.board.enclosure.is_some() || s.board.cad.is_some()).unwrap_or(false);
+        let has_case = self.design.board.enclosure.is_some() || self.design.board.cad.is_some();
         let way = self.view.borrow().play.as_ref().map(|p| p.run);
         let row = div().flex().flex_wrap().items_center().gap(px(8.));
         if let Some(way) = way {
@@ -41,7 +41,7 @@ impl Workspace {
     pub(super) fn stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         // The renderer paints its own backdrop and selection outline, in the theme's colours.
-        let (view, session, backdrop, outline) = (self.view.clone(), self.session.clone(), bytes(t.background), bytes(t.primary));
+        let (view, design, backdrop, outline) = (self.view.clone(), self.design.clone(), bytes(t.background), bytes(t.primary));
         let paint_view = self.view.clone();
         let selection = self.describe(self.view.borrow().selected);
         // A press on something floating over the board is not a press on the board.
@@ -76,11 +76,15 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &NudgeRight, _, cx| this.nudge(0.25, 0.0, cx)))
             .on_action(cx.listener(|this, _: &NudgeUp, _, cx| this.nudge(0.0, 0.25, cx)))
             .on_action(cx.listener(|this, _: &NudgeDown, _, cx| this.nudge(0.0, -0.25, cx)))
-            .child(canvas(move |bounds, window, _| view.borrow_mut().prepare(bounds, window.scale_factor(), &session, backdrop, outline), move |bounds, _, window, _| paint_view.borrow_mut().paint(bounds, window)).size_full())
+            .child(canvas(move |bounds, window, _| view.borrow_mut().prepare(bounds, window.scale_factor(), &design, backdrop, outline), move |bounds, _, window, _| paint_view.borrow_mut().paint(bounds, window)).size_full())
             // The switches float over the top left of the view.
             .child(div().absolute().top(px(12.)).left(px(12.)).right(px(12.)).flex().child(div().flex().on_mouse_down(MouseButton::Left, stop).on_mouse_down(MouseButton::Right, stop).child(self.view_switches(cx))))
-            .when(self.rebuilding > 0, |d| {
-                // The CAD program is running again after a change made by hand.
+            .when(self.view.borrow().blank(), |d| {
+                // The first frame of a board is built on another thread; say so until it is here.
+                d.child(div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(Badge::new("Drawing the board").variant(BadgeVariant::Secondary).spinner("drawing")))
+            })
+            .when(self.rebuilding > 0 || self.view.borrow().behind(), |d| {
+                // The parts on show are from before a change; the new ones are being built.
                 d.child(div().absolute().bottom(px(12.)).right(px(12.)).child(Badge::new("Building").variant(BadgeVariant::Secondary).spinner("building")))
             })
             .when_some(selection, |d, (label, detail, why)| {

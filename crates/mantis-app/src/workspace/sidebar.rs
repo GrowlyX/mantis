@@ -66,7 +66,8 @@ impl Workspace {
                 } else if this.hovered_row == Some(at) {
                     this.hovered_row = None;
                 }
-                cx.notify();
+                // The highlight follows the pointer in this column only.
+                this.touch(Column::Rail, cx);
             }))
             .when_some(icon, |d, icon| d.child(div().flex().flex_none().size(px(20.)).items_center().justify_center().child(Icon::new(icon).size(px(18.)).color(tone))))
             .child(
@@ -190,11 +191,11 @@ impl Workspace {
     }
 
     /// What a project's row carries at its end: working, or changed since it was last looked at.
-    fn state_mark(&self, index: usize, entry: &Entry, cx: &App) -> Option<AnyElement> {
+    fn state_mark(&self, entry: &Entry, window: &Window, cx: &mut App) -> Option<AnyElement> {
         let ink = Ink::of(cx);
         let chat = self.chats.get(&entry.path)?;
         let mark = if chat.busy {
-            spinner(("project-working", index), 12., ink.ink3).into_any_element()
+            spinner(12., ink.ink3, window, cx).into_any_element()
         } else if chat.unseen {
             div().size(px(7.)).rounded_full().bg(ink.primary).into_any_element()
         } else {
@@ -228,7 +229,7 @@ impl Workspace {
             let path = entry.path.clone();
             let menu_path = entry.path.clone();
             rows.push(
-                self.rail_row(("project", index), (Rail::Projects, index), None, entry.title.clone().into(), active, self.state_mark(index, entry, cx), 0., cx)
+                self.rail_row(("project", index), (Rail::Projects, index), None, entry.title.clone().into(), active, self.state_mark(entry, window, cx), 0., cx)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_searching(false, window, cx);
                         this.open_project(path.clone(), window, cx);
@@ -260,7 +261,6 @@ impl Workspace {
         let ink = Ink::of(cx);
         let collapsed = tween("sidebar-collapsed", if self.sidebar_collapsed { 1. } else { 0. }, Transition::ms(280, SWIFT), window);
         let width = EXPANDED - (EXPANDED - COLLAPSED) * collapsed;
-        self.sidebar_width.set(width);
         let actions = div()
             .relative()
             .flex()
@@ -277,7 +277,8 @@ impl Workspace {
             .opacity(1. - collapsed)
             .child(self.projects_header(window, cx))
             .child(div().flex().flex_col().flex_1().min_h_0().child(ScrollArea::new("projects").size_full().child(self.project_list(window, cx))));
-        div().flex().flex_none().h_full().w(px(width)).overflow_hidden().bg(ink.canvas).when(collapsed < 0.999, |d| d.border_r_1().border_color(ink.line)).child(
+        let _ = width;
+        div().flex().size_full().overflow_hidden().bg(ink.canvas).when(collapsed < 0.999, |d| d.border_r_1().border_color(ink.line)).child(
             div()
                 .flex()
                 .flex_col()

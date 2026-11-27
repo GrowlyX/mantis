@@ -2,7 +2,7 @@
 //! moving marks of work in progress, and a section that opens and closes.
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, ElementId, HighlightStyle, Hsla, IntoElement, ParentElement, Pixels, RenderOnce, SharedString, StyledText, Styled, TextRun, Transformation, Window, canvas, div,
+    AnyElement, App, Bounds, ElementId, HighlightStyle, Hsla, IntoElement, ParentElement, Pixels, RenderOnce, SharedString, StyledText, Styled, TextRun, Transformation, Window, canvas, div,
     percentage, px, svg,
 };
 use mantis_ui::{Ease, Theme, Transition, alpha, blend, key, mix, tween};
@@ -72,6 +72,30 @@ fn clock() -> f32 {
     START.get_or_init(Instant::now).elapsed().as_secs_f32()
 }
 
+/// The views waiting on their next animation frame.
+#[derive(Default)]
+struct Moving(std::collections::HashSet<gpui::EntityId>);
+
+impl gpui::Global for Moving {}
+
+/// Draw the view being drawn again in a thirtieth of a second: what a shimmer, a spinner or
+/// the loading squares ask for instead of every frame the display has. They read the same at
+/// thirty frames a second, and the view they are in is laid out half as often or less.
+pub fn animate(window: &Window, cx: &mut App) {
+    let view = window.current_view();
+    if !cx.default_global::<Moving>().0.insert(view) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(33)).await;
+        let _ = cx.update(|cx| {
+            cx.default_global::<Moving>().0.remove(&view);
+            cx.notify(view);
+        });
+    })
+    .detach();
+}
+
 /// A label with a band of light crossing it every 1.4 seconds: the name of work in progress.
 /// It takes the text style around it and stays on one line.
 #[derive(IntoElement)]
@@ -121,7 +145,7 @@ impl RenderOnce for Shimmer {
             highlights.push((start..at, HighlightStyle { color: Some(color), ..Default::default() }));
             start = at;
         }
-        window.request_animation_frame();
+        animate(window, cx);
         div().flex().flex_col().min_w_0().whitespace_nowrap().overflow_hidden().child(StyledText::new(text).with_highlights(highlights))
     }
 }
@@ -143,19 +167,15 @@ pub fn pixels(cx: &App) -> impl IntoElement {
 }
 
 /// The line that stands for a reply that is still coming: the squares and a shimmering label.
-pub fn loading(label: impl Into<SharedString>, window: &mut Window, cx: &App) -> impl IntoElement {
-    window.request_animation_frame();
+pub fn loading(label: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    animate(window, cx);
     div().flex().flex_none().items_center().gap(px(10.)).text_size(px(13.)).line_height(px(19.5)).child(pixels(cx)).child(Shimmer::new(label))
 }
 
-/// The arc that turns while a call runs.
-pub fn spinner(id: impl Into<ElementId>, size: f32, color: Hsla) -> impl IntoElement {
-    svg()
-        .path("icons/arc.svg")
-        .size(px(size))
-        .flex_none()
-        .text_color(color)
-        .with_animation(id, Animation::new(Duration::from_millis(1000)).repeat(), |arc, turn| arc.with_transformation(Transformation::rotate(percentage(turn))))
+/// The arc that turns while a call runs, once a second.
+pub fn spinner(size: f32, color: Hsla, window: &Window, cx: &mut App) -> impl IntoElement {
+    animate(window, cx);
+    svg().path("icons/arc.svg").size(px(size)).flex_none().text_color(color).with_transformation(Transformation::rotate(percentage(clock().fract())))
 }
 
 /// An icon turned by a share of a full turn, for a chevron that follows what it opens.

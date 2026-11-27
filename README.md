@@ -47,7 +47,13 @@ MANTIS_SNAPSHOT=out.png MANTIS_STATE=theme=light,tab=parts,chat=sample mantis bo
 MANTIS_SNAPSHOT=out.png MANTIS_DO='rclick@SW4;item@2' MANTIS_SIZE=900x600 mantis board.mantis
 ```
 
-`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model`, `select=REF`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N`, `mode=copper`, `sidebar=collapsed`, `board=hidden|wide|<width>`, `search=<text>`, `rename=1`, `delete=1`, `draft=<text>` and `chat=` one of `sample`, `open`, `empty`, `failed`, or a turn under way: `waiting`, `thinking`, `calling`, `writing`. A run with `MANTIS_STATE` or `MANTIS_SNAPSHOT` set does not save the window's layout or rename a project. `MANTIS_DO` takes steps separated by `;`: `click@x,y` and `rclick@x,y` in points from the top left of the content, `rclick@REF` on a component, `item@n` for the nth row of the menu that opened, and `wait@ms`. If the pictures come back black, the display is asleep: `caffeinate -d -u -t 600`.
+`MANTIS_STATE` takes `theme=light|dark`, `tab=parts|model`, `select=REF`, `key=none|bad`, `upload=1`, `toast=1`, `gravity=N`, `mode=copper`, `sidebar=collapsed`, `board=hidden|wide|<width>`, `search=<text>`, `rename=1`, `delete=1`, `draft=<text>` and `chat=` one of `sample`, `open`, `empty`, `failed`, or a turn under way: `waiting`, `thinking`, `calling`, `writing`. A run with `MANTIS_STATE` or `MANTIS_SNAPSHOT` set does not save the window's layout or rename a project. `hold=<ms>` holds the design for that long, a second in, as a slow tool would.
+
+A snapshot run also prints how the interface thread fared: its longest stall, how many frames were built and the slowest of them. A stall of about a second with nothing else slow is macOS making a hidden window wait for a drawable, not the app.
+
+## What runs where
+
+The window never waits for the design. A tool can hold the design session for seconds, so every change publishes a snapshot (`mantis_agent::Snapshot`) and the interface reads that. From each snapshot the checks, the gravity test, the parts to buy and the CAD parts are worked out on a background thread, and the 3D view is built and drawn on a render thread (`viewport.rs`) that always takes the newest frame asked for. The window's three columns are separate views (`workspace/panes.rs`), so a shimmering label or streaming text redraws only the column it is in, at thirty frames a second. `MANTIS_DO` takes steps separated by `;`: `click@x,y` and `rclick@x,y` in points from the top left of the content, `rclick@REF` on a component, `item@n` for the nth row of the menu that opened, and `wait@ms`. If the pictures come back black, the display is asleep: `caffeinate -d -u -t 600`.
 
 ## Mechanical parts are programs
 

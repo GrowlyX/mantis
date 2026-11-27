@@ -80,6 +80,7 @@ fn main() {
         cx.open_window(options, |window, cx| {
             mantis_ui::set_mode(cx, workspace::scripted_mode().unwrap_or_else(|| mantis_ui::mode_for(window.appearance())));
             let view = cx.new(|cx| Workspace::new(session, window, cx));
+            view.update(cx, |ws, cx| ws.attach_panes(cx));
             if !quiet {
                 view.update(cx, |ws, cx| ws.focus_input(window, cx));
             }

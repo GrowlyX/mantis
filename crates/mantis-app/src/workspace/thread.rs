@@ -100,7 +100,7 @@ impl Workspace {
         let group: SharedString = format!("call-{}-{}-{}-{}", turn, part, step, index).into();
 
         let mark = if running {
-            div().flex().flex_none().size(px(16.)).items_center().justify_center().child(spinner(("call-spin", id.1), 13., ink.ink3))
+            div().flex().flex_none().size(px(16.)).items_center().justify_center().child(spinner(13., ink.ink3, window, cx))
         } else {
             let chevron = tween(("call-chevron", id.1), if open { 0. } else { -0.25 }, Transition::ms(150, mantis_ui::Ease::STANDARD), window);
             div()

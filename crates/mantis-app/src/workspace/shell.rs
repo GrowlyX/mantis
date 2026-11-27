@@ -3,7 +3,7 @@
 
 use super::ui::Ink;
 use super::*;
-use gpui::{AnyElement, FontWeight, SharedString, div, px, relative};
+use gpui::{AnyElement, AnyView, FontWeight, SharedString, StyleRefinement, div, px, relative};
 use mantis_ui::{ChatText, Icon, ResizableHandle, ResizablePanel, ResizablePanelGroup};
 
 /// The board panel is never narrower than this, and never leaves the conversation less than `MIN_CHAT`.
@@ -103,7 +103,8 @@ impl Workspace {
     /// What can be done with the board, at the right of its panel's title.
     fn board_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let ink = Ink::of(cx);
-        let testable = self.session.lock().map(|s| s.board.enclosure.is_some() || s.board.cad.is_some() || !s.board.mechanicals.is_empty()).unwrap_or(false);
+        let b = &self.design.board;
+        let testable = b.enclosure.is_some() || b.cad.is_some() || !b.mechanicals.is_empty();
         let way = self.view.borrow().play.as_ref().map(|p| p.run);
         let round = |id: &'static str| div().id(id).flex().flex_none().items_center().justify_center().h(px(32.)).rounded_full().text_color(ink.ink2).cursor_pointer().hover(|s| s.bg(ink.hover).text_color(ink.ink));
         // A narrow panel keeps the icons and lets the words go.
@@ -147,8 +148,8 @@ impl Workspace {
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(-2.))
-            .w(px(9.))
+            .left_0()
+            .w(px(7.))
             .flex()
             .justify_center()
             .cursor_col_resize()
@@ -175,9 +176,13 @@ impl Workspace {
     }
 
     /// The board in its panel: a title with the actions, the view, and the checks under it.
-    fn board_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn board_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ink = Ink::of(cx);
-        let name: SharedString = self.session.lock().map(|s| s.board.name.clone()).unwrap_or_default().into();
+        // A held wire or a replay is a running simulation: keep drawing frames while it moves.
+        if self.view.borrow_mut().animating() {
+            window.request_animation_frame();
+        }
+        let name: SharedString = self.design.board.name.clone().into();
         let header = div()
             .flex()
             .flex_none()
@@ -196,18 +201,9 @@ impl Workspace {
             .panel(ResizablePanel::new().default_size(70.).min_size(35.).child(self.stage(cx)))
             .handle(ResizableHandle::new())
             .panel(ResizablePanel::new().default_size(30.).min_size(12.).child(self.panel(cx)));
-        let panel = div().relative().flex().flex_col().min_w_0().h_full().bg(ink.canvas);
-        // Filling the window it has no neighbour to divide from; beside the conversation it takes
-        // the width it was dragged to, or half of what the rail leaves, up to 58% of the window.
-        let panel = if self.board_wide {
-            panel.flex_1()
-        } else {
-            let panel = panel.border_l_1().border_color(ink.line);
-            match self.panel_width(window) {
-                Some(width) => panel.flex_none().w(px(width)),
-                None => panel.flex_1().max_w(relative(0.58)),
-            }
-        };
+        // Beside the conversation it is ruled off from it; filling the window it has no neighbour.
+        let panel = div().relative().flex().flex_col().size_full().min_w_0().bg(ink.canvas).when(!self.board_wide, |d| d.border_l_1().border_color(ink.line));
+        let _ = window;
         // Where the panel's edge is, for a drag that starts on it.
         let now = self.panel_width_now.clone();
         let measure = gpui::canvas(
@@ -227,20 +223,36 @@ impl Workspace {
         panel.child(measure).child(header).child(div().flex().flex_col().flex_1().min_h_0().child(body)).when(!self.board_wide, |d| d.child(self.divider(cx))).into_any_element()
     }
 
-    /// Everything in the window.
-    pub(super) fn shell(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // The rail first: the title beside it is placed by how wide the rail is this frame.
-        let rail = self.sidebar(window, cx).into_any_element();
-        let conversation = div().flex().flex_col().flex_1().min_w_0().h_full().child(self.header(window, cx)).child(div().flex().flex_col().flex_1().min_h_0().child(self.thread(window, cx)));
+    /// The conversation's column: its title bar and the thread under it.
+    pub(super) fn conversation(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        div().flex().flex_col().size_full().min_w_0().child(self.header(window, cx)).child(div().flex().flex_col().flex_1().min_h_0().child(self.thread(window, cx))).into_any_element()
+    }
+
+    /// Everything in the window: the three columns side by side, each a view that is drawn
+    /// again only when it has something new to show.
+    pub(super) fn shell(&self, window: &mut Window) -> AnyElement {
+        let Some([rail, conversation, board]) = self.panes.clone() else { return div().into_any_element() };
+        // The rail's width is set here, so the title beside it is placed by the same number.
+        let collapsed = tween("rail-width", if self.sidebar_collapsed { 1. } else { 0. }, mantis_ui::Transition::ms(280, super::ui::SWIFT), window);
+        let width = super::sidebar::EXPANDED * (1. - collapsed);
+        self.sidebar_width.set(width);
+        let column = || StyleRefinement::default().flex().flex_col().h_full().min_w_0();
+        // The board takes the width it was dragged to, or half of what the rail leaves, up to
+        // 58% of the window; filling the window, it takes all of it.
+        let board_style = match (self.board_wide, self.panel_width(window)) {
+            (true, _) => column().flex_1(),
+            (false, Some(width)) => column().flex_none().w(px(width)),
+            (false, None) => column().flex_1().max_w(relative(0.58)),
+        };
         let showing_board = self.board_open;
         div()
             .flex()
             .size_full()
             .overflow_hidden()
-            .child(rail)
+            .child(AnyView::from(rail).cached(column().flex_none().w(px(width))))
             // The conversation steps aside while the board fills the window.
-            .when(!(showing_board && self.board_wide), |d| d.child(conversation))
-            .when(showing_board, |d| d.child(self.board_panel(window, cx)))
+            .when(!(showing_board && self.board_wide), |d| d.child(AnyView::from(conversation).cached(column().flex_1())))
+            .when(showing_board, |d| d.child(AnyView::from(board).cached(board_style)))
             .into_any_element()
     }
 }
