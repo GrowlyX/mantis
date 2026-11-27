@@ -130,7 +130,8 @@ impl Workspace {
                     window.titlebar_double_click();
                 }
             })
-            .child(div().absolute().top(px((BAND - 18.) / 2.)).left(px(self.band_start(window) + 28. + 12. - 8. * collapsed)).opacity(1. - collapsed).child(Wordmark::new(px(18.))))
+            // The script's letters sit low in their box, so it is raised to share the title's centre line.
+            .child(div().absolute().top(px((BAND - 18.) / 2. - 3.)).left(px(self.band_start(window) + 28. + 12. - 8. * collapsed)).opacity(1. - collapsed).child(Wordmark::new(px(18.))))
             .into_any_element()
     }
 
