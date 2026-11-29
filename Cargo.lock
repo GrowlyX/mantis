@@ -3881,9 +3881,11 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tiny_http",
  "tokio",
  "ureq",
  "url",
+ "uuid",
 ]
 
 [[package]]

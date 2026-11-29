@@ -31,7 +31,7 @@ scripts/install-remote.sh <ssh host>         # installs it on another Mac
 
 Building needs CMake and a C++17 compiler (`brew install cmake`). The first build compiles OpenCascade 8.0.1 from its official sources, which takes a few minutes; the result is kept in `.occt/` so `cargo clean` does not discard it. OpenCascade is LGPL-2.1 with an exception and is linked statically, which matters if the app is ever distributed.
 
-The agent needs `ANTHROPIC_API_KEY`, or paste a key into the composer on first launch.
+The agent runs through [Claude Code](https://claude.com/code) when it is installed, on the plan you are signed in to there, the way [T3 Code](https://github.com/pingdotgg/t3code) does: each turn runs `claude -p` in its streaming JSON mode on the conversation's own session, and the app serves its board tools to it over MCP on a loopback port, so every call acts on the live design. Mantis passes its own instructions and tools only, with none of your Claude Code settings, hooks, plugins or MCP servers. Without Claude Code it calls the API directly: set `ANTHROPIC_API_KEY`, or paste a key into the composer on first launch. Send `/agent api` or `/agent claude-code` to switch (kept as `agent` in `~/.config/mantis/config.json`); `MANTIS_CLAUDE` or `claude_path` points at a `claude` that is not in the usual places.
 
 ```sh
 mantis-cli demo board.mantis                 # build and route the reference board
@@ -144,7 +144,7 @@ The roadmap for rebuilding SolidCraft's capabilities natively is in `docs/cad-ro
 
 The agent settles what a part's own data leaves open instead of handing it to you to check. `web_search` finds the full datasheet, the manufacturer's hardware design guide, a reference design or an application note; `read_url` reads a page, a PDF or a picture. A PDF can be searched with `find`, and chosen pages (`pages`, up to six at once) are shown to the model as printed, so pinout drawings, tables and package outlines are read as they are. `read_datasheet` does the same for the datasheet the distributor links. Distributor links that open a PDF viewer are followed to the PDF behind them. Downloaded PDFs are cached in `~/Library/Caches/Mantis/documents`.
 
-Search goes through [Exa](https://exa.ai) when there is a key: set `EXA_API_KEY`, or send `/exa <key>` in the composer, which keeps it as `exa_api_key` in `~/.config/mantis/config.json`. Without one, search runs through the model provider's own web search, in a request of its own.
+Search goes through [Exa](https://exa.ai) when there is a key: set `EXA_API_KEY`, or send `/exa <key>` in the composer, which keeps it as `exa_api_key` in `~/.config/mantis/config.json`. Without one, search runs through Claude Code's own WebSearch, or through the model provider's web search in a request of its own when the agent uses the API.
 
 ```sh
 mantis-cli tool board.mantis web_search '{"query":"Quectel L86 hardware design guide"}'

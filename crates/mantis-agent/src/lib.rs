@@ -5,9 +5,13 @@
 //! model's summary of its reasoning and each tool call reach the UI as they
 //! are written. That relies on three fixes to aisdk 0.6.14's streaming path,
 //! kept in the vendored copy (see `vendor/aisdk/MANTIS.md`).
+//!
+//! The same agent can instead run through Claude Code ([`harness`]), with the board tools
+//! served to it over MCP: [`Agent::claude_code`].
 
 pub mod cad_tool;
 pub mod design_tool;
+pub mod harness;
 pub mod session;
 pub mod tools;
 pub mod web;
@@ -232,6 +236,50 @@ fn detail(result: &Value) -> String {
     out
 }
 
+/// Run one board tool against `session`, telling `emit` as it starts and as it finishes.
+/// A failure comes back as the error for the model to read and correct.
+pub(crate) fn run_tool(session: &Arc<Mutex<Session>>, emit: &Emit, research: &Research, tool_name: &str, input: &Value) -> Result<Value> {
+    emit(AgentEvent::ToolInput { name: tool_name.to_string(), input: input.clone() });
+    // Fetch an unfamiliar part before taking the session lock.
+    let fetched = match tools::part_argument(tool_name, input) {
+        Some(key) => tools::ensure_part(session, key),
+        None => Ok(vec![]),
+    };
+    let outcome = fetched.and_then(|notes| {
+        if tool_name == "read_datasheet" {
+            return tools::read_datasheet(session, input);
+        }
+        // The web is reached without the design held.
+        if tool_name == "web_search" {
+            return web::search(input, research.key.as_deref(), &research.model);
+        }
+        if tool_name == "read_url" {
+            return web::read_url(input);
+        }
+        if tools::is_workspace_tool(tool_name) {
+            // Memory and files are in the store; the design is not held while they are reached.
+            let place = session.lock().map_err(|_| anyhow!("the design session is unavailable"))?.place.clone();
+            return tools::workspace(place.as_ref(), tool_name, input);
+        }
+        let mut s = session.lock().map_err(|_| anyhow!("the design session is unavailable"))?;
+        let mut v = tools::call(&mut s, tool_name, input)?;
+        if !notes.is_empty() {
+            v["import_notes"] = json!(notes);
+        }
+        Ok(v)
+    });
+    let ok = outcome.is_ok();
+    if ok && tools::mutates(tool_name) {
+        emit(AgentEvent::BoardChanged);
+    }
+    let (summary, detail) = match &outcome {
+        Ok(v) => (summarize(tool_name, v), detail(v)),
+        Err(e) => (format!("{e:#}"), format!("{e:#}")),
+    };
+    emit(AgentEvent::ToolDone { name: tool_name.to_string(), ok, summary, detail });
+    outcome
+}
+
 /// Wrap every board tool as an aisdk tool that acts on `session` and reports through `emit`.
 fn board_tools(session: &Arc<Mutex<Session>>, emit: &Emit, research: &Research) -> Result<Vec<Tool>> {
     tools::definitions()
@@ -244,49 +292,11 @@ fn board_tools(session: &Arc<Mutex<Session>>, emit: &Emit, research: &Research) 
                 description: def["description"].as_str().unwrap_or_default().to_string(),
                 input_schema: schemars::Schema::try_from(def["input_schema"].clone()).map_err(|e| anyhow!("bad schema: {e}"))?,
                 execute: ToolExecute::from_sync(move |_, input| {
-                    emit(AgentEvent::ToolInput { name: tool_name.clone(), input: input.clone() });
-                    // Fetch an unfamiliar part before taking the session lock.
-                    let fetched = match tools::part_argument(&tool_name, &input) {
-                        Some(key) => tools::ensure_part(&session, key),
-                        None => Ok(vec![]),
-                    };
-                    let outcome = fetched.and_then(|notes| {
-                        if tool_name == "read_datasheet" {
-                            return tools::read_datasheet(&session, &input);
-                        }
-                        // The web is reached without the design held.
-                        if tool_name == "web_search" {
-                            return web::search(&input, research.key.as_deref(), &research.model);
-                        }
-                        if tool_name == "read_url" {
-                            return web::read_url(&input);
-                        }
-                        if tools::is_workspace_tool(&tool_name) {
-                            // Memory and files are in the store; the design is not held while they are reached.
-                            let place = session.lock().map_err(|_| anyhow!("the design session is unavailable"))?.place.clone();
-                            return tools::workspace(place.as_ref(), &tool_name, &input);
-                        }
-                        let mut s = session.lock().map_err(|_| anyhow!("the design session is unavailable"))?;
-                        let mut v = tools::call(&mut s, &tool_name, &input)?;
-                        if !notes.is_empty() {
-                            v["import_notes"] = json!(notes);
-                        }
-                        Ok(v)
-                    });
-                    let (ok, summary, text) = match &outcome {
-                        Ok(v) => (true, summarize(&tool_name, v), v.to_string()),
+                    Ok(match run_tool(&session, &emit, &research, &tool_name, &input) {
+                        Ok(v) => v.to_string(),
                         // The model reads this and can correct itself.
-                        Err(e) => (false, format!("{e:#}"), json!({"error": format!("{e:#}")}).to_string()),
-                    };
-                    if ok && tools::mutates(&tool_name) {
-                        emit(AgentEvent::BoardChanged);
-                    }
-                    let detail = match &outcome {
-                        Ok(v) => detail(v),
-                        Err(e) => format!("{e:#}"),
-                    };
-                    emit(AgentEvent::ToolDone { name: tool_name.clone(), ok, summary, detail });
-                    Ok(text)
+                        Err(e) => json!({"error": format!("{e:#}")}).to_string(),
+                    })
                 }),
             })
         })
@@ -296,9 +306,9 @@ fn board_tools(session: &Arc<Mutex<Session>>, emit: &Emit, research: &Research) 
 /// What the research tools need from the agent: the provider key and model, for searching
 /// through the provider when there is no Exa key.
 #[derive(Clone, Default)]
-struct Research {
-    key: Option<String>,
-    model: String,
+pub(crate) struct Research {
+    pub(crate) key: Option<String>,
+    pub(crate) model: String,
 }
 
 pub struct Agent {
@@ -322,12 +332,44 @@ pub struct Agent {
     /// instructions changed under it. A note remembered mid-conversation is already known
     /// to the model, which wrote it. Set afresh when the conversation starts or is compacted.
     system: Option<String>,
+    /// Set when the agent runs through Claude Code rather than the API.
+    harness: Option<harness::Harness>,
 }
 
 impl Agent {
     pub fn new(model: ModelChoice, api_key: String) -> Agent {
         let compact_at = std::env::var("MANTIS_COMPACT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(COMPACT_AT);
-        Agent { model, api_key, effort: "high".into(), base_url: None, history: Vec::new(), cancel: Arc::new(AtomicBool::new(false)), steering: Steering::default(), compact_at, context: 0, system: None }
+        Agent { model, api_key, effort: "high".into(), base_url: None, history: Vec::new(), cancel: Arc::new(AtomicBool::new(false)), steering: Steering::default(), compact_at, context: 0, system: None, harness: None }
+    }
+
+    /// The agent run through the Claude Code at `claude`, signed in as the person is there.
+    pub fn claude_code(model: ModelChoice, claude: std::path::PathBuf) -> Agent {
+        let mut agent = Agent::new(model, String::new());
+        agent.harness = Some(harness::Harness::new(claude));
+        agent
+    }
+
+    /// The agent the app should use: Claude Code when it is installed and not switched off
+    /// (see [`harness::engine_setting`]), else the API with the saved key, else none.
+    pub fn preferred() -> Option<Agent> {
+        match harness::claude_code() {
+            Some(claude) => Some(Agent::claude_code(ModelChoice::default(), claude)),
+            None => anthropic_key().map(|k| Agent::new(ModelChoice::default(), k)),
+        }
+    }
+
+    /// Whether this agent runs through Claude Code.
+    pub fn is_claude_code(&self) -> bool {
+        self.harness.is_some()
+    }
+
+    /// Tie the agent to a saved conversation, by its id in the store. Through Claude Code the
+    /// id names the session, so the conversation is resumed with all its work after a restart.
+    pub fn with_conversation(mut self, id: &str) -> Agent {
+        if let Some(h) = self.harness.as_mut() {
+            h.conversation(id);
+        }
+        self
     }
 
     pub fn with_base_url(mut self, url: &str) -> Agent {
@@ -351,12 +393,27 @@ impl Agent {
     /// How many tokens the conversation takes, as the provider last counted it, or by its
     /// length where it has not said.
     pub fn context_tokens(&self) -> usize {
+        if let Some(h) = &self.harness {
+            return h.context_tokens();
+        }
         self.context.max(plain(&self.history).len() / 4)
     }
 
     /// Replace the conversation so far with a summary of it, written by the model. The
     /// board is untouched; the next turn starts from the summary.
+    /// Summarize the conversation in place, whichever way the agent runs. Through Claude
+    /// Code that is its own /compact, which works on `session`'s conversation.
+    pub fn compact_in(&mut self, session: &Arc<Mutex<Session>>, emit: &Emit) -> Result<()> {
+        match self.harness.as_mut() {
+            Some(h) => h.compact(&self.model, &self.effort, session, emit, &self.cancel),
+            None => self.compact(emit),
+        }
+    }
+
     pub fn compact(&mut self, emit: &Emit) -> Result<()> {
+        if self.harness.is_some() {
+            bail!("A Claude Code conversation is summarized with compact_in");
+        }
         if self.history.is_empty() {
             bail!("There is nothing to summarize yet");
         }
@@ -394,6 +451,10 @@ impl Agent {
     /// Start from a conversation that was saved as text: what was asked and what was
     /// answered, without the tool calls or the reasoning behind them.
     pub fn with_transcript(mut self, turns: impl IntoIterator<Item = (bool, String)>) -> Agent {
+        if let Some(h) = self.harness.as_mut() {
+            h.transcript(turns.into_iter().filter(|(_, t)| !t.trim().is_empty()).collect());
+            return self;
+        }
         for (from_user, text) in turns {
             if text.trim().is_empty() {
                 continue;
@@ -404,11 +465,17 @@ impl Agent {
     }
 
     pub fn turns(&self) -> usize {
+        if let Some(h) = &self.harness {
+            return h.turns();
+        }
         self.history.iter().filter(|m| matches!(m, Message::User(_))).count()
     }
 
     /// Run one user turn to completion, executing tools against `session`.
     pub fn run_turn(&mut self, user_text: &str, session: &Arc<Mutex<Session>>, emit: Emit) -> Result<()> {
+        if let Some(h) = self.harness.as_mut() {
+            return h.run_turn(user_text, &self.model, &self.effort, session, &emit, &self.cancel, &self.steering);
+        }
         self.cancel.store(false, Ordering::SeqCst);
         // A conversation that has grown long is summarized first. If that fails the turn
         // still runs, on the conversation as it is.

@@ -538,7 +538,7 @@ impl Workspace {
         let (title, hint) = if self.has_key {
             ("Describe a board", "Mantis picks real parts, lays them out and checks the result.")
         } else {
-            ("Add your API key", "Mantis designs with Claude. Paste an Anthropic API key below.")
+            ("Connect Claude", "Mantis designs with Claude. Install Claude Code to use your Claude plan, or paste an Anthropic API key below.")
         };
         let mut suggestions = div().flex().flex_wrap().justify_center().gap(px(8.));
         if self.has_key {

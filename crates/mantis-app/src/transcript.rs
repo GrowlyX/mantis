@@ -377,6 +377,9 @@ fn words(name: &str) -> (&'static str, &'static str, &'static str) {
         "refresh_prices" => ("Refreshing prices", "Refreshed prices", "Prices"),
         "export_pcbway" => ("Exporting", "Exported", "Export"),
         "undo" => ("Undoing", "Undid the last change", "Undo"),
+        "web_search" => ("Searching the web", "Searched the web", "Web search"),
+        "read_url" => ("Reading the page", "Read the page", "Read page"),
+        "read_pages" => ("Looking at the pages", "Looked at the pages", "Pages"),
         _ => ("Working", "Done", "Tool"),
     }
 }

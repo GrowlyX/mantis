@@ -22,5 +22,7 @@ mantis-design.workspace = true
 mantis-render.workspace = true
 base64 = "0.22"
 ureq.workspace = true
+tiny_http = "0.12"
+uuid = { workspace = true, features = ["v4"] }
 url = "2"
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp"] }
