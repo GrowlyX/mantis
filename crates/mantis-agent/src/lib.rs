@@ -11,7 +11,12 @@
 
 pub mod cad_tool;
 pub mod design_tool;
+pub mod codex;
 pub mod harness;
+pub mod mcp;
+pub mod models;
+pub mod muse;
+pub mod rpc;
 pub mod session;
 pub mod tools;
 pub mod web;
@@ -126,23 +131,28 @@ Keep, in this order: what the user is making and why; how they want things done;
 
 Write plain prose and short lists, 600 words at most. Do not address the user and do not add a preamble.";
 
-/// Which model runs the loop. Add a provider by adding a variant and an arm in [`Agent::run_turn`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum ModelChoice {
-    Anthropic { model: String },
+/// Which model runs the loop, and through what: the provider's agent (Claude Code, Codex,
+/// Muse Code) or Anthropic's API directly. See [`models`] for what each offers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ModelChoice {
+    pub provider: models::Provider,
+    pub model: String,
 }
 
 impl Default for ModelChoice {
     fn default() -> Self {
-        ModelChoice::Anthropic { model: "claude-opus-5-5".into() }
+        ModelChoice { provider: models::Provider::ClaudeCode, model: "claude-opus-5-5".into() }
     }
 }
 
 impl ModelChoice {
+    pub fn new(provider: models::Provider, model: impl Into<String>) -> ModelChoice {
+        ModelChoice { provider, model: model.into() }
+    }
+
+    /// The model's id, as its provider names it.
     pub fn label(&self) -> &str {
-        match self {
-            ModelChoice::Anthropic { model } => model,
-        }
+        &self.model
     }
 }
 
@@ -332,8 +342,25 @@ pub struct Agent {
     /// instructions changed under it. A note remembered mid-conversation is already known
     /// to the model, which wrote it. Set afresh when the conversation starts or is compacted.
     system: Option<String>,
-    /// Set when the agent runs through Claude Code rather than the API.
-    harness: Option<harness::Harness>,
+    /// Set when the agent runs as a program of its own (Claude Code, Codex, Muse Code)
+    /// rather than through the API.
+    harness: Option<Box<dyn External>>,
+}
+
+/// An agent that runs as a program of its own, with the board tools served to it over MCP.
+/// It keeps its own conversation, which Mantis names by the session id it reports.
+pub(crate) trait External: Send {
+    #[allow(clippy::too_many_arguments)]
+    fn run_turn(&mut self, user_text: &str, model: &ModelChoice, effort: &str, session: &Arc<Mutex<Session>>, emit: &Emit, cancel: &Arc<AtomicBool>, steering: &Steering) -> Result<()>;
+    fn compact(&mut self, model: &ModelChoice, effort: &str, session: &Arc<Mutex<Session>>, emit: &Emit, cancel: &Arc<AtomicBool>) -> Result<()>;
+    fn context_tokens(&self) -> usize;
+    fn turns(&self) -> usize;
+    /// What was said before, for a conversation the program turns out not to have.
+    fn transcript(&mut self, turns: Vec<(bool, String)>);
+    /// Carry on the program's own conversation with this id, or start a new one.
+    fn resume(&mut self, session: Option<String>);
+    /// The program's id for the conversation, once it has one.
+    fn session_id(&self) -> Option<String>;
 }
 
 impl Agent {
@@ -345,31 +372,55 @@ impl Agent {
     /// The agent run through the Claude Code at `claude`, signed in as the person is there.
     pub fn claude_code(model: ModelChoice, claude: std::path::PathBuf) -> Agent {
         let mut agent = Agent::new(model, String::new());
-        agent.harness = Some(harness::Harness::new(claude));
+        agent.harness = Some(Box::new(harness::Harness::new(claude)));
         agent
     }
 
-    /// The agent the app should use: Claude Code when it is installed and not switched off
-    /// (see [`harness::engine_setting`]), else the API with the saved key, else none.
+    /// The agent for a choice of provider and model, when that provider can run here: its
+    /// program installed, or for the API a key saved. Not whether it is signed in; a turn
+    /// says so when it is not.
+    pub fn for_choice(choice: &ModelChoice) -> Option<Agent> {
+        let program = choice.provider.program();
+        let mut agent = Agent::new(choice.clone(), String::new());
+        agent.harness = match choice.provider {
+            models::Provider::AnthropicApi => return anthropic_key().map(|k| Agent::new(choice.clone(), k)),
+            models::Provider::ClaudeCode => Some(Box::new(harness::Harness::new(program?))),
+            models::Provider::Codex => Some(Box::new(codex::Codex::new(program?))),
+            models::Provider::Muse => Some(Box::new(muse::Muse::new(program?))),
+        };
+        Some(agent)
+    }
+
+    /// The agent the app should use when nothing was chosen: Claude Code when it is installed
+    /// and not switched off (see [`harness::engine_setting`]), else the API with the saved key.
     pub fn preferred() -> Option<Agent> {
         match harness::claude_code() {
             Some(claude) => Some(Agent::claude_code(ModelChoice::default(), claude)),
-            None => anthropic_key().map(|k| Agent::new(ModelChoice::default(), k)),
+            None => anthropic_key().map(|k| Agent::new(ModelChoice::new(models::Provider::AnthropicApi, "claude-opus-5-5"), k)),
         }
     }
 
-    /// Whether this agent runs through Claude Code.
-    pub fn is_claude_code(&self) -> bool {
+    /// Whether this agent runs as a program of its own rather than through the API.
+    pub fn is_external(&self) -> bool {
         self.harness.is_some()
     }
 
-    /// Tie the agent to a saved conversation, by its id in the store. Through Claude Code the
-    /// id names the session, so the conversation is resumed with all its work after a restart.
-    pub fn with_conversation(mut self, id: &str) -> Agent {
+    pub fn provider(&self) -> models::Provider {
+        self.model.provider
+    }
+
+    /// Tie the agent to the program's own conversation by its id, or, with none, have it
+    /// start a new one (given what was said, through [`Agent::with_transcript`]).
+    pub fn with_session(mut self, session: Option<String>) -> Agent {
         if let Some(h) = self.harness.as_mut() {
-            h.conversation(id);
+            h.resume(session);
         }
         self
+    }
+
+    /// The program's id for this conversation, to resume it by later.
+    pub fn session_id(&self) -> Option<String> {
+        self.harness.as_ref().and_then(|h| h.session_id())
     }
 
     pub fn with_base_url(mut self, url: &str) -> Agent {
@@ -420,8 +471,9 @@ impl Agent {
         emit(AgentEvent::Compacting);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let said = format!("The conversation to compact:\n\n{}", plain(&self.history));
-        let summary = match self.model.clone() {
-            ModelChoice::Anthropic { model } => {
+        let summary = {
+            let model = self.model.model.clone();
+            {
                 let mut b = Anthropic::<DynamicModel>::builder().model_name(model).api_key(self.api_key.clone());
                 if let Some(url) = &self.base_url {
                     b = b.base_url(url.clone());
@@ -535,8 +587,9 @@ impl Agent {
             }
         };
 
-        Ok(match self.model.clone() {
-            ModelChoice::Anthropic { model } => {
+        Ok({
+            let model = self.model.model.clone();
+            {
                 let mut b = Anthropic::<DynamicModel>::builder().model_name(model).api_key(self.api_key.clone());
                 if let Some(url) = &self.base_url {
                     b = b.base_url(url.clone());

@@ -10,14 +10,14 @@
 //! hand the model is written into the agent's folder instead, and the model opens it with
 //! Claude Code's own Read, which shows each page as printed.
 
-use crate::{AgentEvent, Emit, ModelChoice, Research, SYSTEM, Session, Steering, run_tool, tools, web};
+use crate::mcp::McpServer;
+use crate::{AgentEvent, Emit, ModelChoice, Research, SYSTEM, Session, Steering, tools, web};
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine as _;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -44,7 +44,16 @@ pub fn find_claude() -> Option<PathBuf> {
     places.into_iter().map(|dir| dir.join("claude")).find(|p| runnable(p))
 }
 
-fn runnable(path: &Path) -> bool {
+/// Run an agent program in the person's own home, where its sign-in is, even when Mantis
+/// itself runs with another (as a test build does): `MANTIS_AGENT_HOME`, or the older
+/// `MANTIS_CLAUDE_HOME`.
+pub(crate) fn agent_home(command: &mut Command) {
+    if let Some(home) = std::env::var_os("MANTIS_AGENT_HOME").or_else(|| std::env::var_os("MANTIS_CLAUDE_HOME")) {
+        command.env("HOME", home);
+    }
+}
+
+pub(crate) fn runnable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -69,7 +78,7 @@ pub fn claude_code() -> Option<PathBuf> {
 
 /// The folder Claude Code runs in for Mantis: where its sessions are filed and where pages
 /// are left for it to read.
-fn workdir() -> Result<PathBuf> {
+pub(crate) fn workdir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("no home directory")?;
     let dir = PathBuf::from(home).join("Library/Application Support/Mantis/agent");
     std::fs::create_dir_all(dir.join("pages"))?;
@@ -116,22 +125,37 @@ impl Harness {
             self.known = None;
         }
     }
+}
 
-    pub fn transcript(&mut self, turns: Vec<(bool, String)>) {
+impl crate::External for Harness {
+    fn transcript(&mut self, turns: Vec<(bool, String)>) {
         self.turns = turns.iter().filter(|(user, _)| *user).count();
         self.earlier = turns;
     }
 
-    pub fn turns(&self) -> usize {
+    fn resume(&mut self, session: Option<String>) {
+        match session {
+            Some(id) => self.conversation(&id),
+            None => {
+                self.session = uuid::Uuid::now_v7().to_string();
+                self.known = Some(false);
+            }
+        }
+    }
+
+    fn session_id(&self) -> Option<String> {
+        (self.known == Some(true)).then(|| self.session.clone())
+    }
+
+    fn turns(&self) -> usize {
         self.turns
     }
 
-    pub fn context_tokens(&self) -> usize {
+    fn context_tokens(&self) -> usize {
         self.context
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_turn(&mut self, user_text: &str, model: &ModelChoice, effort: &str, session: &Arc<Mutex<Session>>, emit: &Emit, cancel: &Arc<AtomicBool>, steering: &Steering) -> Result<()> {
+    fn run_turn(&mut self, user_text: &str, model: &ModelChoice, effort: &str, session: &Arc<Mutex<Session>>, emit: &Emit, cancel: &Arc<AtomicBool>, steering: &Steering) -> Result<()> {
         cancel.store(false, Ordering::SeqCst);
         // Tried as Claude Code is believed to have it, then the other way if it says otherwise.
         let mut resume = self.known.unwrap_or(!self.earlier.is_empty());
@@ -157,7 +181,7 @@ impl Harness {
     }
 
     /// Have Claude Code summarize the conversation in place, as its /compact does.
-    pub fn compact(&mut self, model: &ModelChoice, effort: &str, session: &Arc<Mutex<Session>>, emit: &Emit, cancel: &Arc<AtomicBool>) -> Result<()> {
+    fn compact(&mut self, model: &ModelChoice, effort: &str, session: &Arc<Mutex<Session>>, emit: &Emit, cancel: &Arc<AtomicBool>) -> Result<()> {
         if self.known == Some(false) && self.earlier.is_empty() {
             bail!("There is nothing to summarize yet");
         }
@@ -170,6 +194,9 @@ impl Harness {
         self.context = 0;
         finish(run, emit)
     }
+}
+
+impl Harness {
 
     /// One run of `claude` on this conversation, with the board tools served for it.
     #[allow(clippy::too_many_arguments)]
@@ -177,7 +204,7 @@ impl Harness {
         let dir = workdir()?;
         let exa = web::exa_key().is_some();
         let research = Research { key: None, model: model.label().to_string() };
-        let server = McpServer::start(session.clone(), emit.clone(), research, dir.clone(), exa)?;
+        let server = McpServer::start(session.clone(), emit.clone(), research, dir.clone(), exa, crate::mcp::Pdfs::File(|path, title| format!("The pages ({title}) are saved as {}. Open that file with Read to see them as printed.", path.display())))?;
         let system = {
             let place = session.lock().map_err(|_| anyhow!("the design session is unavailable"))?.place.clone();
             format!("{SYSTEM}{}{HARNESS_NOTE}", tools::memory_block(place.as_ref()))
@@ -203,9 +230,7 @@ impl Harness {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(home) = std::env::var_os("MANTIS_CLAUDE_HOME") {
-            command.env("HOME", home);
-        }
+        agent_home(&mut command);
         let mut child = command.spawn().with_context(|| format!("could not start Claude Code at {}", self.claude.display()))?;
         let mut stdin = child.stdin.take();
         let lines = lines_of(child.stdout.take().context("no output from Claude Code")?);
@@ -281,7 +306,7 @@ fn finish(run: Run, emit: &Emit) -> Result<()> {
 
 /// A message for Claude Code that also carries what was said before, for a conversation it
 /// does not have: saved text, without the work behind it.
-fn with_earlier(earlier: &[(bool, String)], text: &str) -> String {
+pub(crate) fn with_earlier(earlier: &[(bool, String)], text: &str) -> String {
     if earlier.is_empty() {
         return text.to_string();
     }
@@ -447,232 +472,11 @@ fn friendly(raw: &str) -> String {
     }
 }
 
-// The board tools over MCP ------------------------------------------------------------
-
-/// The board tools served to Claude Code over MCP's HTTP transport, on a loopback port and
-/// behind a token, for one run. It stops serving when dropped; a tool already running is
-/// left to finish on its own thread.
-struct McpServer {
-    url: String,
-    token: String,
-    inner: Arc<tiny_http::Server>,
-    workers: usize,
-    stop: Arc<AtomicBool>,
-}
-
-impl Drop for McpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        for _ in 0..self.workers {
-            self.inner.unblock();
-        }
-    }
-}
-
-/// What a tool call needs, shared by the server's threads.
-struct Served {
-    session: Arc<Mutex<Session>>,
-    emit: Emit,
-    research: Research,
-    /// Where pages are saved for the model to open.
-    dir: PathBuf,
-    tools: Vec<Value>,
-    saved: AtomicU64,
-}
-
-impl McpServer {
-    fn start(session: Arc<Mutex<Session>>, emit: Emit, research: Research, dir: PathBuf, exa: bool) -> Result<McpServer> {
-        let inner = Arc::new(tiny_http::Server::http("127.0.0.1:0").map_err(|e| anyhow!("could not serve the board tools: {e}"))?);
-        let address = inner.server_addr().to_ip().context("the tool server has no address")?;
-        let token = format!("{}{}", uuid::Uuid::now_v7().simple(), uuid::Uuid::new_v4().simple());
-        // Searching goes through Exa when there is a key, else through Claude Code's own WebSearch.
-        let tools = tools::definitions()
-            .into_iter()
-            .filter(|d| exa || d["name"] != "web_search")
-            .map(|d| json!({"name": d["name"], "description": d["description"], "inputSchema": d["input_schema"]}))
-            .collect();
-        let served = Arc::new(Served { session, emit, research, dir, tools, saved: AtomicU64::new(0) });
-        let stop = Arc::new(AtomicBool::new(false));
-        let workers = 6;
-        for n in 0..workers {
-            let (inner, served, token, stop) = (inner.clone(), served.clone(), token.clone(), stop.clone());
-            std::thread::Builder::new().name(format!("mantis-mcp-{n}")).spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    let Ok(mut request) = inner.recv() else { break };
-                    if stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let (status, body) = answer(&served, &token, &mut request);
-                    let mut response = tiny_http::Response::from_data(body.unwrap_or_default()).with_status_code(status);
-                    if status == 200 {
-                        response = response.with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").expect("a plain header"));
-                    }
-                    let _ = request.respond(response);
-                }
-            })?;
-        }
-        Ok(McpServer { url: format!("http://{address}/mcp"), token, inner, workers, stop })
-    }
-}
-
-/// One HTTP request to the tool server: its status and body.
-fn answer(served: &Served, token: &str, request: &mut tiny_http::Request) -> (u16, Option<Vec<u8>>) {
-    let bearer = format!("Bearer {token}");
-    if !request.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == bearer) {
-        return (401, None);
-    }
-    // Answers come back in the reply to each post; there is no stream to open.
-    if *request.method() != tiny_http::Method::Post {
-        return (405, None);
-    }
-    let mut body = String::new();
-    if request.as_reader().read_to_string(&mut body).is_err() {
-        return (400, None);
-    }
-    let Ok(message) = serde_json::from_str::<Value>(&body) else {
-        return (200, Some(rpc_error(Value::Null, -32700, "not JSON").to_string().into_bytes()));
-    };
-    let replies: Vec<Value> = match &message {
-        Value::Array(batch) => batch.iter().filter_map(|m| reply(served, m)).collect(),
-        m => reply(served, m).into_iter().collect(),
-    };
-    match (&message, replies.len()) {
-        (_, 0) => (202, None),
-        (Value::Array(_), _) => (200, Some(Value::Array(replies).to_string().into_bytes())),
-        _ => (200, Some(replies[0].to_string().into_bytes())),
-    }
-}
-
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-}
-
-/// The answer to one JSON-RPC message, or none for a notification.
-fn reply(served: &Served, m: &Value) -> Option<Value> {
-    let id = m.get("id").cloned()?;
-    let ok = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
-    Some(match m["method"].as_str().unwrap_or_default() {
-        "initialize" => ok(json!({
-            "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "mantis", "version": env!("CARGO_PKG_VERSION")},
-        })),
-        "ping" => ok(json!({})),
-        "tools/list" => ok(json!({"tools": served.tools})),
-        "tools/call" => {
-            let name = m["params"]["name"].as_str().unwrap_or_default();
-            if !served.tools.iter().any(|t| t["name"] == name) {
-                return Some(rpc_error(id, -32602, &format!("no tool named {name}")));
-            }
-            let input = match &m["params"]["arguments"] {
-                Value::Null => json!({}),
-                v => v.clone(),
-            };
-            ok(match run_tool(&served.session, &served.emit, &served.research, name, &input) {
-                Ok(v) => json!({"content": content(served, &v)}),
-                // The model reads this and can correct itself.
-                Err(e) => json!({"content": [{"type": "text", "text": json!({"error": format!("{e:#}")}).to_string()}], "isError": true}),
-            })
-        }
-        _ => rpc_error(id, -32601, "no such method"),
-    })
-}
-
-/// A tool's result as MCP content: its text, its pictures as pictures, and any PDF saved
-/// as a file for the model to open with Read.
-fn content(served: &Served, result: &Value) -> Vec<Value> {
-    let Some(blocks) = result.get("$content").and_then(Value::as_array) else {
-        return vec![json!({"type": "text", "text": result.to_string()})];
-    };
-    blocks
-        .iter()
-        .filter_map(|b| match b["type"].as_str().unwrap_or_default() {
-            "text" => Some(json!({"type": "text", "text": b["text"]})),
-            "image" => Some(json!({"type": "image", "data": b["source"]["data"], "mimeType": b["source"]["media_type"]})),
-            "document" => {
-                let bytes = base64::engine::general_purpose::STANDARD.decode(b["source"]["data"].as_str().unwrap_or_default()).ok()?;
-                let n = served.saved.fetch_add(1, Ordering::SeqCst);
-                let path = served.dir.join("pages").join(format!("{}-{n}.pdf", uuid::Uuid::now_v7().simple()));
-                let text = match std::fs::write(&path, bytes) {
-                    Ok(()) => format!("The pages ({}) are saved as {}. Open that file with Read to see them as printed.", b["title"].as_str().unwrap_or("the document"), path.display()),
-                    Err(e) => format!("The pages could not be saved for you to see: {e}"),
-                };
-                Some(json!({"type": "text", "text": text}))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::External;
     use mantis_core::Board;
-
-    fn post(url: &str, token: &str, body: Value) -> (u16, Value) {
-        match ureq::post(url).set("Authorization", &format!("Bearer {token}")).send_json(body) {
-            Ok(r) => {
-                let status = r.status();
-                let text = r.into_string().unwrap_or_default();
-                (status, serde_json::from_str(&text).unwrap_or(Value::Null))
-            }
-            Err(ureq::Error::Status(code, _)) => (code, Value::Null),
-            Err(e) => panic!("{e}"),
-        }
-    }
-
-    #[test]
-    fn the_board_tools_are_served_over_mcp_and_act_on_the_session() {
-        let dir = std::env::temp_dir().join(format!("mantis-mcp-{}", uuid::Uuid::now_v7().simple()));
-        std::fs::create_dir_all(dir.join("pages")).unwrap();
-        let session = Arc::new(Mutex::new(Session::new(Board::new("t", 34.0, 50.0), None)));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let sink = events.clone();
-        let server = McpServer::start(session.clone(), Arc::new(move |e| sink.lock().unwrap().push(e)), Research::default(), dir.clone(), false).unwrap();
-
-        // Refused without the token.
-        assert_eq!(post(&server.url, "wrong", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).0, 401);
-        let (status, init) = post(&server.url, &server.token, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
-        assert_eq!(status, 200);
-        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(post(&server.url, &server.token, json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).0, 202);
-
-        let (_, list) = post(&server.url, &server.token, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
-        let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert!(names.contains(&"add_block") && names.contains(&"cad"));
-        // Without an Exa key, searching is left to Claude Code's own tool.
-        assert!(!names.contains(&"web_search"));
-        assert!(list["result"]["tools"][0]["inputSchema"]["type"] == "object");
-
-        let (_, added) = post(&server.url, &server.token, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add_block", "arguments": {"kind": "ldo_3v3", "x_mm": 17.0, "y_mm": 15.5, "why": "rail"}}}));
-        assert!(added["result"]["isError"].is_null(), "{added}");
-        assert_eq!(session.lock().unwrap().board.blocks.len(), 1);
-        let (_, bad) = post(&server.url, &server.token, json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "add_block", "arguments": {"kind": "nope", "x_mm": 1.0, "y_mm": 1.0, "why": "bad"}}}));
-        assert_eq!(bad["result"]["isError"], true);
-        let events = events.lock().unwrap();
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolDone { name, ok: true, .. } if name == "add_block")));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::BoardChanged)));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolDone { ok: false, .. })));
-    }
-
-    #[test]
-    fn pictures_stay_pictures_and_pdfs_become_files_to_read() {
-        let dir = std::env::temp_dir().join(format!("mantis-mcp-{}", uuid::Uuid::now_v7().simple()));
-        std::fs::create_dir_all(dir.join("pages")).unwrap();
-        let served = Served { session: Arc::new(Mutex::new(Session::new(Board::new("t", 10.0, 10.0), None))), emit: Arc::new(|_| {}), research: Research::default(), dir: dir.clone(), tools: vec![], saved: AtomicU64::new(0) };
-        let result = json!({"$content": [
-            {"type": "text", "text": "two views"},
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0K"}},
-            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 x")}, "title": "ds, pages 3"},
-        ]});
-        let out = content(&served, &result);
-        assert_eq!(out[0], json!({"type": "text", "text": "two views"}));
-        assert_eq!(out[1], json!({"type": "image", "data": "iVBORw0K", "mimeType": "image/png"}));
-        let note = out[2]["text"].as_str().unwrap();
-        let path = note.split(" are saved as ").nth(1).unwrap().split(". Open").next().unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), b"%PDF-1.4 x");
-        assert_eq!(content(&served, &json!({"a": 1})), vec![json!({"type": "text", "text": "{\"a\":1}"})]);
-    }
 
     #[test]
     fn claude_codes_stream_becomes_the_agents_events() {
@@ -734,7 +538,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         let emit: Emit = Arc::new(move |e| sink.lock().unwrap().push(e));
-        let model = ModelChoice::Anthropic { model: std::env::var("MANTIS_TEST_MODEL").unwrap_or("haiku".into()) };
+        let model = ModelChoice::new(crate::models::Provider::ClaudeCode, std::env::var("MANTIS_TEST_MODEL").unwrap_or("haiku".into()));
         let (cancel, steering) = (Arc::new(AtomicBool::new(false)), Steering::default());
         let mut h = Harness::new(claude);
         let said = steering.clone();

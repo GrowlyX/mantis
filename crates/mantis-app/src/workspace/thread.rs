@@ -6,40 +6,11 @@ use super::ui::{Ink, Shimmer, arrival, loading, reveal, spinner, turned};
 use super::*;
 use crate::transcript::{Call, CallState, Part, Step, Turn, Working, label_of_thought, thinking_time, tool_icon};
 use gpui::{AnyElement, ClipboardItem, Edges, FontWeight, SharedString, canvas, div, linear_color_stop, linear_gradient, px, relative};
-use mantis_ui::{AlertDialog, ChatText, DropdownMenu, FONT_MONO, Icon, MenuAlign, MenuContent, MenuItem, MenuSide, MessageScroller, MessageScrollerItem, Transition, alert_dialog_action, alert_dialog_cancel, mix};
+use mantis_ui::{AlertDialog, ChatText, FONT_MONO, Icon, MessageScroller, MessageScrollerItem, Transition, alert_dialog_action, alert_dialog_cancel, mix};
 
 /// The width of the conversation's column, and the space either side of it.
 const COLUMN: f32 = 768.;
 const GUTTER: f32 = 16.;
-
-/// How hard the model works on a turn.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Effort {
-    Fast,
-    Standard,
-    Max,
-}
-
-impl Effort {
-    const ALL: [Effort; 3] = [Effort::Fast, Effort::Standard, Effort::Max];
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Effort::Fast => "Fast",
-            Effort::Standard => "Standard",
-            Effort::Max => "Max",
-        }
-    }
-
-    /// The effort level the model is asked for.
-    pub(super) fn level(self) -> &'static str {
-        match self {
-            Effort::Fast => "low",
-            Effort::Standard => "high",
-            Effort::Max => "xhigh",
-        }
-    }
-}
 
 /// Ways to start a design, offered while the conversation is empty.
 const SUGGESTIONS: [&str; 3] = ["A USB-C LiPo charger with a 3.3 V rail", "An ESP32-C3 sensor node with a BME280", "A four-key macro pad with a case"];
@@ -56,7 +27,7 @@ fn centred(content: impl IntoElement) -> gpui::Div {
 
 impl Workspace {
     /// How wide the conversation's column is, inside its gutters.
-    fn column_width(&self, window: &Window) -> f32 {
+    pub(super) fn column_width(&self, window: &Window) -> f32 {
         let beside = if self.board_open && !self.board_wide { self.panel_width_now.get() } else { 0. };
         (f32::from(window.viewport_size().width) - self.sidebar_width.get() - beside).min(COLUMN) - 2. * GUTTER
     }
@@ -615,35 +586,6 @@ impl Workspace {
 
     // The composer -------------------------------------------------------------------
 
-    fn effort_select(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let ink = Ink::of(cx);
-        // In a narrow column the gauge stands for the setting on its own.
-        let roomy = self.column_width(window) >= 420.;
-        let selected = Effort::ALL.iter().position(|e| *e == self.effort);
-        let content = MenuContent::new().width(px(180.)).radio_group(selected, Effort::ALL.map(|e| MenuItem::radio(e.label())), on(cx, |this, index: usize, _, _| this.set_effort(Effort::ALL[index.min(2)])));
-        let trigger = div()
-            .id("effort")
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .gap(px(6.))
-            .h(px(40.))
-            .min_w(px(if roomy { 82. } else { 48. }))
-            .rounded_full()
-            .pl(px(if roomy { 10. } else { 8. }))
-            .pr(px(8.))
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .text_color(ink.ink2)
-            .cursor_pointer()
-            .hover(|s| s.bg(ink.hover))
-            .child(Icon::new("gauge").size(px(15.)))
-            .when(roomy, |d| d.child(self.effort.label()))
-            .child(div().flex().opacity(0.6).child(Icon::new("chevron-down").size(px(13.))));
-        DropdownMenu::new("effort-menu", content).side(MenuSide::Top).align(MenuAlign::End).trigger(trigger).into_any_element()
-    }
-
     /// The round button at the end of the composer: Stop while a turn runs and nothing is typed, Send otherwise.
     fn send_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let ink = Ink::of(cx);
@@ -700,7 +642,7 @@ impl Workspace {
         let focus = tween("composer-focus", if focused { 1. } else { 0. }, Transition::DEFAULT, window);
         // One line holds the draft and the controls together; a longer draft takes the row above them.
         let expanded = self.input.read(cx).text().contains('\n') || self.input.read(cx).text().chars().count() > 60;
-        let controls = div().flex().flex_none().items_end().gap(px(4.)).child(self.effort_select(window, cx)).child(self.send_button(cx));
+        let controls = div().flex().flex_none().items_end().gap(px(4.)).child(self.model_picker(window, cx)).child(self.send_button(cx));
         let draft = div().flex().flex_col().flex_1().min_w_0().child(self.input.clone());
         let bar = if expanded {
             div().flex().flex_col().gap(px(8.)).p(px(8.)).pl(px(4.)).child(div().flex().child(draft)).child(div().flex().justify_end().child(controls))

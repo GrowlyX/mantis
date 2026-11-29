@@ -26,6 +26,13 @@ icons![
     "markdown",
     "pencil",
     "player-stop-filled",
+    // The model picker: each provider's mark, from T3 Code.
+    "provider-anthropic",
+    "provider-claude",
+    "provider-muse",
+    "provider-openai",
+    "star",
+    "star-filled",
     "spark",
     // The design browser: one for each kind of feature, joint and part of the tree.
     "arrow-bar-to-right",

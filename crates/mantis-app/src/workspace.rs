@@ -33,6 +33,7 @@ mod form;
 mod markdown;
 mod panel;
 mod panes;
+mod picker;
 mod shell;
 mod sidebar;
 mod stage;
@@ -40,7 +41,7 @@ mod thread;
 mod ui;
 
 use panes::{Pane, Part as Column};
-use thread::Effort;
+use picker::{ChatAgent, Choice, Picker};
 
 /// The band across the top of the window. It holds the window's own buttons, the sidebar's
 /// control and the logo, then each column's title, and it is what the window is dragged by.
@@ -98,17 +99,9 @@ struct Talk {
 }
 
 impl Talk {
-    fn new(project: &str, id: &str, chat: &Chat) -> Talk {
-        let (stop, steering) = (Arc::new(AtomicBool::new(false)), Steering::default());
-        Talk { project: project.to_string(), agent: Arc::new(Mutex::new(Talk::agent(id, chat.spoken(), &stop, &steering))), stop, steering }
-    }
-
-    /// The agent for a conversation: Claude Code when it is installed, else the API with the
-    /// saved key. Through the API it picks the conversation up from what was said, without
-    /// the working behind it; Claude Code resumes its own session for the conversation, with
-    /// all of it.
-    fn agent(id: &str, spoken: Vec<(bool, String)>, stop: &Arc<AtomicBool>, steering: &Steering) -> Option<Agent> {
-        Agent::preferred().map(|a| a.with_conversation(id).with_cancel(stop.clone()).with_steering(steering.clone()).with_transcript(spoken))
+    /// The agent itself is made when the conversation first runs, on the model chosen for it.
+    fn new(project: &str) -> Talk {
+        Talk { project: project.to_string(), agent: Arc::new(Mutex::new(None)), stop: Arc::new(AtomicBool::new(false)), steering: Steering::default() }
     }
 }
 
@@ -183,7 +176,13 @@ pub struct Workspace {
     key_input: Entity<TextInput>,
     search_input: Entity<TextInput>,
     rename_input: Entity<TextInput>,
-    effort: Effort,
+    /// What each provider offers, as last asked.
+    catalog: Vec<mantis_agent::models::ProviderStatus>,
+    /// The model last chosen, which a conversation without a choice of its own runs on.
+    choice: Choice,
+    /// Each conversation's model and its session with that model's provider.
+    chat_agents: HashMap<String, ChatAgent>,
+    picker: Picker,
     view: Rc<RefCell<Viewport>>,
     tab: Tab,
     drag: Option<Drag>,
@@ -297,6 +296,11 @@ fn traced(turn: u32, events: &[AgentEvent]) -> Vec<TraceEvent> {
 }
 
 /// True for a run that only takes a picture, which must leave what is saved alone.
+/// Whether any way of reaching a model is set up here: an agent program installed, or an API key.
+fn any_provider() -> bool {
+    mantis_agent::models::Provider::ALL.iter().any(|p| p.program().is_some()) || mantis_agent::anthropic_key().is_some()
+}
+
 fn scripted() -> bool {
     std::env::var_os("MANTIS_SNAPSHOT").is_some() || std::env::var_os("MANTIS_STATE").is_some()
 }
@@ -356,7 +360,7 @@ fn chosen(cx: &Context<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut 
 impl Workspace {
     /// The window on one project, already fetched from the store along with the list of them all.
     pub fn new(store: Arc<Store>, first: First, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let has_key = mantis_agent::harness::claude_code().is_some() || mantis_agent::anthropic_key().is_some();
+        let has_key = any_provider();
         let bare = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut input = TextInput::new(placeholder, window, cx);
@@ -374,6 +378,7 @@ impl Workspace {
             input
         });
         let key_input = bare("Paste an Anthropic API key", window, cx);
+        let model_query = bare("Search models", window, cx);
         let search_input = bare("Search projects", window, cx);
         let rename_input = bare("", window, cx);
         let rename_focus = rename_input.focus_handle(cx);
@@ -391,6 +396,7 @@ impl Workspace {
             cx.subscribe(&input, |this, _, _: &Changed, cx| this.touch(Column::Conversation, cx)),
             cx.subscribe(&key_input, |this, _, ev: &Submitted, cx| this.save_key(ev.0.clone(), cx)),
             cx.subscribe(&search_input, |this, _, _: &Changed, cx| this.touch(Column::Rail, cx)),
+            cx.subscribe(&model_query, |this, _, _: &Changed, cx| this.touch(Column::Conversation, cx)),
             cx.subscribe(&rename_input, |this, _, ev: &Submitted, cx| this.commit_rename(ev.0.clone(), cx)),
             // A value edited in the Design tab is kept on Return, or on leaving the field.
             cx.subscribe(&field, |this, _, ev: &Submitted, cx| this.submit_field(ev.0.clone(), cx)),
@@ -425,7 +431,7 @@ impl Workspace {
         let path = project.id;
         let session = Session::at(board, store.place(&path));
         let loaded = Loaded { published: session.published(), session: Arc::new(Mutex::new(session)) };
-        let talk = Talk::new(&path, &chat.id, &turns);
+        let talk = Talk::new(&path);
         let mut ws = Workspace {
             store,
             project: path.clone(),
@@ -457,7 +463,10 @@ impl Workspace {
             key_input,
             search_input,
             rename_input,
-            effort: Effort::Standard,
+            catalog: mantis_agent::models::quick_catalog(),
+            choice: Choice::first_available(),
+            chat_agents: HashMap::new(),
+            picker: Picker { open: false, tab: None, query: model_query, favorites: Vec::new() },
             view: Rc::new(RefCell::new(Viewport::new())),
             tab: Tab::Checks,
             drag: None,
@@ -489,6 +498,7 @@ impl Workspace {
         };
         eprintln!("mantis: drawing with {}", ws.view.borrow().renderer());
         ws.load_layout();
+        ws.refresh_catalog(cx);
         ws.refresh_workspace(cx);
         ws.upgrade_parts();
         ws.listen_for_frames(cx);
@@ -692,11 +702,6 @@ impl Workspace {
         }
     }
 
-    fn set_effort(&mut self, effort: Effort) {
-        self.effort = effort;
-        self.save_layout();
-    }
-
     // The window's layout, kept between runs ----------------------------------------------
 
     fn load_layout(&mut self) {
@@ -713,11 +718,13 @@ impl Workspace {
         if let Some(open) = saved["expanded"].as_array() {
             self.expanded.extend(open.iter().filter_map(|v| v.as_str().map(String::from)));
         }
-        self.effort = match saved["effort"].as_str() {
-            Some("Fast") => Effort::Fast,
-            Some("Max") => Effort::Max,
-            _ => Effort::Standard,
-        };
+        if let Some(choice) = Choice::from_json(&saved["model"]) {
+            self.choice = choice;
+        }
+        if let Some(chats) = saved["chats"].as_object() {
+            self.chat_agents.extend(chats.iter().filter_map(|(id, v)| Some((id.clone(), ChatAgent::from_json(v)?))));
+        }
+        self.picker.favorites = saved["favorite_models"].as_array().map(|f| f.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
     }
 
     fn save_layout(&self) {
@@ -730,7 +737,9 @@ impl Workspace {
             "board_open": self.board_open,
             "board_wide": self.board_wide,
             "board_width": self.board_width,
-            "effort": self.effort.label(),
+            "model": self.choice.to_json(),
+            "chats": self.chat_agents.iter().map(|(id, a)| (id.clone(), a.to_json())).collect::<serde_json::Map<_, _>>(),
+            "favorite_models": self.picker.favorites,
             "project": self.project,
             "chat": self.chat_id,
             "expanded": self.expanded.iter().collect::<Vec<_>>(),
@@ -874,7 +883,7 @@ impl Workspace {
 
     /// Take a conversation fetched from the store into the window, with an agent to speak in it.
     fn take_in_chat(&mut self, project: &str, chat: &str, turns: Chat) {
-        self.talks.insert(chat.to_string(), Talk::new(project, chat, &turns));
+        self.talks.insert(chat.to_string(), Talk::new(project));
         self.chats.insert(chat.to_string(), turns);
     }
 
@@ -1375,6 +1384,19 @@ impl Workspace {
                         self.form.open_edit(&project, window, cx);
                     }
                 }
+                // The model picker open on a provider's tab, or the favourites: `picker=codex`, `picker=favorites`.
+                Some(("picker", tab)) => {
+                    self.picker.open = true;
+                    self.picker.tab = mantis_agent::models::Provider::from_id(tab);
+                }
+                // The open conversation's model: `model=codex/gpt-5.5/medium`.
+                Some(("model", spec)) => {
+                    let mut parts = spec.split('/');
+                    if let (Some(provider), Some(model)) = (parts.next().and_then(mantis_agent::models::Provider::from_id), parts.next()) {
+                        let effort = parts.next().unwrap_or("high").to_string();
+                        self.chat_agents.insert(self.chat_id.clone(), ChatAgent { choice: Choice { provider, model: model.to_string(), effort }, session: None });
+                    }
+                }
                 // Projects listed closed in the sidebar, by name: `collapse=Charger|Lamp`.
                 Some(("collapse", names)) => {
                     let ids: Vec<String> = self.projects.iter().filter(|p| names.split('|').any(|n| n == p.name)).map(|p| p.id.clone()).collect();
@@ -1725,9 +1747,8 @@ impl Workspace {
         }
         match mantis_agent::save_anthropic_key(&text) {
             Ok(()) => {
-                // Every conversation opened so far gets an agent; none can be mid-turn without a key.
-                self.renew_agents();
                 self.has_key = true;
+                self.refresh_catalog(cx);
                 self.key_error = None;
                 self.key_input.update(cx, |i, cx| i.clear(cx));
             }
@@ -1736,54 +1757,55 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Give every conversation opened so far the agent the settings now call for. One that
-    /// is mid-turn keeps the agent it has.
-    fn renew_agents(&mut self) {
-        for (chat, talk) in &self.talks {
+    /// Make sure a conversation's agent runs on the model chosen for it, before a turn. A
+    /// conversation that moves to another provider starts a conversation there, given what
+    /// was said so far; one that comes back to a provider it left starts afresh there too, as
+    /// that provider never saw what was said elsewhere. The model and effort are set every time.
+    fn prepare_agent(&mut self, chat: &str) -> Result<(), String> {
+        let choice = self.chat_choice(chat);
+        let Some(talk) = self.talks.get(chat).cloned() else { return Err("The conversation is not open".into()) };
+        let Ok(mut guard) = talk.agent.try_lock() else { return Err("The conversation is busy".into()) };
+        let record = self.chat_agents.get(chat).cloned();
+        if guard.as_ref().map(Agent::provider) != Some(choice.provider) {
+            let mut agent = Agent::for_choice(&choice.model_choice()).ok_or_else(|| match choice.provider {
+                mantis_agent::models::Provider::AnthropicApi => "There is no Anthropic API key. Paste one, or choose another provider.".to_string(),
+                p => format!("{} is not installed. Choose another provider, or install it and sign in.", p.label()),
+            })?;
+            // The provider's own conversation, when it is the one this conversation last ran
+            // on. A conversation that never recorded one ran on Claude Code under its own id.
+            let session = match record.as_ref().and_then(|r| r.session.clone()) {
+                Some((provider, id)) => (provider == choice.provider).then_some(id),
+                None => (choice.provider == mantis_agent::models::Provider::ClaudeCode).then(|| chat.to_string()),
+            };
             let spoken = self.chats.get(chat).map(Chat::spoken).unwrap_or_default();
-            if let Ok(mut agent) = talk.agent.try_lock() {
-                *agent = Talk::agent(chat, spoken, &talk.stop, &talk.steering);
-            }
+            agent = agent.with_transcript(spoken).with_session(session).with_cancel(talk.stop.clone()).with_steering(talk.steering.clone());
+            *guard = Some(agent);
         }
+        if choice.model.is_empty() {
+            return Err(format!("{} has not said which models it offers yet. Open the model menu to check it is signed in.", choice.provider.label()));
+        }
+        if let Some(agent) = guard.as_mut() {
+            agent.model = choice.model_choice();
+            agent.effort = self.model_info(&choice).map_or(Some(choice.effort.clone()), |m| m.effort_for(&choice.effort)).unwrap_or_else(|| choice.effort.clone());
+        }
+        self.chat_agents.entry(chat.to_string()).or_insert(ChatAgent { choice, session: None });
+        Ok(())
     }
 
-    /// `/agent claude-code` or `/agent api`: which way the agent reaches the model.
-    fn choose_engine(&mut self, choice: &str, cx: &mut Context<Self>) {
-        let choice = match choice {
-            "claude" | "claude-code" | "claude code" | "cc" => "claude-code",
-            "api" => "api",
-            _ => {
-                let now = if self.talk().and_then(|t| t.agent.try_lock().ok().and_then(|a| a.as_ref().map(Agent::is_claude_code))).unwrap_or(false) { "Claude Code" } else { "the Anthropic API" };
-                Toast::info(format!("The agent runs through {now}")).description("Write /agent claude-code or /agent api to switch").show(cx);
-                return;
-            }
-        };
-        if choice == "claude-code" && mantis_agent::harness::find_claude().is_none() {
-            Toast::error("Claude Code is not installed").description("Install it from claude.com/code, sign in, then try again").show(cx);
-            return;
+    /// Keep the provider's id for a conversation's session, once a turn has given it one.
+    fn note_session(&mut self, chat: &str) {
+        let Some(talk) = self.talks.get(chat) else { return };
+        let Some((provider, id)) = talk.agent.try_lock().ok().and_then(|a| a.as_ref().and_then(|a| Some((a.provider(), a.session_id()?)))) else { return };
+        if let Some(record) = self.chat_agents.get_mut(chat)
+            && record.session.as_ref() != Some(&(provider, id.clone()))
+        {
+            record.session = Some((provider, id));
+            self.save_layout();
         }
-        if let Err(e) = mantis_agent::save_config_value("agent", choice) {
-            Toast::error("Could not save the setting").description(format!("{e:#}")).show(cx);
-            return;
-        }
-        self.renew_agents();
-        self.has_key = mantis_agent::harness::claude_code().is_some() || mantis_agent::anthropic_key().is_some();
-        let (title, more) = if choice == "api" { ("The agent now uses the Anthropic API", "Billed to the API key") } else { ("The agent now runs through Claude Code", "On your Claude plan, signed in as in Claude Code") };
-        Toast::success(title).description(more).show(cx);
-        cx.notify();
     }
 
     fn submit(&mut self, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
-        if let Some(choice) = text.strip_prefix("/agent").filter(|c| c.is_empty() || c.starts_with(' ')).map(|c| c.trim().to_lowercase()) {
-            self.input.update(cx, |i, cx| i.clear(cx));
-            if self.busy() {
-                Toast::error("A turn is running").description("Switch once it has finished").show(cx);
-            } else {
-                self.choose_engine(&choice, cx);
-            }
-            return;
-        }
         if text.is_empty() || !self.has_key {
             return;
         }
@@ -1863,6 +1885,10 @@ impl Workspace {
             return;
         }
         let chat = self.chat_id.clone();
+        if let Err(e) = self.prepare_agent(&chat) {
+            Toast::error("Could not summarize").description(e).show(cx);
+            return;
+        }
         self.chat_mut().busy = true;
         self.chat_mut().compacting = true;
         self.run_agent(chat, |agent, session, emit| agent.compact_in(session, &emit), cx);
@@ -1873,6 +1899,15 @@ impl Workspace {
         if !self.talks.get(&path).is_some_and(|t| self.loaded.contains_key(&t.project)) {
             return;
         }
+        if let Err(e) = self.prepare_agent(&path) {
+            // What was written goes back where it came from, to send once a model can take it.
+            if path == self.chat_id && self.input.read(cx).text().trim().is_empty() {
+                self.input.update(cx, |i, cx| i.set_text(&shown, cx));
+            }
+            Toast::error("No model to send to").description(e).show(cx);
+            return;
+        }
+        let choice = self.chat_choice(&path);
         let chat = self.chats.entry(path.clone()).or_default();
         chat.turns.push(Turn::User(shown));
         chat.busy = true;
@@ -1880,19 +1915,11 @@ impl Workspace {
         let turn = chat.turns.len() as u32;
         // What was asked is kept at once, and opens the turn's trace exactly as it was sent.
         self.keep_chat(&path);
-        self.trace(&path, vec![TraceEvent { seq: 0, chat: None, turn, at: mantis_store::now_ms(), kind: "user".into(), data: serde_json::json!({"text": sent, "effort": self.effort.level()}) }]);
+        self.trace(&path, vec![TraceEvent { seq: 0, chat: None, turn, at: mantis_store::now_ms(), kind: "user".into(), data: serde_json::json!({"text": sent, "model": choice.to_json()}) }]);
         if path == self.chat_id {
             self.scroller.scroll_to_end(true);
         }
-        let effort = self.effort.level();
-        self.run_agent(
-            path,
-            move |agent, session, emit| {
-                agent.effort = effort.to_string();
-                agent.run_turn(&sent, session, emit)
-            },
-            cx,
-        );
+        self.run_agent(path, move |agent, session, emit| agent.run_turn(&sent, session, emit), cx);
     }
 
     /// Give a conversation's agent a job on a thread of its own, and take in what it reports until it is done.
@@ -1973,6 +2000,7 @@ impl Workspace {
     }
 
     fn end_turn(&mut self, path: String, cx: &mut Context<Self>) {
+        self.note_session(&path);
         let elsewhere = path != self.chat_id;
         let mut turn = 0;
         if let Some(chat) = self.chats.get_mut(&path) {
